@@ -5,6 +5,7 @@ members = [
     "inet-runtime",
     "data-gen",
     "verifier",
+    "milo-bridge",
 ]
 
 [workspace.package]
