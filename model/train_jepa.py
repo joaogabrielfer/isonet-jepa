@@ -48,11 +48,13 @@ def run_epoch(
     device: torch.device,
     optimizer: torch.optim.Optimizer | None = None,
     use_amp: bool = True,
+    log_every: int = 1000,
 ) -> Dict[str, float]:
     training = optimizer is not None
     model.train(training)
 
     batches = _make_length_bucketed_batches(ds, batch_size, training)
+    total_batches = len(batches)
     amp_dtype = (
         torch.bfloat16
         if device.type == "cuda" and torch.cuda.is_bf16_supported()
@@ -61,6 +63,7 @@ def run_epoch(
 
     sums: Dict[str, float] = {}
     steps = 0
+    t_start = time.time()
 
     for idx in batches:
         B = len(idx)
@@ -127,6 +130,15 @@ def run_epoch(
         for k, v in metrics.items():
             sums[k] = sums.get(k, 0.0) + v
         steps += 1
+        if training and log_every > 0 and steps % log_every == 0:
+            dt = time.time() - t_start
+            print(
+                f"  step {steps:5d}/{total_batches} ({dt:.0f}s) | "
+                f"loss={sums['loss']/steps:.3f} "
+                f"dist(eq={sums['dist_eq']/steps:.3f}, neg={sums['dist_neg']/steps:.3f}) "
+                f"cos(eq={sums['cos_eq']/steps:.3f}, neg={sums['cos_neg']/steps:.3f}) "
+                f"std={sums['z_std']/steps:.3f}"
+            )
 
     return {k: v / max(steps, 1) for k, v in sums.items()}
 
@@ -146,6 +158,7 @@ def main() -> None:
     parser.add_argument("--max-ast-len", type=int, default=80)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--val-limit", type=int, default=8000)
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
@@ -155,7 +168,12 @@ def main() -> None:
 
     print(f"[train_jepa] Loading dataset from {args.data} on {device}...")
     train_ds = ASTJepaDataset(args.data, split="train", max_ast_len=args.max_ast_len, limit=args.limit)
-    val_ds = ASTJepaDataset(args.data, split="val", max_ast_len=args.max_ast_len, limit=args.limit)
+    val_ds = ASTJepaDataset(
+        args.data,
+        split="val",
+        max_ast_len=args.max_ast_len,
+        limit=min(args.val_limit, args.limit) if args.limit else args.val_limit,
+    )
     print(f"[train_jepa] train={len(train_ds):,}, val={len(val_ds):,}")
 
     cfg = ModelConfig(

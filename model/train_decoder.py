@@ -270,6 +270,7 @@ def main() -> None:
     parser.add_argument("--max-ast-len", type=int, default=80)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit", type=int, default=None)
+    parser.add_argument("--val-limit", type=int, default=8000)
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
@@ -300,7 +301,11 @@ def main() -> None:
 
     train_ds = ASTJepaDataset(args.data, split="train", max_ast_len=args.max_ast_len, limit=args.limit)
     val_ds = ASTJepaDataset(
-        args.data, split="val", max_ast_len=args.max_ast_len, limit=args.limit, keep_raw=True
+        args.data,
+        split="val",
+        max_ast_len=args.max_ast_len,
+        limit=min(args.val_limit, args.limit) if args.limit else args.val_limit,
+        keep_raw=True,
     )
     print(f"[train_decoder] train={len(train_ds):,}, val={len(val_ds):,}")
 
