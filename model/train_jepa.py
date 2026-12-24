@@ -26,6 +26,25 @@ def _trim_pad(tokens: torch.Tensor) -> torch.Tensor:
     return tokens[:, : max(last_col, 2)]
 
 
+def _make_length_bucketed_batches(
+    ds: ASTJepaDataset, batch_size: int, training: bool
+) -> list[torch.Tensor]:
+    """Group similar-length ASTs into batches (with jitter) to avoid padding bloat."""
+    n = len(ds)
+    lengths = (ds.anchor_tokens != ID_PAD).sum(dim=1).float()
+    if training:
+        keys = lengths + torch.rand(n) * 10.0
+    else:
+        keys = lengths
+    order = torch.argsort(keys)
+    batches = [order[s : s + batch_size] for s in range(0, n, batch_size)]
+    if training:
+        batches = [b for b in batches if len(b) == batch_size]
+        perm = torch.randperm(len(batches)).tolist()
+        batches = [batches[i] for i in perm]
+    return batches
+
+
 def run_epoch(
     model: ASTJepaBackbone,
     ds: ASTJepaDataset,
@@ -38,8 +57,7 @@ def run_epoch(
     training = optimizer is not None
     model.train(training)
 
-    n = len(ds)
-    perm = torch.randperm(n) if training else torch.arange(n)
+    batches = _make_length_bucketed_batches(ds, batch_size, training)
     amp_dtype = (
         torch.bfloat16
         if device.type == "cuda" and torch.cuda.is_bf16_supported()
@@ -49,11 +67,7 @@ def run_epoch(
     sums: Dict[str, float] = {}
     steps = 0
 
-    for start in range(0, n, batch_size):
-        idx = perm[start : start + batch_size]
-        if training and len(idx) < batch_size:
-            continue
-
+    for idx in batches:
         B = len(idx)
         anchor = ds.anchor_tokens[idx].to(device, non_blocking=True)
         equiv = ds.equiv_tokens[idx].to(device, non_blocking=True)

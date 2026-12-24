@@ -52,6 +52,21 @@ def _decode_ce_loss(
     return loss, acc
 
 
+def _make_length_bucketed_batches(
+    ds: ASTJepaDataset, batch_size: int, training: bool
+) -> list[torch.Tensor]:
+    n = len(ds)
+    lengths = (ds.anchor_tokens != ID_PAD).sum(dim=1).float()
+    keys = lengths + (torch.rand(n) * 10.0 if training else 0.0)
+    order = torch.argsort(keys)
+    batches = [order[s : s + batch_size] for s in range(0, n, batch_size)]
+    if training:
+        batches = [b for b in batches if len(b) == batch_size]
+        perm = torch.randperm(len(batches)).tolist()
+        batches = [batches[i] for i in perm]
+    return batches
+
+
 def run_epoch(
     backbone: ASTJepaBackbone,
     decoder: ASTDecoder,
@@ -67,8 +82,7 @@ def run_epoch(
     decoder.train(training)
     cost_head.train(training)
 
-    n = len(ds)
-    perm = torch.randperm(n) if training else torch.arange(n)
+    batches = _make_length_bucketed_batches(ds, batch_size, training)
     sums = {"dec_loss": 0.0, "dec_acc": 0.0, "cost_loss": 0.0, "cost_mae": 0.0}
     steps = 0
     amp_dtype = (
@@ -77,11 +91,7 @@ def run_epoch(
         else torch.float16
     )
 
-    for start in range(0, n, batch_size):
-        idx = perm[start : start + batch_size]
-        if training and len(idx) < batch_size:
-            continue
-
+    for idx in batches:
         B = len(idx)
         type_toks = ds.type_tokens[idx].to(device, non_blocking=True)
         anchor = ds.anchor_tokens[idx].to(device, non_blocking=True)

@@ -185,13 +185,13 @@ class ASTEncoder(nn.Module):
         """Encode `[B, L]` token IDs into `[B, d_model]` continuous latents."""
         B, L = tokens.shape
         pos = torch.arange(L, device=tokens.device).unsqueeze(0)
-        pad_mask = tokens == ID_PAD  # True where padded
-        # SDPA boolean mask: True = attend, False = mask out -> [B, 1, 1, L]
-        keep_mask = (~pad_mask).unsqueeze(1).unsqueeze(2)
-
         x = self.emb_drop(self.tok_emb(tokens) + self.pos_emb(pos))
+        pad_mask = tokens == ID_PAD  # True where padded
+        attn_mask = torch.zeros((B, 1, 1, L), dtype=x.dtype, device=tokens.device)
+        attn_mask.masked_fill_(pad_mask.unsqueeze(1).unsqueeze(2), float("-inf"))
+
         for layer in self.layers:
-            x = layer(x, keep_mask)
+            x = layer(x, attn_mask)
         h = self.norm(x)
 
         cls_h = h[:, 0, :]
