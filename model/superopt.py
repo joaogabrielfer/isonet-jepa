@@ -169,18 +169,29 @@ def superoptimize_program(
         backbone, cost_head, z0, space_weight=space_weight
     )
 
-    # Target cost sweep when cost-conditioned: ask for ultra-low (0, 0) AND modest fraction of orig cost
-    if decoder.cfg.cost_conditioned:
-        c_half_t = math.log1p(max(0.0, 0.35 * orig_steps))
-        c_half_s = math.log1p(max(1.0, 0.5 * orig_peak))
-        target_costs: List[Optional[Tuple[float, float]]] = [(0.0, 0.0), (c_half_t, c_half_s)]
-    else:
-        target_costs = [None]
-
+    # Target cost sweep using CostHead's feasible cost prediction at each optimized latent z*
     cand_pool: Dict[Tuple[int, ...], float] = {}
     for z_idx, z_c in enumerate(search_latents):
-        # Always query target_cost=(0,0); also query partial cost on z0 and z_pred for broader coverage
-        costs_here = target_costs if z_idx < 2 else [target_costs[0]]
+        if decoder.cfg.cost_conditioned:
+            with torch.no_grad():
+                c_pred = cost_head(z_c.unsqueeze(0))[0]
+                if cost_head.predict_space:
+                    ct = max(0.0, float(c_pred[0].item()))
+                    cs = max(0.0, float(c_pred[1].item()))
+                else:
+                    ct = max(0.0, float(c_pred.item()))
+                    cs = math.log1p(max(1.0, 0.5 * orig_peak))
+            # Query feasible predicted cost + slightly lower ambitious cost
+            if z_idx < 2:
+                costs_here: List[Optional[Tuple[float, float]]] = [
+                    (ct, cs),
+                    (max(0.0, ct - 0.6), max(0.0, cs - 0.4)),
+                ]
+            else:
+                costs_here = [(ct, cs)]
+        else:
+            costs_here = [None]
+
         for tc in costs_here:
             beams = type_masked_beam_search(
                 decoder,
