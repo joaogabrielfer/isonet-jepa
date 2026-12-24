@@ -880,6 +880,7 @@ impl CostFunction<CoreLang> for RandomCost {
 pub struct EGraphResult {
     pub best_expr: Expr,
     pub sampled_equiv: Option<Expr>,
+    pub sampled_equiv2: Option<Expr>,
     pub egraph_nodes: usize,
 }
 
@@ -906,34 +907,52 @@ pub fn saturate_and_sample<R: Rng>(
         .filter(|e| is_valid_candidate(e, expected_type, max_tokens))
         .unwrap_or_else(|| anchor.clone());
 
-    let mut candidates: Vec<Expr> = Vec::new();
-    if best_expr != *anchor {
-        candidates.push(best_expr.clone());
-    }
-
-    for _ in 0..4 {
+    // Collect diverse non-anchor equivalents; strongly prioritize mid-sized forms != best_expr
+    // so the JEPA learns true algebraic invariance instead of only "bloated -> canonical".
+    let mut non_best: Vec<Expr> = Vec::new();
+    for _ in 0..8 {
         let seed: u64 = rng.random();
         let rand_ext = Extractor::new(&runner.egraph, RandomCost { seed });
         let (_c, r) = rand_ext.find_best(root);
         if let Some(expr) = recexpr_to_expr(&r, Id::from(r.as_ref().len() - 1)) {
             if expr != *anchor
-                && !candidates.contains(&expr)
+                && expr != best_expr
+                && !non_best.contains(&expr)
                 && is_valid_candidate(&expr, expected_type, max_tokens)
             {
-                candidates.push(expr);
+                non_best.push(expr);
             }
         }
     }
 
-    let sampled_equiv = if !candidates.is_empty() {
-        Some(candidates.swap_remove(rng.random_range(0..candidates.len())))
+    let sampled_equiv = if !non_best.is_empty() {
+        Some(non_best.swap_remove(rng.random_range(0..non_best.len())))
+    } else if best_expr != *anchor {
+        Some(best_expr.clone())
     } else {
         safe_semantic_expand(anchor, expected_type, max_tokens, rng)
+    };
+
+    let sampled_equiv2 = if !non_best.is_empty() {
+        Some(non_best.swap_remove(rng.random_range(0..non_best.len())))
+    } else {
+        // Synthesize a distinct semantics-preserving expansion from best_expr or anchor
+        let base = if best_expr != *anchor { &best_expr } else { anchor };
+        let exp = safe_semantic_expand(base, expected_type, max_tokens, rng)
+            .filter(|e| e != anchor && sampled_equiv.as_ref() != Some(e));
+        exp.or_else(|| {
+            if best_expr != *anchor && sampled_equiv.as_ref() != Some(&best_expr) {
+                Some(best_expr.clone())
+            } else {
+                sampled_equiv.clone()
+            }
+        })
     };
 
     EGraphResult {
         best_expr,
         sampled_equiv,
+        sampled_equiv2,
         egraph_nodes,
     }
 }

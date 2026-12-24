@@ -58,3 +58,28 @@ Every time `isonet-jepa` + `verifier` discovers a Z3-proven optimization `orig �
 2. **Tree-Aware AST Positional Encoding / Relative Tree Attention:** Replace flat 1D prefix positions with `(ast_depth, child_slot, subtree_span)` or relative tree-distance attention bias so associative/commuted subtrees align cleanly regardless of prefix offset.
 3. **Mixed-Depth Training Distribution (Depth 3–8):** Include harder depth 7–8 programs directly in training (alongside real Milo IR & verified self-play ledger entries) so deeper OOD generalization starts from a much stronger base.
 4. **Balanced Basin/Cliff Schedule:** Anneal `lam_equiv` vs `lam_cliff` so equivalence basins stay tight (`val dist_eq → < 0.30`) while preserving sharp hard-negative separation (`val dist_neg > 1.0`).
+
+---
+
+## 4. Novel Architectural Upgrades from 2025–2026 Research Frontier (v4+ / v5)
+
+Synthesized from recent literature on *Latent Program Networks (LPN)*, *LoopFormer / Adaptive Looped Transformers*, *Compiler-JEPA*, and *Fixed-Point Reasoning Models*:
+
+1. **Learned Semantic-Basin Energy Barrier ($E_{\text{equiv}}(z_0, z^*)$):**
+   - Today's latent GD/CEM relies on a crude isotropic L2 ball $\alpha \Vert z - z_0 \Vert_2^2$ to stay inside the original semantic equivalence basin.
+   - Train a tiny bilinear/MLP energy discriminator $E_{\text{equiv}}(z_0, z) \in [0, 1]$ on our exact `(anchor, equiv1/equiv2/best)` positives vs `(anchor, 1-node hard_neg)` negatives, and add it directly to the latent search objective: $\min_z C_\omega(z) + \alpha \Vert z - z_0 \Vert_2^2 + \beta E_{\text{equiv}}(z_0, z)$.
+   - This lets latent search move **farther along the true curved equivalence manifold** (larger structural leaps!) without crossing a 1-node semantic cliff.
+
+2. **Elastic-Depth Shortcut Consistency (LoopFormer 2026):**
+   - Supervise **two** loop depths on the same batch (`T_fast = 3` and `T_deep = 6`) with a lightweight consistency loss $\Vert \text{sg}(z_{\text{deep}}) - z_{\text{fast}} \Vert_2^2$ so deeper unrolling monotonically refines representations instead of drifting — making dynamic test-time unrolling (`T = 3 → 16+`) strictly monotonic.
+
+3. **Latent Flow Matching ($z_{\text{anchor}} \to z_{\text{best}}$):**
+   - Instead of only single-step prediction or gradient descent on a scalar cost surrogate, train a tiny **Conditional Flow Matching velocity field** $v_\theta(z_t, t, \text{cost\_target})$ inside the frozen JEPA latent space.
+   - Transports $z_0 \to z^*$ along an optimal-transport trajectory in 4 ODE steps (`< 2 ms`), capturing **multi-modal optimization leaps** (e.g., either SIMD vectorize OR algebraic cancel) that MSE predictors blur together.
+
+4. **Action-Conditioned Compiler Pass JEPA ($P_\phi(z, a)$):**
+   - Condition the predictor on discrete semantic optimization actions (`0 = deforest ADTs`, `1 = scalar→SIMD`, `2 = eliminate DUPs / linearize`, `3 = algebraic simplify`, `4 = branchless`).
+   - Enables compositional latent planning (`z_0 → deforest → linearize → vectorize`) before decoding a single token.
+
+5. **Hierarchical / Subtree Patch-Level JEPA (H-JEPA for 500–4,000 Token Functions):**
+   - Replace single-vector global pooling with per-subtree / per-basic-block latent patches $(z_1, \dots, z_K)$ so whole compiler passes and multi-block loops optimize without information-bottleneck compression loss.

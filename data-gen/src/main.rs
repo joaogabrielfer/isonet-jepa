@@ -74,6 +74,18 @@ struct Args {
     /// Optional fixed split label override (e.g. `test` for OOD benchmarks).
     #[arg(long)]
     force_split: Option<String>,
+
+    /// Mix 70% standard depth 3..6 with 30% deeper depth 6..8 (`max_tokens=112`) for v4 OOD training.
+    #[arg(long, default_value_t = false)]
+    mixed_depth: bool,
+
+    /// Optional verified self-play ledger JSONL (`data/selfplay_ledger.jsonl`) to fold into generation.
+    #[arg(long)]
+    replay_ledger: Option<PathBuf>,
+
+    /// Optional lowered Milo IR JSON dump (`milo-bridge dump-kernels` / `milo --dump-pure-ir`).
+    #[arg(long)]
+    milo_kernels: Option<PathBuf>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -88,6 +100,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         boost_proposals: args.boost_proposals,
         force_split: args.force_split,
+        mixed_depth: args.mixed_depth,
+        replay_ledger: args.replay_ledger,
+        milo_kernels: args.milo_kernels,
         synth: GenConfig {
             min_depth: args.min_depth,
             max_depth: args.max_depth,

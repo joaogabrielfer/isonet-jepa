@@ -10,7 +10,7 @@ import pyarrow.parquet as pq
 import torch
 from torch.utils.data import Dataset
 
-from model.vocab import ID_BOS, ID_EOS, ID_PAD
+from model.vocab import ID_BOS, ID_EOS, ID_PAD, compute_tree_positions_seq
 
 
 def _pad_sequences_u8(seqs: List[List[int]], max_len: int, add_bos_eos: bool = True) -> np.ndarray:
@@ -27,6 +27,17 @@ def _pad_sequences_u8(seqs: List[List[int]], max_len: int, add_bos_eos: bool = T
             if n > 0:
                 arr[i, :n] = s[:n]
     return arr
+
+
+def _precompute_tree_pos_u8(arr_u8: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    n, L = arr_u8.shape
+    depths = np.zeros((n, L), dtype=np.uint8)
+    slots = np.zeros((n, L), dtype=np.uint8)
+    for i in range(n):
+        d, s = compute_tree_positions_seq(arr_u8[i].tolist())
+        depths[i] = d
+        slots[i] = s
+    return depths, slots
 
 
 class ASTJepaDataset(Dataset):
@@ -46,6 +57,7 @@ class ASTJepaDataset(Dataset):
         max_probes: int = 8,
         limit: Optional[int] = None,
         keep_raw: bool = False,
+        precompute_tree_pos: bool = False,
     ):
         table = pq.read_table(str(parquet_path))
         splits = table["split"].to_pylist()
@@ -69,24 +81,54 @@ class ASTJepaDataset(Dataset):
         best_raw: List[List[int]] = sub["best_tokens"].to_pylist()
         neg_raw: List[List[int]] = sub["neg_tokens"].to_pylist()
 
+        col_names = set(sub.column_names)
+        if "equiv2_tokens" in col_names:
+            equiv2_raw: List[List[int]] = sub["equiv2_tokens"].to_pylist()
+            self.has_equiv2 = True
+        else:
+            equiv2_raw = equiv_raw
+            self.has_equiv2 = False
+
         if keep_raw or n <= 50_000:
             self.type_tokens_raw = type_raw
             self.anchor_tokens_raw = anchor_raw
             self.equiv_tokens_raw = equiv_raw
+            self.equiv2_tokens_raw = equiv2_raw
             self.best_tokens_raw = best_raw
             self.neg_tokens_raw = neg_raw
         else:
             self.type_tokens_raw = []
             self.anchor_tokens_raw = []
             self.equiv_tokens_raw = []
+            self.equiv2_tokens_raw = []
             self.best_tokens_raw = []
             self.neg_tokens_raw = []
 
+        anchor_np = _pad_sequences_u8(anchor_raw, max_ast_len, add_bos_eos=True)
+        equiv_np = _pad_sequences_u8(equiv_raw, max_ast_len, add_bos_eos=True)
+        equiv2_np = _pad_sequences_u8(equiv2_raw, max_ast_len, add_bos_eos=True) if self.has_equiv2 else equiv_np
+        best_np = _pad_sequences_u8(best_raw, max_ast_len, add_bos_eos=True)
+        neg_np = _pad_sequences_u8(neg_raw, max_ast_len, add_bos_eos=True)
+
         self.type_tokens = torch.from_numpy(_pad_sequences_u8(type_raw, max_type_len, add_bos_eos=False))
-        self.anchor_tokens = torch.from_numpy(_pad_sequences_u8(anchor_raw, max_ast_len, add_bos_eos=True))
-        self.equiv_tokens = torch.from_numpy(_pad_sequences_u8(equiv_raw, max_ast_len, add_bos_eos=True))
-        self.best_tokens = torch.from_numpy(_pad_sequences_u8(best_raw, max_ast_len, add_bos_eos=True))
-        self.neg_tokens = torch.from_numpy(_pad_sequences_u8(neg_raw, max_ast_len, add_bos_eos=True))
+        self.anchor_tokens = torch.from_numpy(anchor_np)
+        self.equiv_tokens = torch.from_numpy(equiv_np)
+        self.equiv2_tokens = torch.from_numpy(equiv2_np)
+        self.best_tokens = torch.from_numpy(best_np)
+        self.neg_tokens = torch.from_numpy(neg_np)
+
+        self.has_tree_pos = precompute_tree_pos
+        if precompute_tree_pos:
+            ad, asl = _precompute_tree_pos_u8(anchor_np)
+            ed, esl = _precompute_tree_pos_u8(equiv_np)
+            e2d, e2sl = _precompute_tree_pos_u8(equiv2_np) if self.has_equiv2 else (ed, esl)
+            bd, bsl = _precompute_tree_pos_u8(best_np)
+            nd, nsl = _precompute_tree_pos_u8(neg_np)
+            self.anchor_depths, self.anchor_slots = torch.from_numpy(ad), torch.from_numpy(asl)
+            self.equiv_depths, self.equiv_slots = torch.from_numpy(ed), torch.from_numpy(esl)
+            self.equiv2_depths, self.equiv2_slots = torch.from_numpy(e2d), torch.from_numpy(e2sl)
+            self.best_depths, self.best_slots = torch.from_numpy(bd), torch.from_numpy(bsl)
+            self.neg_depths, self.neg_slots = torch.from_numpy(nd), torch.from_numpy(nsl)
 
         self.anchor_steps = torch.tensor(sub["anchor_trace_steps"].to_pylist(), dtype=torch.float32)
         self.equiv_steps = torch.tensor(sub["equiv_trace_steps"].to_pylist(), dtype=torch.float32)
@@ -98,7 +140,6 @@ class ASTJepaDataset(Dataset):
         self.best_size = torch.tensor(sub["best_size"].to_pylist(), dtype=torch.float32)
         self.neg_size = torch.tensor(sub["neg_size"].to_pylist(), dtype=torch.float32)
 
-        col_names = set(sub.column_names)
         if "anchor_peak_nodes" in col_names:
             self.anchor_peak_nodes = torch.tensor(sub["anchor_peak_nodes"].to_pylist(), dtype=torch.float32)
             self.equiv_peak_nodes = torch.tensor(sub["equiv_peak_nodes"].to_pylist(), dtype=torch.float32)

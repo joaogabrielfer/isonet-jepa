@@ -12,7 +12,8 @@ venv/
 
 # Data & Checkpoints
 /data/
-/checkpoints/
+/checkpoints/*
+!/checkpoints/MANIFEST.json
 /runs/
 *.parquet
 *.jsonl

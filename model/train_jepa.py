@@ -75,6 +75,9 @@ def run_epoch(
         equiv = ds.equiv_tokens[idx].to(device=device, dtype=torch.long, non_blocking=True)
         best = ds.best_tokens[idx].to(device=device, dtype=torch.long, non_blocking=True)
         neg = ds.neg_tokens[idx].to(device=device, dtype=torch.long, non_blocking=True)
+        use_eq2 = ds.has_equiv2
+        if use_eq2:
+            equiv2 = ds.equiv2_tokens[idx].to(device=device, dtype=torch.long, non_blocking=True)
 
         num_p = ds.trace_num_probes[idx]
         p1 = (torch.rand(B) * num_p.float()).long().clamp(max=ds.max_probes - 1)
@@ -92,7 +95,23 @@ def run_epoch(
             [ds.trace_output_kind[idx], ds.trace_output_kind[idx]], dim=0
         ).to(device=device, dtype=torch.long, non_blocking=True)
 
-        ast_cat = _trim_pad(torch.cat([anchor, equiv, best, neg], dim=0))
+        cat_list = [anchor, equiv, equiv2, best, neg] if use_eq2 else [anchor, equiv, best, neg]
+        ast_cat = _trim_pad(torch.cat(cat_list, dim=0))
+        L_trim = ast_cat.shape[1]
+        t_depths = t_slots = None
+        if model.cfg.tree_pos and ds.has_tree_pos:
+            d_list = (
+                [ds.anchor_depths[idx], ds.equiv_depths[idx], ds.equiv2_depths[idx], ds.best_depths[idx], ds.neg_depths[idx]]
+                if use_eq2
+                else [ds.anchor_depths[idx], ds.equiv_depths[idx], ds.best_depths[idx], ds.neg_depths[idx]]
+            )
+            s_list = (
+                [ds.anchor_slots[idx], ds.equiv_slots[idx], ds.equiv2_slots[idx], ds.best_slots[idx], ds.neg_slots[idx]]
+                if use_eq2
+                else [ds.anchor_slots[idx], ds.equiv_slots[idx], ds.best_slots[idx], ds.neg_slots[idx]]
+            )
+            t_depths = torch.cat(d_list, dim=0)[:, :L_trim].to(device=device, dtype=torch.long, non_blocking=True)
+            t_slots = torch.cat(s_list, dim=0)[:, :L_trim].to(device=device, dtype=torch.long, non_blocking=True)
         t_in = _trim_pad(t_in)
 
         if training:
@@ -105,16 +124,24 @@ def run_epoch(
                 enabled=use_amp and device.type == "cuda",
             ):
                 if training:
-                    z_cat = model.encode(ast_cat, num_loops=train_num_loops)
+                    z_cat = model.encode(
+                        ast_cat, num_loops=train_num_loops, tree_depths=t_depths, tree_slots=t_slots
+                    )
                 else:
                     z_cat = model.encode(
                         ast_cat,
                         num_loops=eval_num_loops,
                         dynamic_halt=(eval_num_loops is None),
+                        tree_depths=t_depths,
+                        tree_slots=t_slots,
                     )
                 loop_sum += model.encoder.last_loops_run
                 fp_delta_sq = model.encoder.last_delta_sq
-                z_a, z_eq, z_best, z_neg = z_cat.split(B, dim=0)
+                if use_eq2:
+                    z_a, z_eq, z_eq2, z_best, z_neg = z_cat.split(B, dim=0)
+                else:
+                    z_a, z_eq, z_best, z_neg = z_cat.split(B, dim=0)
+                    z_eq2 = None
 
                 z_in = model.encode(t_in, num_loops=model.cfg.enc_min_loops)
                 z_out = model.out_encoder(t_out_lo, t_out_hi, t_out_kind)
@@ -136,6 +163,7 @@ def run_epoch(
                     pred_exec.float(),
                     z_out.float(),
                     weights,
+                    z_equiv2=z_eq2.float() if z_eq2 is not None else None,
                 )
                 if training and fp_delta_sq is not None:
                     metrics["fp_rms"] = model.encoder.last_delta_rms
@@ -184,6 +212,8 @@ def main() -> None:
     parser.add_argument("--curriculum-fixed-epochs", type=int, default=1)
     parser.add_argument("--halt-eps", type=float, default=0.08)
     parser.add_argument("--pred-loops", type=int, default=2)
+    parser.add_argument("--tree-pos", action="store_true", default=False)
+    parser.add_argument("--anneal-weights", action="store_true", default=False)
     parser.add_argument("--max-ast-len", type=int, default=84)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit", type=int, default=None)
@@ -196,14 +226,25 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     print(f"[train_jepa_v3] Loading dataset from {args.data} on {device}...", flush=True)
-    train_ds = ASTJepaDataset(args.data, split="train", max_ast_len=args.max_ast_len, limit=args.limit)
+    train_ds = ASTJepaDataset(
+        args.data,
+        split="train",
+        max_ast_len=args.max_ast_len,
+        limit=args.limit,
+        precompute_tree_pos=args.tree_pos,
+    )
     val_ds = ASTJepaDataset(
         args.data,
         split="val",
         max_ast_len=args.max_ast_len,
         limit=min(args.val_limit, args.limit) if args.limit else args.val_limit,
+        precompute_tree_pos=args.tree_pos,
     )
-    print(f"[train_jepa_v3] train={len(train_ds):,}, val={len(val_ds):,}", flush=True)
+    print(
+        f"[train_jepa_v3] train={len(train_ds):,}, val={len(val_ds):,} "
+        f"(has_equiv2={train_ds.has_equiv2}, tree_pos={args.tree_pos})",
+        flush=True,
+    )
 
     cfg = ModelConfig(
         d_model=args.d_model,
@@ -216,6 +257,7 @@ def main() -> None:
         enc_bptt_loops=args.enc_bptt_loops,
         halt_eps=args.halt_eps,
         pred_loops=args.pred_loops,
+        tree_pos=args.tree_pos,
         max_seq_len=max(144, args.max_ast_len + 8),
     )
     model = ASTJepaBackbone(cfg).to(device)
@@ -250,8 +292,18 @@ def main() -> None:
     for epoch in range(1, args.epochs + 1):
         t0 = time.time()
         fixed_t = args.enc_min_loops if epoch <= args.curriculum_fixed_epochs else None
+        if args.anneal_weights:
+            frac = (epoch - 1) / max(args.epochs - 1, 1)
+            epoch_weights = LossWeights(
+                lam_equiv=1.0 + 0.8 * frac,
+                lam_exec=1.0,
+                lam_cliff=2.0 - 0.8 * frac,
+                lam_reg=1.0,
+            )
+        else:
+            epoch_weights = weights
         tr = run_epoch(
-            model, train_ds, args.batch_size, weights, device,
+            model, train_ds, args.batch_size, epoch_weights, device,
             optimizer=optimizer, scheduler=scheduler, train_num_loops=fixed_t,
         )
         va = run_epoch(
@@ -278,7 +330,7 @@ def main() -> None:
         )
 
         # Collapse kill-switch: never burn cloud GPU budget on a collapsed representation
-        if va["z_std"] < 0.30 or va_halt["z_std"] < 0.30:
+        if len(train_ds) >= 5_000 and (va["z_std"] < 0.30 or va_halt["z_std"] < 0.30):
             raise RuntimeError(
                 f"Collapse detected at epoch {epoch}: std={va['z_std']:.3f}, halt_std={va_halt['z_std']:.3f}"
             )

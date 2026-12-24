@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "note": "Binary .pt checkpoints are .gitignore'd to keep git fast. Official weights live locally under checkpoints/ and on Modal Volume 'isonet-jepa-v3-vol'. Use Git LFS or Hugging Face Hub if sharing remotely.",
+  "releases": [
+    {
+      "version": "v3-milo-core",
+      "git_commit": "0005bcc",
+      "dataset": {
+        "name": "dataset_v3_2m.parquet",
+        "rows": 2000000,
+        "rules": "egg(Extended), 100% sound, zero-leakage behavior_hash split"
+      },
+      "architecture": {
+        "encoder": "Autonomous Dynamic Looped Transformer (Huginn-style normalized input injection, d_model=384, 2 shared layers, T~U(3,6) full BPTT, auto-halting eps=0.08)",
+        "decoder": "3-Axis Cost-Conditioned KV-Cached Transformer (dec_d_model=256, 2 layers, cost_dims=3)",
+        "cost_head": "3-Head MLP predicting [log1p(steps), log1p(peak_nodes), log1p(dup_count)]",
+        "total_params": 10183782
+      },
+      "artifacts": {
+        "jepa_backbone": {
+          "local_path": "checkpoints/v3/jepa_v3.pt",
+          "modal_volume_path": "isonet-jepa-v3-vol:/checkpoints/v3/jepa_v3.pt",
+          "size_bytes": 27968000,
+          "sha256": "0850cac9fe5d3247bedaa908825a31b696adc665efb50b5e79854084f2ad24d7"
+        },
+        "decoder_and_cost": {
+          "local_path": "checkpoints/v3/decoder_v3.pt",
+          "modal_volume_path": "isonet-jepa-v3-vol:/checkpoints/v3/decoder_v3.pt",
+          "size_bytes": 12862000,
+          "sha256": "2766bf1fc5361d92debd02476511753a7677325d7ec9242e68ca8595b9cf6299"
+        }
+      },
+      "benchmarks": {
+        "std_test_150_hybrid_time_saved_pct": 70.5,
+        "std_test_150_beats_egg_ext": "45/150 (30.0%)",
+        "ood_big_150_hybrid_time_saved_pct": 78.3,
+        "ood_big_150_hybrid_space_saved_pct": 76.2,
+        "ood_big_150_hybrid_dup_saved_pct": 81.9,
+        "ood_big_150_beats_egg_ext": "73/150 (48.7%)",
+        "milo_trap_60_hybrid_time_saved_pct": 71.7,
+        "milo_trap_60_beats_egg_ext": "16/60 (26.7%)",
+        "real_milo_10_kernels_vm_ops_saved_pct": 35.9
+      }
+    }
+  ]
+}

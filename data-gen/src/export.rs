@@ -65,6 +65,11 @@ fn parquet_schema() -> Arc<Schema> {
         Field::new("equiv_trace_steps", DataType::UInt32, false),
         Field::new("equiv_peak_nodes", DataType::UInt32, false),
         Field::new("equiv_dup_count", DataType::UInt32, false),
+        Field::new("equiv2_tokens", u8_list_type.clone(), false),
+        Field::new("equiv2_size", DataType::UInt32, false),
+        Field::new("equiv2_trace_steps", DataType::UInt32, false),
+        Field::new("equiv2_peak_nodes", DataType::UInt32, false),
+        Field::new("equiv2_dup_count", DataType::UInt32, false),
         Field::new("best_tokens", u8_list_type.clone(), false),
         Field::new("best_size", DataType::UInt32, false),
         Field::new("best_trace_steps", DataType::UInt32, false),
@@ -147,6 +152,11 @@ fn build_record_batch(
     let mut equiv_trace_steps = UInt32Builder::with_capacity(n);
     let mut equiv_peak_nodes = UInt32Builder::with_capacity(n);
     let mut equiv_dup_count = UInt32Builder::with_capacity(n);
+    let mut equiv2_tokens = ListBuilder::new(UInt8Builder::new());
+    let mut equiv2_size = UInt32Builder::with_capacity(n);
+    let mut equiv2_trace_steps = UInt32Builder::with_capacity(n);
+    let mut equiv2_peak_nodes = UInt32Builder::with_capacity(n);
+    let mut equiv2_dup_count = UInt32Builder::with_capacity(n);
     let mut best_tokens = ListBuilder::new(UInt8Builder::new());
     let mut best_size = UInt32Builder::with_capacity(n);
     let mut best_trace_steps = UInt32Builder::with_capacity(n);
@@ -181,6 +191,12 @@ fn build_record_batch(
         equiv_trace_steps.append_value(r.equiv_trace_steps);
         equiv_peak_nodes.append_value(r.equiv_peak_nodes);
         equiv_dup_count.append_value(r.equiv_dup_count);
+
+        append_u8_slice(&mut equiv2_tokens, &r.equiv2_tokens);
+        equiv2_size.append_value(r.equiv2_size);
+        equiv2_trace_steps.append_value(r.equiv2_trace_steps);
+        equiv2_peak_nodes.append_value(r.equiv2_peak_nodes);
+        equiv2_dup_count.append_value(r.equiv2_dup_count);
 
         append_u8_slice(&mut best_tokens, &r.best_tokens);
         best_size.append_value(r.best_size);
@@ -229,6 +245,11 @@ fn build_record_batch(
         Arc::new(equiv_trace_steps.finish()),
         Arc::new(equiv_peak_nodes.finish()),
         Arc::new(equiv_dup_count.finish()),
+        Arc::new(equiv2_tokens.finish()),
+        Arc::new(equiv2_size.finish()),
+        Arc::new(equiv2_trace_steps.finish()),
+        Arc::new(equiv2_peak_nodes.finish()),
+        Arc::new(equiv2_dup_count.finish()),
         Arc::new(best_tokens.finish()),
         Arc::new(best_size.finish()),
         Arc::new(best_trace_steps.finish()),

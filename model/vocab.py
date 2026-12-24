@@ -182,6 +182,69 @@ def tokens_use_simd(toks: List[int]) -> bool:
     return any(t in _SIMD_TOKEN_IDS for t in toks)
 
 
+# Exact prefix-stream arity (number of immediate child subtrees: type + expr children)
+# for every Milo-Core v3 token ID, enabling O(L) tree-aware (depth, child_slot) extraction.
+TOKEN_ARITY: List[int] = [0] * VOCAB_SIZE
+TOKEN_ARITY[ID_T_OPTION] = 1
+TOKEN_ARITY[ID_T_PAIR] = 2
+TOKEN_ARITY[ID_T_ARROW] = 2
+TOKEN_ARITY[ID_LAM] = 2          # (arg_type, body)
+TOKEN_ARITY[ID_APP] = 3          # (arg_type, func, arg)
+TOKEN_ARITY[ID_NEG] = 1
+TOKEN_ARITY[ID_NOT] = 1
+TOKEN_ARITY[ID_IF] = 3           # (cond, then, else)
+TOKEN_ARITY[ID_PAIR] = 2
+TOKEN_ARITY[ID_FST] = 2          # (snd_type, pair)
+TOKEN_ARITY[ID_SND] = 2          # (fst_type, pair)
+TOKEN_ARITY[ID_NONE] = 1         # (inner_type,)
+TOKEN_ARITY[ID_SOME] = 1
+TOKEN_ARITY[ID_MATCH_OPT] = 4    # (inner_type, opt, none_br, some_fn)
+TOKEN_ARITY[ID_VPACK] = 2
+TOKEN_ARITY[ID_VSPLAT] = 1
+TOKEN_ARITY[ID_VEXT0] = 1
+TOKEN_ARITY[ID_VEXT1] = 1
+for _op in _INT_BIN_OPS + _INT_CMP_OPS + _VEC2_BIN_OPS:
+    TOKEN_ARITY[_op] = 2
+
+MAX_TREE_DEPTH = 31
+MAX_CHILD_SLOT = 5  # 0=root/special, 1..4=child index, 5=pad
+
+
+def compute_tree_positions_seq(seq: List[int]) -> Tuple[List[int], List[int]]:
+    """Compute `(ast_depth, child_slot)` for every token in a padded BOS..EOS prefix AST stream.
+
+    Two identical subtrees at different flat prefix indices receive identical relative
+    `(depth, child_slot)` structure, directly addressing 1D shift sensitivity in `ASTEncoder`.
+    """
+    n = len(seq)
+    depths = [0] * n
+    slots = [0] * n
+    # Stack entries: (depth_of_child, next_slot_1based, remaining_children)
+    stack: List[Tuple[int, int, int]] = []
+
+    for i, tid in enumerate(seq):
+        if tid in (ID_PAD, ID_BOS, ID_EOS):
+            depths[i] = 0
+            slots[i] = 5 if tid == ID_PAD else 0
+            continue
+
+        if stack:
+            d, s, rem = stack.pop()
+            depths[i] = min(d, MAX_TREE_DEPTH)
+            slots[i] = min(s, 4)
+            if rem > 1:
+                stack.append((d, s + 1, rem - 1))
+        else:
+            depths[i] = 1
+            slots[i] = 0
+
+        arity = TOKEN_ARITY[tid] if 0 <= tid < VOCAB_SIZE else 0
+        if arity > 0:
+            stack.append((depths[i] + 1, 1, arity))
+
+    return depths, slots
+
+
 class TypeMaskDecoder:
     """Exact state-machine mirror of Rust `core_lang::TypeMaskDecoder` (Milo-Core v3)."""
 

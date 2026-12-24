@@ -3,12 +3,16 @@ use crate::export::{ExportError, ParquetStreamWriter};
 use crate::mutate::{generate_hard_negative, one_node_mutations};
 use crate::synth::{generate_expr, sample_signature, GenConfig};
 use crate::traces::{canonical_probes, run_execution_profile};
-use core_lang::{check_closed, tokenize, tokenize_ids, tokens::tokenize_type, Expr, Token, Type};
+use core_lang::{
+    check_closed, detokenize_ids, tokenize, tokenize_ids, tokens::tokenize_type, Expr, Token, Type,
+};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::fs::File;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One complete verified Milo-Core v3 training tuple exported by `data-gen`.
@@ -30,12 +34,19 @@ pub struct DataRecord {
     pub anchor_peak_nodes: u32,
     pub anchor_dup_count: u32,
 
-    /// Distinct semantics-preserving equivalent AST (`A_eq != A`).
+    /// Distinct semantics-preserving equivalent AST #1 (`A_eq1 != A`, biased away from `best`).
     pub equiv_tokens: Vec<u8>,
     pub equiv_size: u32,
     pub equiv_trace_steps: u32,
     pub equiv_peak_nodes: u32,
     pub equiv_dup_count: u32,
+
+    /// Second distinct semantics-preserving equivalent AST (`A_eq2`) for multi-positive basin training.
+    pub equiv2_tokens: Vec<u8>,
+    pub equiv2_size: u32,
+    pub equiv2_trace_steps: u32,
+    pub equiv2_peak_nodes: u32,
+    pub equiv2_dup_count: u32,
 
     /// Lowest-cost equivalent AST extracted by `egg` (and optional stochastic booster).
     pub best_tokens: Vec<u8>,
@@ -72,6 +83,12 @@ pub struct PipelineConfig {
     pub boost_proposals: usize,
     /// Optional fixed split override (e.g. `Some("test")` for OOD benchmarks).
     pub force_split: Option<String>,
+    /// Mix 70% standard depth 3..6 with 30% harder depth 6..8 (`max_tokens=112`) for v4 OOD strength.
+    pub mixed_depth: bool,
+    /// Optional verified self-play ledger (`data/selfplay_ledger.jsonl`) to fold into generation.
+    pub replay_ledger: Option<PathBuf>,
+    /// Optional lowered Milo IR JSON dump (`milo-bridge dump-kernels` / `milo --dump-pure-ir`).
+    pub milo_kernels: Option<PathBuf>,
     pub synth: GenConfig,
 }
 
@@ -85,6 +102,9 @@ impl Default for PipelineConfig {
             rule_set: RuleSet::Core,
             boost_proposals: 0,
             force_split: None,
+            mixed_depth: false,
+            replay_ledger: None,
+            milo_kernels: None,
             synth: GenConfig::default(),
         }
     }
@@ -129,29 +149,98 @@ fn is_better_profile(
     )
 }
 
+/// Load external seed expressions from `--replay-ledger` (JSONL) and `--milo-kernels` (JSON).
+fn load_external_anchors(cfg: &PipelineConfig) -> Vec<Expr> {
+    let mut out = Vec::new();
+    if let Some(path) = &cfg.replay_ledger {
+        if let Ok(file) = File::open(path) {
+            for line in BufReader::new(file).lines().map_while(Result::ok) {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                    for key in ["orig_tokens", "opt_tokens"] {
+                        if let Some(arr) = v.get(key).and_then(|x| x.as_array()) {
+                            let ids: Vec<u8> = arr
+                                .iter()
+                                .filter_map(|n| n.as_u64().map(|u| u as u8))
+                                .collect();
+                            if let Ok(expr) = detokenize_ids(&ids) {
+                                out.push(expr);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(path) = &cfg.milo_kernels {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&text) {
+                for item in arr {
+                    if let Some(toks) = item.get("core_tokens").and_then(|x| x.as_array()) {
+                        let ids: Vec<u8> = toks
+                            .iter()
+                            .filter_map(|n| n.as_u64().map(|u| u as u8))
+                            .collect();
+                        if let Ok(expr) = detokenize_ids(&ids) {
+                            out.push(expr);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Generate `cfg.count` verified `DataRecord`s in memory (good for tests and <= 100k sets).
 pub fn generate_dataset(cfg: &PipelineConfig) -> (Vec<DataRecord>, PipelineStats) {
+    let ext_anchors = load_external_anchors(cfg);
+    let mut records = Vec::with_capacity(cfg.count);
+    let mut stats = PipelineStats::default();
+    let mut next_id = 0u64;
+
+    if !ext_anchors.is_empty() {
+        let mut rng = StdRng::seed_from_u64(cfg.seed ^ 0x5E1F_B1A5);
+        for anchor in &ext_anchors {
+            if records.len() >= cfg.count {
+                break;
+            }
+            if let Ok(ty) = check_closed(anchor) {
+                if let Some((mut rec, did_boost)) = build_record_from_anchor(cfg, anchor.clone(), ty, &mut rng) {
+                    rec.id = next_id;
+                    next_id += 1;
+                    if did_boost {
+                        stats.boosted_beyond_egg += 1;
+                    }
+                    if rec.best_trace_steps < rec.anchor_trace_steps {
+                        stats.improved_by_egg += 1;
+                    }
+                    match rec.split.as_str() {
+                        "train" => stats.train_count += 1,
+                        "val" => stats.val_count += 1,
+                        _ => stats.test_count += 1,
+                    }
+                    records.push(rec);
+                }
+            }
+        }
+    }
+
+    let remaining = cfg.count.saturating_sub(records.len());
     let chunk_size = 256;
-    let num_chunks = cfg.count.div_ceil(chunk_size);
-    let progress = AtomicUsize::new(0);
-    let boosted = AtomicUsize::new(0);
+    let num_chunks = remaining.div_ceil(chunk_size);
+    let progress = AtomicUsize::new(records.len());
+    let boosted = AtomicUsize::new(stats.boosted_beyond_egg);
 
     let mut chunks: Vec<Vec<DataRecord>> = (0..num_chunks)
         .into_par_iter()
         .map(|chunk_idx| {
             let start = chunk_idx * chunk_size;
-            let want = (cfg.count - start).min(chunk_size);
+            let want = (remaining - start).min(chunk_size);
             generate_chunk(cfg, chunk_idx as u64, want, &progress, &boosted)
         })
         .collect();
 
-    let mut records = Vec::with_capacity(cfg.count);
-    let mut stats = PipelineStats {
-        boosted_beyond_egg: boosted.load(Ordering::Relaxed),
-        ..PipelineStats::default()
-    };
-    let mut next_id = 0u64;
-
+    stats.boosted_beyond_egg = boosted.load(Ordering::Relaxed);
     for chunk in chunks.drain(..) {
         for mut rec in chunk {
             rec.id = next_id;
@@ -186,6 +275,44 @@ pub fn generate_dataset_to_parquet(
     let mut stats = PipelineStats::default();
     let mut next_id = 0u64;
     let mut global_chunk_idx = 0u64;
+
+    let ext_anchors = load_external_anchors(cfg);
+    if !ext_anchors.is_empty() {
+        let mut rng = StdRng::seed_from_u64(cfg.seed ^ 0x5E1F_B1A5);
+        let mut ext_records = Vec::new();
+        for anchor in &ext_anchors {
+            if stats.generated + ext_records.len() >= cfg.count {
+                break;
+            }
+            if let Ok(ty) = check_closed(anchor) {
+                if let Some((mut rec, did_boost)) = build_record_from_anchor(cfg, anchor.clone(), ty, &mut rng) {
+                    rec.id = next_id;
+                    next_id += 1;
+                    if did_boost {
+                        boosted.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if rec.best_trace_steps < rec.anchor_trace_steps {
+                        stats.improved_by_egg += 1;
+                    }
+                    match rec.split.as_str() {
+                        "train" => stats.train_count += 1,
+                        "val" => stats.val_count += 1,
+                        _ => stats.test_count += 1,
+                    }
+                    ext_records.push(rec);
+                }
+            }
+        }
+        if !ext_records.is_empty() {
+            eprintln!(
+                "[data-gen] ingested {} external replay/Milo-IR records (split leak-free by behavior_hash)",
+                ext_records.len()
+            );
+            progress.fetch_add(ext_records.len(), Ordering::Relaxed);
+            stats.generated += ext_records.len();
+            writer.write_records(&ext_records)?;
+        }
+    }
 
     while stats.generated < cfg.count {
         let wave_target = (cfg.count - stats.generated).min(wave_size);
@@ -264,22 +391,57 @@ fn generate_chunk(
 
 fn generate_one(cfg: &PipelineConfig, rng: &mut StdRng) -> Option<(DataRecord, bool)> {
     let ty = sample_signature(rng);
-    let anchor = generate_expr(rng, &ty, &cfg.synth)?;
+    let synth_cfg = if cfg.mixed_depth && rng.random_bool(0.30) {
+        GenConfig {
+            min_depth: 6,
+            max_depth: 8,
+            min_size: 16,
+            max_size: 68,
+            max_tokens: cfg.synth.max_tokens.max(112),
+            max_type_depth: cfg.synth.max_type_depth,
+        }
+    } else {
+        cfg.synth.clone()
+    };
+    let anchor = generate_expr(rng, &ty, &synth_cfg)?;
+    build_record_from_anchor(cfg, anchor, ty, rng)
+}
+
+fn build_record_from_anchor(
+    cfg: &PipelineConfig,
+    anchor: Expr,
+    ty: Type,
+    rng: &mut StdRng,
+) -> Option<(DataRecord, bool)> {
+    let max_toks = if cfg.mixed_depth {
+        cfg.synth.max_tokens.max(112)
+    } else {
+        cfg.synth.max_tokens
+    };
     let probes = canonical_probes(&ty, cfg.probes_per_expr);
 
     // 1. Run anchor through Interaction Net reducer
     let anchor_prof = run_execution_profile(&anchor, &probes, cfg.fuel).ok()?;
     let anchor_outputs = anchor_prof.outputs();
 
-    // 2. Saturate with `egg` and sample a distinct equivalent `A_eq != A`
-    let eg = saturate_and_sample(&anchor, &ty, cfg.rule_set, cfg.synth.max_tokens, rng);
+    // 2. Saturate with `egg` and sample two distinct equivalents `A_eq1`, `A_eq2`
+    let eg = saturate_and_sample(&anchor, &ty, cfg.rule_set, max_toks, rng);
     let equiv = eg.sampled_equiv?;
+    let equiv2 = eg.sampled_equiv2.unwrap_or_else(|| equiv.clone());
 
-    // Belt-and-suspenders verification: `equiv` and `best_expr` MUST agree on every probe.
+    // Belt-and-suspenders verification: `equiv`, `equiv2`, and `best_expr` MUST agree on every probe.
     let equiv_prof = run_execution_profile(&equiv, &probes, cfg.fuel).ok()?;
     if equiv_prof.outputs() != anchor_outputs {
         return None;
     }
+    let (equiv2, equiv2_prof) = if equiv2 == equiv {
+        (equiv.clone(), equiv_prof.clone())
+    } else {
+        match run_execution_profile(&equiv2, &probes, cfg.fuel) {
+            Ok(p) if p.outputs() == anchor_outputs => (equiv2, p),
+            _ => (equiv.clone(), equiv_prof.clone()),
+        }
+    };
 
     let (best_expr, best_prof) = if eg.best_expr == anchor {
         (anchor.clone(), anchor_prof.clone())
@@ -297,13 +459,18 @@ fn generate_one(cfg: &PipelineConfig, rng: &mut StdRng) -> Option<(DataRecord, b
     } else {
         (best_expr, best_prof)
     };
+    let (best_expr, best_prof) = if is_better_profile(&equiv2_prof, &best_prof) {
+        (equiv2.clone(), equiv2_prof.clone())
+    } else {
+        (best_expr, best_prof)
+    };
     let (mut best_expr, mut best_prof) = if is_better_profile(&anchor_prof, &best_prof) {
         (anchor.clone(), anchor_prof.clone())
     } else {
         (best_expr, best_prof)
     };
 
-    // 2b. Optional fast stochastic contraction booster (discovers simplifications beyond `egg`)
+    // 2b. Optional fast stochastic contraction booster (disabled by default for 100% soundness)
     let mut did_boost = false;
     if cfg.boost_proposals > 0 && best_prof.total_trace_steps > 0 && best_expr.size() > 2 {
         let verify_probes = canonical_probes(&ty, cfg.probes_per_expr.max(16));
@@ -318,7 +485,7 @@ fn generate_one(cfg: &PipelineConfig, rng: &mut StdRng) -> Option<(DataRecord, b
                 &verify_probes,
                 &wide_outputs,
                 cfg.boost_proposals,
-                cfg.synth.max_tokens,
+                max_toks,
                 cfg.fuel,
                 rng,
             ) {
@@ -335,7 +502,7 @@ fn generate_one(cfg: &PipelineConfig, rng: &mut StdRng) -> Option<(DataRecord, b
         &ty,
         &anchor_prof,
         &probes,
-        cfg.synth.max_tokens,
+        max_toks,
         cfg.fuel,
         rng,
     )?;
@@ -343,6 +510,7 @@ fn generate_one(cfg: &PipelineConfig, rng: &mut StdRng) -> Option<(DataRecord, b
     // 4. Tokenize all ASTs
     let anchor_tokens = tokenize_ids(&anchor, &[]).ok()?;
     let equiv_tokens = tokenize_ids(&equiv, &[]).ok()?;
+    let equiv2_tokens = tokenize_ids(&equiv2, &[]).ok()?;
     let best_tokens = tokenize_ids(&best_expr, &[]).ok()?;
     let neg_tokens = tokenize_ids(&neg, &[]).ok()?;
     let type_tokens = encode_type_ids(&ty);
@@ -399,6 +567,11 @@ fn generate_one(cfg: &PipelineConfig, rng: &mut StdRng) -> Option<(DataRecord, b
             equiv_trace_steps: equiv_prof.total_trace_steps as u32,
             equiv_peak_nodes: equiv_prof.max_peak_nodes as u32,
             equiv_dup_count: equiv_prof.total_dup_count as u32,
+            equiv2_tokens,
+            equiv2_size: equiv2.size() as u32,
+            equiv2_trace_steps: equiv2_prof.total_trace_steps as u32,
+            equiv2_peak_nodes: equiv2_prof.max_peak_nodes as u32,
+            equiv2_dup_count: equiv2_prof.total_dup_count as u32,
             best_tokens,
             best_size: best_expr.size() as u32,
             best_trace_steps: best_prof.total_trace_steps as u32,

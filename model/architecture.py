@@ -23,7 +23,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from model.vocab import ID_PAD, VOCAB_SIZE
+from model.vocab import ID_PAD, MAX_CHILD_SLOT, MAX_TREE_DEPTH, VOCAB_SIZE, compute_tree_positions_seq
 
 
 @dataclass
@@ -43,6 +43,7 @@ class ModelConfig:
     enc_ff: int = 1536
     enc_dropout: float = 0.05
     max_seq_len: int = 144      # supports OOD depth 6-9 ASTs up to 136+ tokens
+    tree_pos: bool = False      # v4: add exact AST (depth, child_slot) structural embeddings
 
     pred_loops: int = 2
 
@@ -226,6 +227,9 @@ class ASTEncoder(nn.Module):
         self.cfg = cfg
         self.tok_emb = nn.Embedding(cfg.vocab_size, cfg.d_model, padding_idx=ID_PAD)
         self.pos_emb = nn.Embedding(cfg.max_seq_len, cfg.d_model)
+        if cfg.tree_pos:
+            self.depth_emb = nn.Embedding(MAX_TREE_DEPTH + 1, cfg.d_model)
+            self.slot_emb = nn.Embedding(MAX_CHILD_SLOT + 1, cfg.d_model)
         self.emb_drop = nn.Dropout(cfg.enc_dropout)
 
         self.layers = nn.ModuleList(
@@ -279,6 +283,8 @@ class ASTEncoder(nn.Module):
         num_loops: Optional[int] = None,
         dynamic_halt: Optional[bool] = None,
         halt_eps: Optional[float] = None,
+        tree_depths: Optional[torch.Tensor] = None,
+        tree_slots: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Encode `[B, L]` token IDs into `[B, d_model]` continuous latents.
 
@@ -292,7 +298,21 @@ class ASTEncoder(nn.Module):
         """
         B, L = tokens.shape
         pos = torch.arange(L, device=tokens.device).clamp(max=self.cfg.max_seq_len - 1).unsqueeze(0)
-        x0 = self.emb_drop(self.tok_emb(tokens) + self.pos_emb(pos))
+        emb = self.tok_emb(tokens) + self.pos_emb(pos)
+        if self.cfg.tree_pos:
+            if tree_depths is None or tree_slots is None:
+                tok_lists = tokens.detach().cpu().tolist()
+                d_rows, s_rows = [], []
+                for seq in tok_lists:
+                    d, s = compute_tree_positions_seq(seq)
+                    d_rows.append(d)
+                    s_rows.append(s)
+                tree_depths = torch.tensor(d_rows, dtype=torch.long, device=tokens.device)
+                tree_slots = torch.tensor(s_rows, dtype=torch.long, device=tokens.device)
+            emb = emb + self.depth_emb(tree_depths.clamp(0, MAX_TREE_DEPTH)) + self.slot_emb(
+                tree_slots.clamp(0, MAX_CHILD_SLOT)
+            )
+        x0 = self.emb_drop(emb)
 
         pad_mask = tokens == ID_PAD
         attn_mask = torch.zeros((B, 1, 1, L), dtype=x0.dtype, device=tokens.device)
@@ -473,9 +493,16 @@ class ASTJepaBackbone(nn.Module):
         num_loops: Optional[int] = None,
         dynamic_halt: Optional[bool] = None,
         halt_eps: Optional[float] = None,
+        tree_depths: Optional[torch.Tensor] = None,
+        tree_slots: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         return self.encoder(
-            tokens, num_loops=num_loops, dynamic_halt=dynamic_halt, halt_eps=halt_eps
+            tokens,
+            num_loops=num_loops,
+            dynamic_halt=dynamic_halt,
+            halt_eps=halt_eps,
+            tree_depths=tree_depths,
+            tree_slots=tree_slots,
         )
 
 

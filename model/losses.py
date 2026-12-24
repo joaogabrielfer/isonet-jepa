@@ -57,16 +57,25 @@ def compute_lejepa_loss(
     pred_exec: torch.Tensor,
     z_out: torch.Tensor,
     weights: LossWeights,
+    z_equiv2: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, Dict[str, float]]:
-    # 1. Static equivalence (predictor + direct basin attraction)
+    # 1. Static equivalence (predictor + multi-positive direct basin attraction)
     l_pred_eq = (
         F.mse_loss(pred_a_to_eq, z_equiv)
         + F.mse_loss(pred_eq_to_a, z_anchor)
         + 0.5 * F.mse_loss(pred_a_to_best, z_best)
     ) / 2.5
-    l_basin = 0.5 * (
-        F.mse_loss(z_anchor, z_equiv) + 0.5 * F.mse_loss(z_anchor, z_best)
-    )
+    if z_equiv2 is not None:
+        l_basin = 0.5 * (
+            F.mse_loss(z_anchor, z_equiv)
+            + F.mse_loss(z_anchor, z_equiv2)
+            + 0.5 * F.mse_loss(z_equiv, z_equiv2)
+            + 0.5 * F.mse_loss(z_anchor, z_best)
+        ) / 1.5
+    else:
+        l_basin = 0.5 * (
+            F.mse_loss(z_anchor, z_equiv) + 0.5 * F.mse_loss(z_anchor, z_best)
+        )
     l_equiv_total = l_pred_eq + l_basin
 
     # 2. Execution semantics prediction (aligns behaviorally equivalent programs)
