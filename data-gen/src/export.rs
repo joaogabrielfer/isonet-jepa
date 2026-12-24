@@ -1,7 +1,6 @@
 use crate::pipeline::DataRecord;
 use arrow_array::builder::{
-    BooleanBuilder, Int32Builder, ListBuilder, StringBuilder, UInt32Builder, UInt64Builder,
-    UInt8Builder,
+    Int64Builder, ListBuilder, StringBuilder, UInt32Builder, UInt64Builder, UInt8Builder,
 };
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_schema::{DataType, Field, Schema};
@@ -45,7 +44,7 @@ pub fn write_jsonl(path: &Path, records: &[DataRecord]) -> Result<(), ExportErro
 
 fn parquet_schema() -> Arc<Schema> {
     let u8_item = Arc::new(Field::new("item", DataType::UInt8, true));
-    let i32_item = Arc::new(Field::new("item", DataType::Int32, true));
+    let i64_item = Arc::new(Field::new("item", DataType::Int64, true));
     let u8_list_type = DataType::List(u8_item.clone());
     let u8_list_list_type = DataType::List(Arc::new(Field::new("item", u8_list_type.clone(), true)));
 
@@ -60,25 +59,30 @@ fn parquet_schema() -> Arc<Schema> {
         Field::new("anchor_static_steps", DataType::UInt32, false),
         Field::new("anchor_trace_steps", DataType::UInt32, false),
         Field::new("anchor_peak_nodes", DataType::UInt32, false),
+        Field::new("anchor_dup_count", DataType::UInt32, false),
         Field::new("equiv_tokens", u8_list_type.clone(), false),
         Field::new("equiv_size", DataType::UInt32, false),
         Field::new("equiv_trace_steps", DataType::UInt32, false),
         Field::new("equiv_peak_nodes", DataType::UInt32, false),
+        Field::new("equiv_dup_count", DataType::UInt32, false),
         Field::new("best_tokens", u8_list_type.clone(), false),
         Field::new("best_size", DataType::UInt32, false),
         Field::new("best_trace_steps", DataType::UInt32, false),
         Field::new("best_peak_nodes", DataType::UInt32, false),
+        Field::new("best_dup_count", DataType::UInt32, false),
         Field::new("neg_tokens", u8_list_type, false),
         Field::new("neg_size", DataType::UInt32, false),
         Field::new("neg_trace_steps", DataType::UInt32, false),
         Field::new("neg_peak_nodes", DataType::UInt32, false),
+        Field::new("neg_dup_count", DataType::UInt32, false),
         Field::new("trace_input_tokens", u8_list_list_type, false),
-        Field::new("trace_output_is_bool", DataType::Boolean, false),
-        Field::new("trace_outputs", DataType::List(i32_item), false),
+        Field::new("trace_output_kind", DataType::UInt8, false),
+        Field::new("trace_outputs_lo", DataType::List(i64_item.clone()), false),
+        Field::new("trace_outputs_hi", DataType::List(i64_item), false),
     ]))
 }
 
-/// Streaming Snappy Parquet writer so 1M+ records never exceed ~150 MB RAM.
+/// Streaming Snappy Parquet writer so 2M+ records never exceed ~150 MB RAM.
 pub struct ParquetStreamWriter {
     schema: Arc<Schema>,
     writer: ArrowWriter<File>,
@@ -137,21 +141,26 @@ fn build_record_batch(
     let mut anchor_static_steps = UInt32Builder::with_capacity(n);
     let mut anchor_trace_steps = UInt32Builder::with_capacity(n);
     let mut anchor_peak_nodes = UInt32Builder::with_capacity(n);
+    let mut anchor_dup_count = UInt32Builder::with_capacity(n);
     let mut equiv_tokens = ListBuilder::new(UInt8Builder::new());
     let mut equiv_size = UInt32Builder::with_capacity(n);
     let mut equiv_trace_steps = UInt32Builder::with_capacity(n);
     let mut equiv_peak_nodes = UInt32Builder::with_capacity(n);
+    let mut equiv_dup_count = UInt32Builder::with_capacity(n);
     let mut best_tokens = ListBuilder::new(UInt8Builder::new());
     let mut best_size = UInt32Builder::with_capacity(n);
     let mut best_trace_steps = UInt32Builder::with_capacity(n);
     let mut best_peak_nodes = UInt32Builder::with_capacity(n);
+    let mut best_dup_count = UInt32Builder::with_capacity(n);
     let mut neg_tokens = ListBuilder::new(UInt8Builder::new());
     let mut neg_size = UInt32Builder::with_capacity(n);
     let mut neg_trace_steps = UInt32Builder::with_capacity(n);
     let mut neg_peak_nodes = UInt32Builder::with_capacity(n);
+    let mut neg_dup_count = UInt32Builder::with_capacity(n);
     let mut trace_input_tokens = ListBuilder::new(ListBuilder::new(UInt8Builder::new()));
-    let mut trace_output_is_bool = BooleanBuilder::with_capacity(n);
-    let mut trace_outputs = ListBuilder::new(Int32Builder::new());
+    let mut trace_output_kind = UInt8Builder::with_capacity(n);
+    let mut trace_outputs_lo = ListBuilder::new(Int64Builder::new());
+    let mut trace_outputs_hi = ListBuilder::new(Int64Builder::new());
 
     for r in chunk {
         id.append_value(r.id);
@@ -165,33 +174,42 @@ fn build_record_batch(
         anchor_static_steps.append_value(r.anchor_static_steps);
         anchor_trace_steps.append_value(r.anchor_trace_steps);
         anchor_peak_nodes.append_value(r.anchor_peak_nodes);
+        anchor_dup_count.append_value(r.anchor_dup_count);
 
         append_u8_slice(&mut equiv_tokens, &r.equiv_tokens);
         equiv_size.append_value(r.equiv_size);
         equiv_trace_steps.append_value(r.equiv_trace_steps);
         equiv_peak_nodes.append_value(r.equiv_peak_nodes);
+        equiv_dup_count.append_value(r.equiv_dup_count);
 
         append_u8_slice(&mut best_tokens, &r.best_tokens);
         best_size.append_value(r.best_size);
         best_trace_steps.append_value(r.best_trace_steps);
         best_peak_nodes.append_value(r.best_peak_nodes);
+        best_dup_count.append_value(r.best_dup_count);
 
         append_u8_slice(&mut neg_tokens, &r.neg_tokens);
         neg_size.append_value(r.neg_size);
         neg_trace_steps.append_value(r.neg_trace_steps);
         neg_peak_nodes.append_value(r.neg_peak_nodes);
+        neg_dup_count.append_value(r.neg_dup_count);
 
         for probe_toks in &r.trace_input_tokens {
             append_u8_slice(trace_input_tokens.values(), probe_toks);
         }
         trace_input_tokens.append(true);
 
-        trace_output_is_bool.append_value(r.trace_output_is_bool);
+        trace_output_kind.append_value(r.trace_output_kind);
 
-        for &v in &r.trace_outputs {
-            trace_outputs.values().append_value(v);
+        for &v in &r.trace_outputs_lo {
+            trace_outputs_lo.values().append_value(v);
         }
-        trace_outputs.append(true);
+        trace_outputs_lo.append(true);
+
+        for &v in &r.trace_outputs_hi {
+            trace_outputs_hi.values().append_value(v);
+        }
+        trace_outputs_hi.append(true);
     }
 
     let columns: Vec<ArrayRef> = vec![
@@ -205,21 +223,26 @@ fn build_record_batch(
         Arc::new(anchor_static_steps.finish()),
         Arc::new(anchor_trace_steps.finish()),
         Arc::new(anchor_peak_nodes.finish()),
+        Arc::new(anchor_dup_count.finish()),
         Arc::new(equiv_tokens.finish()),
         Arc::new(equiv_size.finish()),
         Arc::new(equiv_trace_steps.finish()),
         Arc::new(equiv_peak_nodes.finish()),
+        Arc::new(equiv_dup_count.finish()),
         Arc::new(best_tokens.finish()),
         Arc::new(best_size.finish()),
         Arc::new(best_trace_steps.finish()),
         Arc::new(best_peak_nodes.finish()),
+        Arc::new(best_dup_count.finish()),
         Arc::new(neg_tokens.finish()),
         Arc::new(neg_size.finish()),
         Arc::new(neg_trace_steps.finish()),
         Arc::new(neg_peak_nodes.finish()),
+        Arc::new(neg_dup_count.finish()),
         Arc::new(trace_input_tokens.finish()),
-        Arc::new(trace_output_is_bool.finish()),
-        Arc::new(trace_outputs.finish()),
+        Arc::new(trace_output_kind.finish()),
+        Arc::new(trace_outputs_lo.finish()),
+        Arc::new(trace_outputs_hi.finish()),
     ];
 
     Ok(RecordBatch::try_new(schema, columns)?)

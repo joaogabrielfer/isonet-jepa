@@ -23,6 +23,8 @@ pub enum FuzzOutcome {
         cand_total_steps: usize,
         orig_peak_nodes: usize,
         cand_peak_nodes: usize,
+        orig_dup_count: usize,
+        cand_dup_count: usize,
     },
     Counterexample {
         probe_index: usize,
@@ -31,7 +33,7 @@ pub enum FuzzOutcome {
     },
 }
 
-/// Build an extended fuzzing suite combining canonical probes with extra randomized edge inputs.
+/// Build an extended fuzzing suite combining canonical probes with extra randomized 64-bit edge inputs.
 pub fn build_fuzz_probes(ty: &Type, num_probes: usize, seed: u64) -> Vec<Vec<Expr>> {
     let (arg_tys, _) = ty.split_arrows();
     if arg_tys.is_empty() {
@@ -49,47 +51,28 @@ pub fn build_fuzz_probes(ty: &Type, num_probes: usize, seed: u64) -> Vec<Vec<Exp
         Expr::lam(Type::Int, Expr::Var(0)),
         Expr::lam(Type::Int, Expr::add(Expr::Var(0), Expr::Int(1))),
         Expr::lam(Type::Int, Expr::sub(Expr::Var(0), Expr::Int(3))),
-        Expr::lam(Type::Int, Expr::add(Expr::Var(0), Expr::Var(0))),
-        Expr::lam(Type::Int, Expr::sub(Expr::Int(7), Expr::Var(0))),
-        Expr::lam(
-            Type::Int,
-            Expr::if_expr(
-                Expr::lt(Expr::Var(0), Expr::Int(2)),
-                Expr::Int(-5),
-                Expr::add(Expr::Var(0), Expr::Int(4)),
-            ),
-        ),
+        Expr::lam(Type::Int, Expr::shl(Expr::Var(0), Expr::Int(1))),
+        Expr::lam(Type::Int, Expr::neg(Expr::Var(0))),
+        Expr::lam(Type::Int, Expr::max_expr(Expr::Var(0), Expr::Int(0))),
+        Expr::lam(Type::Int, Expr::bit_xor(Expr::Var(0), Expr::Int(15))),
     ];
-    let edge_ints: [i32; 8] = [0, 1, -1, 16, -16, 100, -100, i32::MAX / 2];
+    let edge_ints: [i64; 10] = [
+        0,
+        1,
+        -1,
+        16,
+        -16,
+        1024,
+        -1024,
+        1 << 30,
+        -(1 << 30),
+        i64::MAX / 4,
+    ];
 
     for i in base_k..num_probes {
         let mut tuple = Vec::with_capacity(arg_tys.len());
         for arg_ty in &arg_tys {
-            let expr = match arg_ty {
-                Type::Int => {
-                    if i % 4 == 0 {
-                        Expr::Int(edge_ints[rng.random_range(0..edge_ints.len())])
-                    } else {
-                        Expr::Int(rng.random_range(-64..=64))
-                    }
-                }
-                Type::Bool => Expr::Bool(rng.random_bool(0.5)),
-                Type::Arrow(a, b) if matches!((a.as_ref(), b.as_ref()), (Type::Int, Type::Int)) => {
-                    ho_pool[rng.random_range(0..ho_pool.len())].clone()
-                }
-                Type::Arrow(a, b)
-                    if matches!((a.as_ref(), b.as_ref()), (Type::Int, Type::Bool)) =>
-                {
-                    let k = rng.random_range(-8..=8);
-                    if rng.random_bool(0.5) {
-                        Expr::lam(Type::Int, Expr::lt(Expr::Var(0), Expr::Int(k)))
-                    } else {
-                        Expr::lam(Type::Int, Expr::eq(Expr::Var(0), Expr::Int(k)))
-                    }
-                }
-                other => default_val(other),
-            };
-            tuple.push(expr);
+            tuple.push(rand_probe_for_type(arg_ty, i, &edge_ints, &ho_pool, &mut rng));
         }
         probes.push(tuple);
     }
@@ -97,10 +80,59 @@ pub fn build_fuzz_probes(ty: &Type, num_probes: usize, seed: u64) -> Vec<Vec<Exp
     probes
 }
 
+fn rand_probe_for_type(
+    ty: &Type,
+    i: usize,
+    edge_ints: &[i64],
+    ho_pool: &[Expr],
+    rng: &mut StdRng,
+) -> Expr {
+    match ty {
+        Type::Int => {
+            if i % 4 == 0 {
+                Expr::Int(edge_ints[rng.random_range(0..edge_ints.len())])
+            } else {
+                Expr::Int(rng.random_range(-64..=64))
+            }
+        }
+        Type::Bool => Expr::Bool(rng.random_bool(0.5)),
+        Type::Vec2 => Expr::vpack(
+            rand_probe_for_type(&Type::Int, i, edge_ints, ho_pool, rng),
+            rand_probe_for_type(&Type::Int, i + 1, edge_ints, ho_pool, rng),
+        ),
+        Type::Pair(a, b) => Expr::pair(
+            rand_probe_for_type(a, i, edge_ints, ho_pool, rng),
+            rand_probe_for_type(b, i + 1, edge_ints, ho_pool, rng),
+        ),
+        Type::Option(inner) => {
+            if rng.random_bool(0.3) {
+                Expr::none((**inner).clone())
+            } else {
+                Expr::some(rand_probe_for_type(inner, i, edge_ints, ho_pool, rng))
+            }
+        }
+        Type::Arrow(a, b) if matches!((a.as_ref(), b.as_ref()), (Type::Int, Type::Int)) => {
+            ho_pool[rng.random_range(0..ho_pool.len())].clone()
+        }
+        Type::Arrow(a, b) if matches!((a.as_ref(), b.as_ref()), (Type::Int, Type::Bool)) => {
+            let k = rng.random_range(-8..=8);
+            if rng.random_bool(0.5) {
+                Expr::lam(Type::Int, Expr::lt(Expr::Var(0), Expr::Int(k)))
+            } else {
+                Expr::lam(Type::Int, Expr::eq(Expr::Var(0), Expr::Int(k)))
+            }
+        }
+        other => default_val(other),
+    }
+}
+
 fn default_val(ty: &Type) -> Expr {
     match ty {
         Type::Int => Expr::Int(0),
         Type::Bool => Expr::Bool(false),
+        Type::Vec2 => Expr::vsplat(Expr::Int(0)),
+        Type::Pair(a, b) => Expr::pair(default_val(a), default_val(b)),
+        Type::Option(t) => Expr::none((**t).clone()),
         Type::Arrow(a, b) => Expr::lam((**a).clone(), default_val(b)),
     }
 }
@@ -141,5 +173,7 @@ pub fn fuzz_equiv(
         cand_total_steps: p_cand.total_trace_steps,
         orig_peak_nodes: p_orig.max_peak_nodes,
         cand_peak_nodes: p_cand.max_peak_nodes,
+        orig_dup_count: p_orig.total_dup_count,
+        cand_dup_count: p_cand.total_dup_count,
     })
 }

@@ -1,10 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
-/// Unique identifier for a node in an Interaction Net.
 pub type NodeId = usize;
 
-/// A specific port on a node (`slot == 0` is the principal port; `slot >= 1` are auxiliary ports).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Port {
     pub node: NodeId,
@@ -29,133 +27,189 @@ impl Port {
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UnOpKind {
+    Neg,
+    Not,
+    VSplat,
+    VExt0,
+    VExt1,
+}
+
+impl UnOpKind {
+    pub fn apply(self, arg: Agent) -> Option<Agent> {
+        match (self, arg) {
+            (UnOpKind::Neg, Agent::IntVal(n)) => Some(Agent::IntVal(n.wrapping_neg())),
+            (UnOpKind::Not, Agent::BoolVal(b)) => Some(Agent::BoolVal(!b)),
+            (UnOpKind::VSplat, Agent::IntVal(n)) => Some(Agent::Vec2Val(n, n)),
+            (UnOpKind::VExt0, Agent::Vec2Val(a, _)) => Some(Agent::IntVal(a)),
+            (UnOpKind::VExt1, Agent::Vec2Val(_, b)) => Some(Agent::IntVal(b)),
+            _ => None,
+        }
+    }
+
+    /// Cranelift-calibrated native cost weight for this unary op.
+    #[inline]
+    pub const fn cost_weight(self) -> usize {
+        match self {
+            UnOpKind::Neg | UnOpKind::Not | UnOpKind::VSplat | UnOpKind::VExt0 | UnOpKind::VExt1 => 1,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BinOpKind {
     Add,
     Sub,
+    Mul,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Min,
+    Max,
     Eq,
     Lt,
+    Le,
+    VPack,
+    VAdd,
+    VSub,
+    VMul,
+    VMin,
+    VMax,
 }
 
 impl BinOpKind {
-    pub fn apply(self, lhs: i32, rhs: i32) -> Agent {
-        match self {
+    pub fn apply_int(self, lhs: i64, rhs: i64) -> Option<Agent> {
+        Some(match self {
             BinOpKind::Add => Agent::IntVal(lhs.wrapping_add(rhs)),
             BinOpKind::Sub => Agent::IntVal(lhs.wrapping_sub(rhs)),
+            BinOpKind::Mul => Agent::IntVal(lhs.wrapping_mul(rhs)),
+            BinOpKind::BitAnd => Agent::IntVal(lhs & rhs),
+            BinOpKind::BitOr => Agent::IntVal(lhs | rhs),
+            BinOpKind::BitXor => Agent::IntVal(lhs ^ rhs),
+            BinOpKind::Shl => Agent::IntVal(lhs.wrapping_shl((rhs & 63) as u32)),
+            BinOpKind::Shr => Agent::IntVal(lhs.wrapping_shr((rhs & 63) as u32)),
+            BinOpKind::Min => Agent::IntVal(lhs.min(rhs)),
+            BinOpKind::Max => Agent::IntVal(lhs.max(rhs)),
             BinOpKind::Eq => Agent::BoolVal(lhs == rhs),
             BinOpKind::Lt => Agent::BoolVal(lhs < rhs),
+            BinOpKind::Le => Agent::BoolVal(lhs <= rhs),
+            BinOpKind::VPack => Agent::Vec2Val(lhs, rhs),
+            _ => return None,
+        })
+    }
+
+    pub fn apply_vec2(self, a: (i64, i64), b: (i64, i64)) -> Option<Agent> {
+        Some(match self {
+            BinOpKind::VAdd => Agent::Vec2Val(a.0.wrapping_add(b.0), a.1.wrapping_add(b.1)),
+            BinOpKind::VSub => Agent::Vec2Val(a.0.wrapping_sub(b.0), a.1.wrapping_sub(b.1)),
+            BinOpKind::VMul => Agent::Vec2Val(a.0.wrapping_mul(b.0), a.1.wrapping_mul(b.1)),
+            BinOpKind::VMin => Agent::Vec2Val(a.0.min(b.0), a.1.min(b.1)),
+            BinOpKind::VMax => Agent::Vec2Val(a.0.max(b.0), a.1.max(b.1)),
+            _ => return None,
+        })
+    }
+
+    /// Cranelift-calibrated native cost weight for completing this op (after lhs+rhs arrive).
+    /// Calibrated so SIMD ops (`VAdd`/`VSub`/`VMin`/`VMax` = 1, `VMul` = 2) strictly beat
+    /// 2× scalar ops (`Add` = 2, `Mul` = 4), and bit-shifts (`Shl` = 1) beat `Mul` (= 4)!
+    #[inline]
+    pub const fn cost_weight(self) -> usize {
+        match self {
+            BinOpKind::VPack => 1,
+            BinOpKind::VAdd | BinOpKind::VSub | BinOpKind::VMin | BinOpKind::VMax => 1,
+            BinOpKind::VMul => 2,
+            BinOpKind::BitAnd | BinOpKind::BitOr | BinOpKind::BitXor | BinOpKind::Shl | BinOpKind::Shr => 1,
+            BinOpKind::Add | BinOpKind::Sub | BinOpKind::Min | BinOpKind::Max | BinOpKind::Eq | BinOpKind::Lt | BinOpKind::Le => 2,
+            BinOpKind::Mul => 4,
         }
     }
 }
 
-/// Interaction Net agents (Lafont + Lamping/Asperti level-indexed optimal sharing + primitives).
+/// Interaction Net agents for Milo-Core v3 (Lamping/Asperti optimal sharing + 64-bit ops + ADTs + SIMD).
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Agent {
-    /// Sentinel root interface node (`NodeId(0)`). Only uses auxiliary port `slot = 1`.
     Root,
-    /// Lambda abstraction (`p0`: function value, `aux1`: param, `aux2`: body).
     Lam { level: i32 },
-    /// Application (`p0`: function, `aux1`: arg, `aux2`: result).
     App { level: i32 },
-    /// Duplicator / Fan (`p0`: input, `aux1`: copy1, `aux2`: copy2).
     Dup { level: i32 },
-    /// Dereliction delimiter (`p0`: input, `aux1`: output); shifts levels `> level` by `-1`.
     Croissant { level: i32 },
-    /// Promotion/digging delimiter (`p0`: input, `aux1`: output); shifts levels `>= level` by `+1`.
     Bracket { level: i32 },
-    /// Eraser (`p0`: value to discard).
     Era,
-    /// 32-bit signed integer value (`p0`: value).
-    IntVal(i32),
-    /// Boolean value (`p0`: value).
+    IntVal(i64),
     BoolVal(bool),
-    /// Binary integer op (`p0`: lhs, `aux1`: rhs, `aux2`: result).
+    Vec2Val(i64, i64),
+    UnOp { op: UnOpKind, level: i32 },
     BinOp { op: BinOpKind, level: i32 },
-    /// Partially applied binary op waiting for rhs (`p0`: rhs, `aux1`: result).
-    BinOpRhs {
-        op: BinOpKind,
-        lhs: i32,
-        level: i32,
-    },
-    /// Conditional (`p0`: cond, `aux1`: then, `aux2`: else, `aux3`: result).
+    BinOpIntRhs { op: BinOpKind, lhs: i64, level: i32 },
+    BinOpVec2Rhs { op: BinOpKind, lhs: (i64, i64), level: i32 },
     If { level: i32 },
+    Pair { level: i32 },
+    Proj { take_snd: bool, level: i32 },
+    NoneVal,
+    Some { level: i32 },
+    MatchOpt { level: i32 },
 }
 
 impl Agent {
-    /// Number of auxiliary ports (`0..=3`).
     #[inline]
     pub const fn arity(self) -> u8 {
         match self {
-            Agent::Era | Agent::IntVal(_) | Agent::BoolVal(_) => 0,
-            Agent::Root | Agent::Croissant { .. } | Agent::Bracket { .. } | Agent::BinOpRhs { .. } => 1,
-            Agent::Lam { .. } | Agent::App { .. } | Agent::Dup { .. } | Agent::BinOp { .. } => 2,
-            Agent::If { .. } => 3,
+            Agent::Era | Agent::IntVal(_) | Agent::BoolVal(_) | Agent::Vec2Val(_, _) | Agent::NoneVal => 0,
+            Agent::Root
+            | Agent::Croissant { .. }
+            | Agent::Bracket { .. }
+            | Agent::UnOp { .. }
+            | Agent::BinOpIntRhs { .. }
+            | Agent::BinOpVec2Rhs { .. }
+            | Agent::Proj { .. }
+            | Agent::Some { .. } => 1,
+            Agent::Lam { .. } | Agent::App { .. } | Agent::Dup { .. } | Agent::BinOp { .. } | Agent::Pair { .. } => 2,
+            Agent::If { .. } | Agent::MatchOpt { .. } => 3,
         }
     }
 
     #[inline]
-    pub const fn shift_bracket(self, b: i32) -> Self {
+    pub fn shift_bracket(self, b: i32) -> Self {
+        let s = |l: i32| if l >= b { l + 1 } else { l };
         match self {
-            Agent::Lam { level } => Agent::Lam {
-                level: if level >= b { level + 1 } else { level },
-            },
-            Agent::App { level } => Agent::App {
-                level: if level >= b { level + 1 } else { level },
-            },
-            Agent::Dup { level } => Agent::Dup {
-                level: if level >= b { level + 1 } else { level },
-            },
-            Agent::Croissant { level } => Agent::Croissant {
-                level: if level >= b { level + 1 } else { level },
-            },
-            Agent::Bracket { level } => Agent::Bracket {
-                level: if level >= b { level + 1 } else { level },
-            },
-            Agent::BinOp { op, level } => Agent::BinOp {
-                op,
-                level: if level >= b { level + 1 } else { level },
-            },
-            Agent::BinOpRhs { op, lhs, level } => Agent::BinOpRhs {
-                op,
-                lhs,
-                level: if level >= b { level + 1 } else { level },
-            },
-            Agent::If { level } => Agent::If {
-                level: if level >= b { level + 1 } else { level },
-            },
+            Agent::Lam { level } => Agent::Lam { level: s(level) },
+            Agent::App { level } => Agent::App { level: s(level) },
+            Agent::Dup { level } => Agent::Dup { level: s(level) },
+            Agent::Croissant { level } => Agent::Croissant { level: s(level) },
+            Agent::Bracket { level } => Agent::Bracket { level: s(level) },
+            Agent::UnOp { op, level } => Agent::UnOp { op, level: s(level) },
+            Agent::BinOp { op, level } => Agent::BinOp { op, level: s(level) },
+            Agent::BinOpIntRhs { op, lhs, level } => Agent::BinOpIntRhs { op, lhs, level: s(level) },
+            Agent::BinOpVec2Rhs { op, lhs, level } => Agent::BinOpVec2Rhs { op, lhs, level: s(level) },
+            Agent::If { level } => Agent::If { level: s(level) },
+            Agent::Pair { level } => Agent::Pair { level: s(level) },
+            Agent::Proj { take_snd, level } => Agent::Proj { take_snd, level: s(level) },
+            Agent::Some { level } => Agent::Some { level: s(level) },
+            Agent::MatchOpt { level } => Agent::MatchOpt { level: s(level) },
             other => other,
         }
     }
 
     #[inline]
-    pub const fn shift_croissant(self, c: i32) -> Self {
+    pub fn shift_croissant(self, c: i32) -> Self {
+        let s = |l: i32| if l > c { l - 1 } else { l };
         match self {
-            Agent::Lam { level } => Agent::Lam {
-                level: if level > c { level - 1 } else { level },
-            },
-            Agent::App { level } => Agent::App {
-                level: if level > c { level - 1 } else { level },
-            },
-            Agent::Dup { level } => Agent::Dup {
-                level: if level > c { level - 1 } else { level },
-            },
-            Agent::Croissant { level } => Agent::Croissant {
-                level: if level > c { level - 1 } else { level },
-            },
-            Agent::Bracket { level } => Agent::Bracket {
-                level: if level > c { level - 1 } else { level },
-            },
-            Agent::BinOp { op, level } => Agent::BinOp {
-                op,
-                level: if level > c { level - 1 } else { level },
-            },
-            Agent::BinOpRhs { op, lhs, level } => Agent::BinOpRhs {
-                op,
-                lhs,
-                level: if level > c { level - 1 } else { level },
-            },
-            Agent::If { level } => Agent::If {
-                level: if level > c { level - 1 } else { level },
-            },
+            Agent::Lam { level } => Agent::Lam { level: s(level) },
+            Agent::App { level } => Agent::App { level: s(level) },
+            Agent::Dup { level } => Agent::Dup { level: s(level) },
+            Agent::Croissant { level } => Agent::Croissant { level: s(level) },
+            Agent::Bracket { level } => Agent::Bracket { level: s(level) },
+            Agent::UnOp { op, level } => Agent::UnOp { op, level: s(level) },
+            Agent::BinOp { op, level } => Agent::BinOp { op, level: s(level) },
+            Agent::BinOpIntRhs { op, lhs, level } => Agent::BinOpIntRhs { op, lhs, level: s(level) },
+            Agent::BinOpVec2Rhs { op, lhs, level } => Agent::BinOpVec2Rhs { op, lhs, level: s(level) },
+            Agent::If { level } => Agent::If { level: s(level) },
+            Agent::Pair { level } => Agent::Pair { level: s(level) },
+            Agent::Proj { take_snd, level } => Agent::Proj { take_snd, level: s(level) },
+            Agent::Some { level } => Agent::Some { level: s(level) },
+            Agent::MatchOpt { level } => Agent::MatchOpt { level: s(level) },
             other => other,
         }
     }
@@ -168,7 +222,6 @@ pub(crate) struct Node {
     pub alive: bool,
 }
 
-/// An Interaction Net with O(1) node allocation, rewiring, and active-pair queueing.
 #[derive(Clone, Debug)]
 pub struct Net {
     pub(crate) nodes: Vec<Node>,
@@ -204,17 +257,14 @@ impl Net {
         }
     }
 
-    /// Number of currently live non-root agents in the net.
     pub fn live_node_count(&self) -> usize {
         self.live_nodes
     }
 
-    /// Peak number of simultaneously live non-root agents observed (exact space cost).
     pub fn peak_live_node_count(&self) -> usize {
         self.peak_live_nodes
     }
 
-    /// Allocate a fresh node with the given agent.
     pub fn alloc(&mut self, agent: Agent) -> NodeId {
         let sentinel = Port::new(usize::MAX, 0);
         self.live_nodes += 1;
@@ -239,7 +289,6 @@ impl Net {
         }
     }
 
-    /// Free a node after its ports have been rewired.
     pub fn free(&mut self, id: NodeId) {
         debug_assert!(id != Self::ROOT_NODE);
         debug_assert!(self.nodes[id].alive);
@@ -263,8 +312,6 @@ impl Net {
         self.nodes[p.node].ports[p.slot as usize]
     }
 
-    /// Wire two ports together symmetrically. If both are principal ports (`slot == 0`),
-    /// push `(a.node, b.node)` onto the active pair queue.
     #[inline]
     pub fn connect(&mut self, a: Port, b: Port) {
         self.nodes[a.node].ports[a.slot as usize] = b;
@@ -275,7 +322,6 @@ impl Net {
         }
     }
 
-    /// Port connected to the sentinel root output.
     #[inline]
     pub fn root_target(&self) -> Port {
         self.neighbor(Self::ROOT_PORT)

@@ -8,10 +8,10 @@ use rand::SeedableRng;
 use std::collections::HashMap;
 
 #[test]
-fn egraph_simplifies_algebraic_and_beta_eta() {
+fn egraph_simplifies_milo_core_algebraic_adt_and_simd() {
     let mut rng = StdRng::seed_from_u64(1);
 
-    // λx:Int. (x + 0) + (x - x)  ==>  λx:Int. x
+    // 1. λx:Int. (x + 0) + (x - x) ==> λx:Int. x
     let expr = Expr::lam(
         Type::Int,
         Expr::add(
@@ -20,39 +20,77 @@ fn egraph_simplifies_algebraic_and_beta_eta() {
         ),
     );
     let ty = check_closed(&expr).unwrap();
-    let res = saturate_and_sample(&expr, &ty, RuleSet::Core, 72, &mut rng);
+    let res = saturate_and_sample(&expr, &ty, RuleSet::Core, 80, &mut rng);
     assert_eq!(res.best_expr, Expr::lam(Type::Int, Expr::Var(0)));
 
-    // (λx:Int. x + 3) 4  ==>  7
-    let beta_expr = Expr::app(
-        Expr::lam(Type::Int, Expr::add(Expr::Var(0), Expr::Int(3))),
-        Expr::Int(4),
+    // 2. Strength reduction: λx:Int. x * 8 ==> λx:Int. x << 3
+    let mul8 = Expr::lam(Type::Int, Expr::mul(Expr::Var(0), Expr::Int(8)));
+    let res_sr = saturate_and_sample(&mul8, &ty, RuleSet::Extended, 80, &mut rng);
+    assert_eq!(
+        res_sr.best_expr,
+        Expr::lam(Type::Int, Expr::shl(Expr::Var(0), Expr::Int(3)))
     );
-    let res2 = saturate_and_sample(&beta_expr, &Type::Int, RuleSet::Core, 72, &mut rng);
-    assert_eq!(res2.best_expr, Expr::Int(7));
 
-    // Extended held-out rule: λx:Int. 0 - (0 - x)  ==>  λx:Int. x
-    let neg_neg = Expr::lam(
+    // 3. Pair deforestation: λx:Int. λy:Int. fst (pair (x + 1) y) ==> λx. λy. x + 1
+    let pair_ty = Type::arrow(Type::Int, Type::arrow(Type::Int, Type::Int));
+    let deforest = Expr::lam(
         Type::Int,
-        Expr::sub(Expr::Int(0), Expr::sub(Expr::Int(0), Expr::Var(0))),
+        Expr::lam(
+            Type::Int,
+            Expr::fst(Expr::pair(Expr::add(Expr::Var(1), Expr::Int(1)), Expr::Var(0))),
+        ),
     );
-    let res_ext = saturate_and_sample(&neg_neg, &ty, RuleSet::Extended, 72, &mut rng);
-    assert_eq!(res_ext.best_expr, Expr::lam(Type::Int, Expr::Var(0)));
+    let res_pair = saturate_and_sample(&deforest, &pair_ty, RuleSet::Core, 80, &mut rng);
+    assert_eq!(
+        res_pair.best_expr,
+        Expr::lam(
+            Type::Int,
+            Expr::lam(Type::Int, Expr::add(Expr::Var(1), Expr::Int(1)))
+        )
+    );
+
+    // 4. Scalar -> SIMD SLP vectorization:
+    //    λu:Vec2. λv:Vec2. vpack (vext0 u + vext0 v) (vext1 u + vext1 v) ==> λu. λv. vadd u v
+    let vec_ty = Type::arrow(Type::Vec2, Type::arrow(Type::Vec2, Type::Vec2));
+    let scalar_2lane = Expr::lam(
+        Type::Vec2,
+        Expr::lam(
+            Type::Vec2,
+            Expr::vpack(
+                Expr::add(Expr::vext0(Expr::Var(1)), Expr::vext0(Expr::Var(0))),
+                Expr::add(Expr::vext1(Expr::Var(1)), Expr::vext1(Expr::Var(0))),
+            ),
+        ),
+    );
+    let res_simd = saturate_and_sample(&scalar_2lane, &vec_ty, RuleSet::Extended, 80, &mut rng);
+    assert!(
+        res_simd.best_expr.uses_simd(),
+        "expected SIMD expression, got {}",
+        res_simd.best_expr
+    );
+    assert_eq!(
+        res_simd.best_expr,
+        Expr::lam(
+            Type::Vec2,
+            Expr::lam(Type::Vec2, Expr::vadd(Expr::Var(1), Expr::Var(0)))
+        )
+    );
 }
 
 #[test]
 fn pipeline_records_are_sound_and_leak_free() {
     let cfg = PipelineConfig {
-        count: 500,
+        count: 400,
         seed: 12345,
+        rule_set: RuleSet::Extended,
+        boost_proposals: 4,
         ..PipelineConfig::default()
     };
     let (records, stats) = generate_dataset(&cfg);
-    assert_eq!(records.len(), 500);
-    assert_eq!(stats.generated, 500);
-    assert!(stats.improved_by_egg > 50, "expected nontrivial egg improvements");
+    assert_eq!(records.len(), 400);
+    assert_eq!(stats.generated, 400);
+    assert!(stats.improved_by_egg > 40, "expected nontrivial egg improvements");
 
-    // Verify zero semantic leakage across splits: identical behavior_hash => identical split.
     let mut hash_to_split: HashMap<u64, String> = HashMap::new();
 
     for r in &records {
@@ -62,7 +100,6 @@ fn pipeline_records_are_sound_and_leak_free() {
             hash_to_split.insert(r.behavior_hash, r.split.clone());
         }
 
-        // Detokenize and re-verify types + semantics on probes.
         let anchor = detokenize_ids(&r.anchor_tokens).unwrap();
         let equiv = detokenize_ids(&r.equiv_tokens).unwrap();
         let best = detokenize_ids(&r.best_tokens).unwrap();
@@ -90,10 +127,10 @@ fn pipeline_records_are_sound_and_leak_free() {
             "hard negative did not diverge from A!"
         );
         assert!(r.best_trace_steps <= r.anchor_trace_steps);
+        assert_eq!(r.trace_outputs_lo.len(), r.trace_outputs_hi.len());
     }
 
-    // Smoke test both exporters into a temporary dir
-    let tmp = std::env::temp_dir().join("isonet_jepa_datagen_test");
+    let tmp = std::env::temp_dir().join("isonet_jepa_datagen_v3_test");
     let jsonl_path = tmp.join("sample.jsonl");
     let parquet_path = tmp.join("sample.parquet");
     write_jsonl(&jsonl_path, &records).unwrap();

@@ -26,3 +26,9 @@ In **Unison** (and **Blood**), the canonical, nameless (De Bruijn), content-addr
 - Define a compact ~18–20 node **`Milo-Core`** De Bruijn AST (`i64` + `Const(0..7)` constant pool, `Mul`/`Div`/`Rem`/`Neg`/`Le`, `Pair`/`Fst`/`Snd`, tagged `Ctor`/`Match`).
 - Round-trip `milo-ir → Milo-Core → isonet-jepa + egg + Z3 → milo-ir` on pure functions and pure sub-DAGs (with opaque lifting for effectful/unsupported ops), feeding both `milo-vm` and future Cranelift / Wasm backends.
 - Train a **Dynamic Autonomous Looped Transformer** (no finite `step_emb`, randomized `T ~ Uniform(2, 12)` + Truncated BPTT, dynamic fixed-point halting `||h_t − h_{t-1}|| < ε`) on Modal `L40S`, then export weights (~12M fp16) to pure Rust (`candle`/`ort`) for an opt-in `milo build --superopt` tier.
+
+### Milo Agent Caveats Tracked & Addressed
+1. **64-bit Trapping Overflow (`bvsaddo`/`bvssubo`/`bvsmulo`):** `Milo-Core` v3 uses 64-bit `i64`, and `verifier` supports a `--trap-overflow` Z3 mode checking exact `(trapped_lhs == trapped_rhs) && (!trapped => val_lhs == val_rhs)` equivalence so associative rewrites like `(a + b) + c -> a + (b + c)` are rejected whenever overflow behavior can differ.
+2. **Cost-model alignment:** v3 uses Cranelift-calibrated op weights + `peak_live_nodes` + `dup_count`; once Milo has VM/Cranelift timing hooks, swap only the tiny `CostHead` $C_\omega(z)$ on real measured VM/native costs while keeping $E_\theta$ frozen.
+3. **Scope & purity:** Recursive calls stay opaque (`QF_UFBV`), translator gets dedicated round-trip tests, and purity boundary hooks into Milo M5.
+4. **Shipping bar:** Always benchmark against `egg + Z3` alone on real Milo programs (including future self-hosted Milo compiler IR).

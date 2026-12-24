@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// One complete verified training tuple exported by `data-gen`.
+/// One complete verified Milo-Core v3 training tuple exported by `data-gen`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DataRecord {
     pub id: u64,
@@ -28,31 +28,37 @@ pub struct DataRecord {
     pub anchor_static_steps: u32,
     pub anchor_trace_steps: u32,
     pub anchor_peak_nodes: u32,
+    pub anchor_dup_count: u32,
 
     /// Distinct semantics-preserving equivalent AST (`A_eq != A`).
     pub equiv_tokens: Vec<u8>,
     pub equiv_size: u32,
     pub equiv_trace_steps: u32,
     pub equiv_peak_nodes: u32,
+    pub equiv_dup_count: u32,
 
     /// Lowest-cost equivalent AST extracted by `egg` (and optional stochastic booster).
     pub best_tokens: Vec<u8>,
     pub best_size: u32,
     pub best_trace_steps: u32,
     pub best_peak_nodes: u32,
+    pub best_dup_count: u32,
 
     /// Verified 1-node semantically divergent hard negative (`A_neg`).
     pub neg_tokens: Vec<u8>,
     pub neg_size: u32,
     pub neg_trace_steps: u32,
     pub neg_peak_nodes: u32,
+    pub neg_dup_count: u32,
 
     /// Execution trace inputs: one `Vec<u8>` per probe (multiple args separated by `Token::Eos`).
     pub trace_input_tokens: Vec<Vec<u8>>,
-    /// True if trace outputs are `Bool` (`0`/`1`), false if `Int` (`i32`).
-    pub trace_output_is_bool: bool,
-    /// Exact output value for each probe (`i32`, or `0`/`1` for `Bool`).
-    pub trace_outputs: Vec<i32>,
+    /// Output kind tag: `0 = Int(i64)`, `1 = Bool`, `2 = Vec2(i64, i64)`.
+    pub trace_output_kind: u8,
+    /// Lane 0 (or Int/Bool value) for each probe.
+    pub trace_outputs_lo: Vec<i64>,
+    /// Lane 1 for `Vec2` (0 for `Int`/`Bool`) for each probe.
+    pub trace_outputs_hi: Vec<i64>,
 }
 
 #[derive(Clone, Debug)]
@@ -95,9 +101,9 @@ pub struct PipelineStats {
 }
 
 fn assign_split(behavior_hash: u64) -> &'static str {
-    match behavior_hash % 100 {
-        0..=89 => "train",
-        90..=94 => "val",
+    match behavior_hash % 1000 {
+        0..=949 => "train",
+        950..=974 => "val",
         _ => "test",
     }
 }
@@ -106,6 +112,21 @@ fn encode_type_ids(ty: &Type) -> Vec<u8> {
     let mut toks = Vec::new();
     tokenize_type(ty, &mut toks);
     toks.into_iter().map(Token::to_id).collect()
+}
+
+fn is_better_profile(
+    cand: &crate::traces::ExecutionProfile,
+    cur: &crate::traces::ExecutionProfile,
+) -> bool {
+    (
+        cand.total_trace_steps,
+        cand.max_peak_nodes,
+        cand.total_dup_count,
+    ) < (
+        cur.total_trace_steps,
+        cur.max_peak_nodes,
+        cur.total_dup_count,
+    )
 }
 
 /// Generate `cfg.count` verified `DataRecord`s in memory (good for tests and <= 100k sets).
@@ -151,7 +172,7 @@ pub fn generate_dataset(cfg: &PipelineConfig) -> (Vec<DataRecord>, PipelineStats
 }
 
 /// Generate up to millions of verified `DataRecord`s streaming directly into Parquet
-/// in bounded row-group waves (~150 MB peak RAM even for 1M+ tuples).
+/// in bounded row-group waves (~150 MB peak RAM even for 2M+ tuples).
 pub fn generate_dataset_to_parquet(
     cfg: &PipelineConfig,
     path: &Path,
@@ -222,7 +243,7 @@ fn generate_chunk(
     );
     let mut out = Vec::with_capacity(want);
     let mut attempts = 0usize;
-    let max_attempts = want * 30;
+    let max_attempts = want * 35;
 
     while out.len() < want && attempts < max_attempts {
         attempts += 1;
@@ -235,7 +256,7 @@ fn generate_chunk(
     }
 
     let done = progress.fetch_add(out.len(), Ordering::Relaxed) + out.len();
-    if cfg.count >= 5_000 && (done % 50_000 < want || done >= cfg.count) {
+    if cfg.count >= 5_000 && (done % 100_000 < want || done >= cfg.count) {
         eprintln!("[data-gen] generated {done}/{} records...", cfg.count);
     }
     out
@@ -271,17 +292,16 @@ fn generate_one(cfg: &PipelineConfig, rng: &mut StdRng) -> Option<(DataRecord, b
         }
     };
 
-    let (best_expr, best_prof) = if equiv_prof.total_trace_steps < best_prof.total_trace_steps {
+    let (best_expr, best_prof) = if is_better_profile(&equiv_prof, &best_prof) {
         (equiv.clone(), equiv_prof.clone())
     } else {
         (best_expr, best_prof)
     };
-    let (mut best_expr, mut best_prof) =
-        if anchor_prof.total_trace_steps < best_prof.total_trace_steps {
-            (anchor.clone(), anchor_prof.clone())
-        } else {
-            (best_expr, best_prof)
-        };
+    let (mut best_expr, mut best_prof) = if is_better_profile(&anchor_prof, &best_prof) {
+        (anchor.clone(), anchor_prof.clone())
+    } else {
+        (best_expr, best_prof)
+    };
 
     // 2b. Optional fast stochastic contraction booster (discovers simplifications beyond `egg`)
     let mut did_boost = false;
@@ -292,7 +312,7 @@ fn generate_one(cfg: &PipelineConfig, rng: &mut StdRng) -> Option<(DataRecord, b
             if let Some((boosted_expr, boosted_prof)) = fast_stochastic_boost(
                 &best_expr,
                 &ty,
-                best_prof.total_trace_steps,
+                &best_prof,
                 &probes,
                 &anchor_outputs,
                 &verify_probes,
@@ -343,15 +363,17 @@ fn generate_one(cfg: &PipelineConfig, rng: &mut StdRng) -> Option<(DataRecord, b
         })
         .collect();
 
-    let trace_output_is_bool = anchor_prof
+    let trace_output_kind = anchor_prof
         .traces
         .first()
-        .is_some_and(|t| t.output.is_bool());
-    let trace_outputs: Vec<i32> = anchor_prof
-        .traces
-        .iter()
-        .map(|t| t.output.as_i32())
-        .collect();
+        .map_or(0, |t| t.output.kind_id());
+    let mut trace_outputs_lo = Vec::with_capacity(anchor_prof.traces.len());
+    let mut trace_outputs_hi = Vec::with_capacity(anchor_prof.traces.len());
+    for t in &anchor_prof.traces {
+        let (lo, hi) = t.output.lo_hi();
+        trace_outputs_lo.push(lo);
+        trace_outputs_hi.push(hi);
+    }
 
     let behavior_hash = anchor_prof.behavior_hash(&ty);
     let split = cfg
@@ -371,21 +393,26 @@ fn generate_one(cfg: &PipelineConfig, rng: &mut StdRng) -> Option<(DataRecord, b
             anchor_static_steps: anchor_prof.static_steps as u32,
             anchor_trace_steps: anchor_prof.total_trace_steps as u32,
             anchor_peak_nodes: anchor_prof.max_peak_nodes as u32,
+            anchor_dup_count: anchor_prof.total_dup_count as u32,
             equiv_tokens,
             equiv_size: equiv.size() as u32,
             equiv_trace_steps: equiv_prof.total_trace_steps as u32,
             equiv_peak_nodes: equiv_prof.max_peak_nodes as u32,
+            equiv_dup_count: equiv_prof.total_dup_count as u32,
             best_tokens,
             best_size: best_expr.size() as u32,
             best_trace_steps: best_prof.total_trace_steps as u32,
             best_peak_nodes: best_prof.max_peak_nodes as u32,
+            best_dup_count: best_prof.total_dup_count as u32,
             neg_tokens,
             neg_size: neg.size() as u32,
             neg_trace_steps: neg_prof.total_trace_steps as u32,
             neg_peak_nodes: neg_prof.max_peak_nodes as u32,
+            neg_dup_count: neg_prof.total_dup_count as u32,
             trace_input_tokens,
-            trace_output_is_bool,
-            trace_outputs,
+            trace_output_kind,
+            trace_outputs_lo,
+            trace_outputs_hi,
         },
         did_boost,
     ))
@@ -395,7 +422,7 @@ fn generate_one(cfg: &PipelineConfig, rng: &mut StdRng) -> Option<(DataRecord, b
 fn fast_stochastic_boost(
     start: &Expr,
     expected_ty: &Type,
-    start_steps: usize,
+    start_prof: &crate::traces::ExecutionProfile,
     probes: &[Vec<Expr>],
     target_outputs: &[crate::traces::GroundOutput],
     verify_probes: &[Vec<Expr>],
@@ -406,8 +433,8 @@ fn fast_stochastic_boost(
     rng: &mut StdRng,
 ) -> Option<(Expr, crate::traces::ExecutionProfile)> {
     let mut best_expr = start.clone();
-    let mut best_steps = start_steps;
-    let mut best_prof: Option<crate::traces::ExecutionProfile> = None;
+    let mut best_prof = start_prof.clone();
+    let mut improved = false;
 
     for _ in 0..budget {
         let mut cands = Vec::new();
@@ -435,21 +462,25 @@ fn fast_stochastic_boost(
         let Ok(prof) = run_execution_profile(&cand, probes, fuel) else {
             continue;
         };
-        if prof.total_trace_steps < best_steps && prof.outputs() == target_outputs {
+        if is_better_profile(&prof, &best_prof) && prof.outputs() == target_outputs {
             if let Ok(wide_p) = run_execution_profile(&cand, verify_probes, fuel) {
                 if wide_p.outputs() == wide_outputs {
-                    best_steps = prof.total_trace_steps;
                     best_expr = cand;
-                    best_prof = Some(prof);
+                    best_prof = prof;
+                    improved = true;
                 }
             }
         }
     }
 
-    best_prof.map(|p| (best_expr, p))
+    if improved {
+        Some((best_expr, best_prof))
+    } else {
+        None
+    }
 }
 
-fn collect_fast_contractions(expr: &Expr, env: &mut Vec<Type>, out: &mut Vec<Expr>) {
+pub fn collect_fast_contractions(expr: &Expr, env: &mut Vec<Type>, out: &mut Vec<Expr>) {
     let Ok(my_ty) = core_lang::type_check(expr, env) else {
         return;
     };
@@ -461,7 +492,7 @@ fn collect_fast_contractions(expr: &Expr, env: &mut Vec<Type>, out: &mut Vec<Exp
             }
         }
     }
-    match my_ty {
+    match &my_ty {
         Type::Int => {
             for c in [0, 1, -1] {
                 if *expr != Expr::Int(c) {
@@ -476,30 +507,94 @@ fn collect_fast_contractions(expr: &Expr, env: &mut Vec<Type>, out: &mut Vec<Exp
                 }
             }
         }
-        Type::Arrow(_, _) => {}
+        Type::Vec2 => {
+            let z = Expr::vsplat(Expr::Int(0));
+            if *expr != z {
+                out.push(z);
+            }
+        }
+        Type::Option(inner) => {
+            let n = Expr::none((**inner).clone());
+            if *expr != n {
+                out.push(n);
+            }
+        }
+        Type::Pair(_, _) | Type::Arrow(_, _) => {}
     }
 
     match expr {
-        Expr::Add(a, b) | Expr::Sub(a, b) => {
+        Expr::Add(a, b)
+        | Expr::Sub(a, b)
+        | Expr::Mul(a, b)
+        | Expr::BitAnd(a, b)
+        | Expr::BitOr(a, b)
+        | Expr::BitXor(a, b)
+        | Expr::Shl(a, b)
+        | Expr::Shr(a, b)
+        | Expr::Min(a, b)
+        | Expr::Max(a, b)
+        | Expr::VAdd(a, b)
+        | Expr::VSub(a, b)
+        | Expr::VMul(a, b)
+        | Expr::VMin(a, b)
+        | Expr::VMax(a, b) => {
             out.push((**a).clone());
             out.push((**b).clone());
             let mut sub_a = Vec::new();
             collect_fast_contractions(a, env, &mut sub_a);
             for sa in sub_a {
-                out.push(if matches!(expr, Expr::Add(_, _)) {
-                    Expr::add(sa, (**b).clone())
-                } else {
-                    Expr::sub(sa, (**b).clone())
-                });
+                out.push(rebuild_bin(expr, sa, (**b).clone()));
             }
             let mut sub_b = Vec::new();
             collect_fast_contractions(b, env, &mut sub_b);
             for sb in sub_b {
-                out.push(if matches!(expr, Expr::Add(_, _)) {
-                    Expr::add((**a).clone(), sb)
-                } else {
-                    Expr::sub((**a).clone(), sb)
-                });
+                out.push(rebuild_bin(expr, (**a).clone(), sb));
+            }
+        }
+        Expr::Neg(a) => {
+            out.push((**a).clone());
+            if let Expr::Neg(inner) = a.as_ref() {
+                out.push((**inner).clone());
+            }
+        }
+        Expr::Not(a) => {
+            out.push((**a).clone());
+            if let Expr::Not(inner) = a.as_ref() {
+                out.push((**inner).clone());
+            }
+        }
+        Expr::Fst(p) => {
+            if let Expr::Pair(a, _) = p.as_ref() {
+                out.push((**a).clone());
+            }
+        }
+        Expr::Snd(p) => {
+            if let Expr::Pair(_, b) = p.as_ref() {
+                out.push((**b).clone());
+            }
+        }
+        Expr::VExt0(v) => match v.as_ref() {
+            Expr::VPack(a, _) => out.push((**a).clone()),
+            Expr::VSplat(x) => out.push((**x).clone()),
+            _ => {}
+        },
+        Expr::VExt1(v) => match v.as_ref() {
+            Expr::VPack(_, b) => out.push((**b).clone()),
+            Expr::VSplat(x) => out.push((**x).clone()),
+            _ => {}
+        },
+        Expr::MatchOpt(opt, on_none, some_fn) => {
+            out.push((**on_none).clone());
+            match opt.as_ref() {
+                Expr::None(_) => out.push((**on_none).clone()),
+                Expr::Some(x) => {
+                    if let Expr::Lam(_, body) = some_fn.as_ref() {
+                        out.push(Expr::beta_subst(body, x));
+                    } else {
+                        out.push(Expr::app((**some_fn).clone(), (**x).clone()));
+                    }
+                }
+                _ => {}
             }
         }
         Expr::If(c, t, e) => {
@@ -531,5 +626,26 @@ fn collect_fast_contractions(expr: &Expr, env: &mut Vec<Type>, out: &mut Vec<Exp
             }
         }
         _ => {}
+    }
+}
+
+fn rebuild_bin(template: &Expr, a: Expr, b: Expr) -> Expr {
+    match template {
+        Expr::Add(_, _) => Expr::add(a, b),
+        Expr::Sub(_, _) => Expr::sub(a, b),
+        Expr::Mul(_, _) => Expr::mul(a, b),
+        Expr::BitAnd(_, _) => Expr::bit_and(a, b),
+        Expr::BitOr(_, _) => Expr::bit_or(a, b),
+        Expr::BitXor(_, _) => Expr::bit_xor(a, b),
+        Expr::Shl(_, _) => Expr::shl(a, b),
+        Expr::Shr(_, _) => Expr::shr(a, b),
+        Expr::Min(_, _) => Expr::min_expr(a, b),
+        Expr::Max(_, _) => Expr::max_expr(a, b),
+        Expr::VAdd(_, _) => Expr::vadd(a, b),
+        Expr::VSub(_, _) => Expr::vsub(a, b),
+        Expr::VMul(_, _) => Expr::vmul(a, b),
+        Expr::VMin(_, _) => Expr::vmin(a, b),
+        Expr::VMax(_, _) => Expr::vmax(a, b),
+        _ => unreachable!(),
     }
 }

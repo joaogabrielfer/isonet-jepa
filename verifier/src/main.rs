@@ -4,8 +4,8 @@ use data_gen::traces::{canonical_probes, run_execution_profile};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufWriter, Write};
 use verifier::{
-    check_equiv_z3, egg_superoptimize, emit_equiv_smt2, fuzz_equiv, mcmc_superoptimize,
-    BaselineResult, FuzzOutcome, SmtOutcome,
+    check_equiv_z3_with_opts, egg_superoptimize, emit_equiv_smt2_with_opts, fuzz_equiv,
+    mcmc_superoptimize, BaselineResult, FuzzOutcome, SmtOutcome,
 };
 
 #[derive(Deserialize)]
@@ -20,6 +20,8 @@ enum Request {
         fuel: usize,
         #[serde(default)]
         emit_smt2: bool,
+        #[serde(default)]
+        trap_overflow: bool,
         #[serde(default)]
         z3_bin: Option<String>,
     },
@@ -66,7 +68,7 @@ fn default_fuel() -> usize {
     100_000
 }
 fn default_max_tokens() -> usize {
-    72
+    80
 }
 fn default_budget() -> usize {
     200
@@ -84,6 +86,9 @@ enum Response {
         cand_steps: Option<usize>,
         orig_peak_nodes: Option<usize>,
         cand_peak_nodes: Option<usize>,
+        orig_dup_count: Option<usize>,
+        cand_dup_count: Option<usize>,
+        cand_uses_simd: bool,
         smt2: Option<String>,
         smt_outcome: Option<SmtOutcome>,
         orig_pretty: String,
@@ -93,6 +98,8 @@ enum Response {
         static_steps: usize,
         total_trace_steps: usize,
         peak_nodes: usize,
+        dup_count: usize,
+        uses_simd: bool,
         size: usize,
         depth: usize,
         pretty: String,
@@ -113,6 +120,7 @@ fn handle_request(req: Request) -> Response {
             probes,
             fuel,
             emit_smt2,
+            trap_overflow,
             z3_bin,
         } => {
             let orig = match detokenize_ids(&orig_tokens) {
@@ -123,6 +131,7 @@ fn handle_request(req: Request) -> Response {
                 Ok(e) => e,
                 Err(e) => return Response::Error { message: format!("cand detokenize: {e}") },
             };
+            let cand_uses_simd = cand.uses_simd();
 
             let fuzz = match fuzz_equiv(&orig, &cand, probes, fuel) {
                 Ok(f) => f,
@@ -136,6 +145,9 @@ fn handle_request(req: Request) -> Response {
                     cand_steps: None,
                     orig_peak_nodes: None,
                     cand_peak_nodes: None,
+                    orig_dup_count: None,
+                    cand_dup_count: None,
+                    cand_uses_simd,
                     smt2: None,
                     smt_outcome: None,
                     orig_pretty: orig.to_string(),
@@ -146,15 +158,17 @@ fn handle_request(req: Request) -> Response {
                     cand_total_steps,
                     orig_peak_nodes,
                     cand_peak_nodes,
+                    orig_dup_count,
+                    cand_dup_count,
                     ..
                 } => {
                     let smt2 = if emit_smt2 {
-                        emit_equiv_smt2(&orig, &cand).ok()
+                        emit_equiv_smt2_with_opts(&orig, &cand, trap_overflow).ok()
                     } else {
                         None
                     };
                     let smt_outcome = if let Some(bin) = z3_bin {
-                        check_equiv_z3(&orig, &cand, &bin, 2000).ok()
+                        check_equiv_z3_with_opts(&orig, &cand, &bin, 2000, trap_overflow).ok()
                     } else {
                         None
                     };
@@ -164,6 +178,9 @@ fn handle_request(req: Request) -> Response {
                         cand_steps: Some(cand_total_steps),
                         orig_peak_nodes: Some(orig_peak_nodes),
                         cand_peak_nodes: Some(cand_peak_nodes),
+                        orig_dup_count: Some(orig_dup_count),
+                        cand_dup_count: Some(cand_dup_count),
+                        cand_uses_simd,
                         smt2,
                         smt_outcome,
                         orig_pretty: orig.to_string(),
@@ -191,6 +208,8 @@ fn handle_request(req: Request) -> Response {
                     static_steps: prof.static_steps,
                     total_trace_steps: prof.total_trace_steps,
                     peak_nodes: prof.max_peak_nodes,
+                    dup_count: prof.total_dup_count,
+                    uses_simd: expr.uses_simd(),
                     size: expr.size(),
                     depth: expr.depth(),
                     pretty: expr.to_string(),

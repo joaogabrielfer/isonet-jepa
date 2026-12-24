@@ -56,7 +56,7 @@ struct Args {
     max_size: usize,
 
     /// Maximum prefix token length.
-    #[arg(long, default_value_t = 72)]
+    #[arg(long, default_value_t = 80)]
     max_tokens: usize,
 
     /// Number of execution probes per function expression.

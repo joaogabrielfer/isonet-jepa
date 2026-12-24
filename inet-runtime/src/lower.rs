@@ -1,17 +1,12 @@
-use crate::net::{Agent, BinOpKind, Net, Port};
+use crate::net::{Agent, BinOpKind, Net, Port, UnOpKind};
 use core_lang::Expr;
 
-/// A recorded usage site of a De Bruijn variable during AST lowering.
 struct VarUse {
     consumer_port: Port,
     use_level: i32,
 }
 
-/// Deterministically lower a closed `core_lang::Expr` into an Interaction Net.
-///
-/// Automatically inserts `Era` for unused variables, balanced `Dup` trees for shared
-/// variables, and Lamping/Asperti `Croissant`/`Bracket` level delimiters so higher-order
-/// sharing reduces soundly and confluently.
+/// Deterministically lower a closed Milo-Core v3 `Expr` into an Interaction Net.
 pub fn lower_to_inet(expr: &Expr) -> Net {
     let mut net = Net::new();
     let mut env: Vec<Vec<VarUse>> = Vec::new();
@@ -19,7 +14,6 @@ pub fn lower_to_inet(expr: &Expr) -> Net {
     net
 }
 
-/// Lower `expr` at box depth `level`, wiring its output value port directly to `target`.
 fn lower_into(
     net: &mut Net,
     expr: &Expr,
@@ -46,6 +40,44 @@ fn lower_into(
             let id = net.alloc(Agent::BoolVal(*b));
             net.connect(Port::principal(id), target);
         }
+        Expr::None(_) => {
+            let id = net.alloc(Agent::NoneVal);
+            net.connect(Port::principal(id), target);
+        }
+        Expr::Some(x) => {
+            let id = net.alloc(Agent::Some { level });
+            net.connect(Port::principal(id), target);
+            lower_into(net, x, level, Port::new(id, 1), env);
+        }
+        Expr::Pair(a, b) => {
+            let id = net.alloc(Agent::Pair { level });
+            net.connect(Port::principal(id), target);
+            lower_into(net, a, level, Port::new(id, 1), env);
+            lower_into(net, b, level, Port::new(id, 2), env);
+        }
+        Expr::Fst(p) => {
+            let id = net.alloc(Agent::Proj {
+                take_snd: false,
+                level,
+            });
+            net.connect(Port::new(id, 1), target);
+            lower_into(net, p, level, Port::principal(id), env);
+        }
+        Expr::Snd(p) => {
+            let id = net.alloc(Agent::Proj {
+                take_snd: true,
+                level,
+            });
+            net.connect(Port::new(id, 1), target);
+            lower_into(net, p, level, Port::principal(id), env);
+        }
+        Expr::MatchOpt(opt, none_br, some_fn) => {
+            let id = net.alloc(Agent::MatchOpt { level });
+            net.connect(Port::new(id, 3), target);
+            lower_into(net, opt, level, Port::principal(id), env);
+            lower_into(net, none_br, level, Port::new(id, 1), env);
+            lower_into(net, some_fn, level, Port::new(id, 2), env);
+        }
         Expr::Lam(_, body) => {
             let lam = net.alloc(Agent::Lam { level });
             net.connect(Port::principal(lam), target);
@@ -58,17 +90,34 @@ fn lower_into(
         }
         Expr::App(func, arg) => {
             let app = net.alloc(Agent::App { level });
-            // Result wire of App connects to `target`.
             net.connect(Port::new(app, 2), target);
-            // Function expression connects to App.p0 (at same box level).
             lower_into(net, func, level, Port::principal(app), env);
-            // Argument expression enters a new `!`-box (`level + 1`) and connects to App.aux1.
             lower_into(net, arg, level + 1, Port::new(app, 1), env);
         }
+        Expr::Neg(a) => lower_unop(net, UnOpKind::Neg, a, level, target, env),
+        Expr::Not(a) => lower_unop(net, UnOpKind::Not, a, level, target, env),
+        Expr::VSplat(a) => lower_unop(net, UnOpKind::VSplat, a, level, target, env),
+        Expr::VExt0(a) => lower_unop(net, UnOpKind::VExt0, a, level, target, env),
+        Expr::VExt1(a) => lower_unop(net, UnOpKind::VExt1, a, level, target, env),
         Expr::Add(a, b) => lower_binop(net, BinOpKind::Add, a, b, level, target, env),
         Expr::Sub(a, b) => lower_binop(net, BinOpKind::Sub, a, b, level, target, env),
+        Expr::Mul(a, b) => lower_binop(net, BinOpKind::Mul, a, b, level, target, env),
+        Expr::BitAnd(a, b) => lower_binop(net, BinOpKind::BitAnd, a, b, level, target, env),
+        Expr::BitOr(a, b) => lower_binop(net, BinOpKind::BitOr, a, b, level, target, env),
+        Expr::BitXor(a, b) => lower_binop(net, BinOpKind::BitXor, a, b, level, target, env),
+        Expr::Shl(a, b) => lower_binop(net, BinOpKind::Shl, a, b, level, target, env),
+        Expr::Shr(a, b) => lower_binop(net, BinOpKind::Shr, a, b, level, target, env),
+        Expr::Min(a, b) => lower_binop(net, BinOpKind::Min, a, b, level, target, env),
+        Expr::Max(a, b) => lower_binop(net, BinOpKind::Max, a, b, level, target, env),
         Expr::Eq(a, b) => lower_binop(net, BinOpKind::Eq, a, b, level, target, env),
         Expr::Lt(a, b) => lower_binop(net, BinOpKind::Lt, a, b, level, target, env),
+        Expr::Le(a, b) => lower_binop(net, BinOpKind::Le, a, b, level, target, env),
+        Expr::VPack(a, b) => lower_binop(net, BinOpKind::VPack, a, b, level, target, env),
+        Expr::VAdd(a, b) => lower_binop(net, BinOpKind::VAdd, a, b, level, target, env),
+        Expr::VSub(a, b) => lower_binop(net, BinOpKind::VSub, a, b, level, target, env),
+        Expr::VMul(a, b) => lower_binop(net, BinOpKind::VMul, a, b, level, target, env),
+        Expr::VMin(a, b) => lower_binop(net, BinOpKind::VMin, a, b, level, target, env),
+        Expr::VMax(a, b) => lower_binop(net, BinOpKind::VMax, a, b, level, target, env),
         Expr::If(cond, then_br, else_br) => {
             let node = net.alloc(Agent::If { level });
             net.connect(Port::new(node, 3), target);
@@ -77,6 +126,19 @@ fn lower_into(
             lower_into(net, else_br, level, Port::new(node, 2), env);
         }
     }
+}
+
+fn lower_unop(
+    net: &mut Net,
+    op: UnOpKind,
+    arg: &Expr,
+    level: i32,
+    target: Port,
+    env: &mut Vec<Vec<VarUse>>,
+) {
+    let node = net.alloc(Agent::UnOp { op, level });
+    net.connect(Port::new(node, 1), target);
+    lower_into(net, arg, level, Port::principal(node), env);
 }
 
 fn lower_binop(
@@ -94,12 +156,6 @@ fn lower_binop(
     lower_into(net, rhs, level, Port::new(node, 1), env);
 }
 
-/// Wire a `Lam` parameter port (`bind_port`) at `bind_level` to all recorded variable uses.
-///
-/// The argument arriving at `bind_port` is inside an `App` argument box at `bind_level + 1`:
-/// - If `use_level == bind_level`, insert 1 `Croissant(bind_level)` to shift `> bind_level` by `-1`.
-/// - If `use_level == bind_level + 1`, wire directly (already at `use_level`).
-/// - If `use_level > bind_level + 1`, insert `(use_level - bind_level - 1)` `Bracket(bind_level)`s.
 fn wire_binder_uses(net: &mut Net, bind_port: Port, bind_level: i32, uses: Vec<VarUse>) {
     if uses.is_empty() {
         let era = net.alloc(Agent::Era);
@@ -107,14 +163,11 @@ fn wire_binder_uses(net: &mut Net, bind_port: Port, bind_level: i32, uses: Vec<V
         return;
     }
 
-    // Wrap each use site with its exact level-alignment delimiter chain, returning the
-    // upstream port facing `bind_port`.
     let mut endpoints: Vec<Port> = uses
         .into_iter()
         .map(|u| wrap_delimiters(net, bind_level, u.use_level, u.consumer_port))
         .collect();
 
-    // Build a balanced binary tree of `Dup { level: bind_level }` nodes over `endpoints`.
     while endpoints.len() > 1 {
         let mut next = Vec::with_capacity(endpoints.len().div_ceil(2));
         let mut iter = endpoints.into_iter();

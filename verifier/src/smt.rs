@@ -23,7 +23,7 @@ pub enum SmtError {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SmtOutcome {
-    /// Z3 proved `unsat` on `(not (= lhs rhs))`: 100% mathematically equivalent across all inputs.
+    /// Z3 proved `unsat` on `(not equiv)`: 100% mathematically equivalent across all 64-bit inputs.
     ProvenEquivalent,
     /// Z3 found a counterexample (`sat`).
     Disproven { model: String },
@@ -33,13 +33,22 @@ pub enum SmtOutcome {
 
 #[derive(Clone, Debug)]
 enum SymVal {
-    /// An SMT-LIB2 `(_ BitVec 32)` term.
-    Bv32(String),
+    /// An SMT-LIB2 `(_ BitVec 64)` term.
+    Bv64(String),
     /// An SMT-LIB2 `Bool` term.
     Bool(String),
+    /// A 128-bit SIMD vector represented as two 64-bit bitvector terms `(lo, hi)`.
+    Vec2(String, String),
+    /// Structural pair of symbolic values.
+    Pair(Box<SymVal>, Box<SymVal>),
+    /// Structural Option represented as `(is_some: Bool, payload: SymVal)`.
+    Opt {
+        is_some: String,
+        payload: Box<SymVal>,
+    },
     /// A lambda closure captured during symbolic beta-normalization.
     Closure { env: Rc<Vec<SymVal>>, body: Expr },
-    /// An uninterpreted first-order function symbol (e.g. for `Int -> Int` arguments).
+    /// An uninterpreted first-order function symbol (for `Int -> Int` / `Int -> Bool` args).
     UninterpFn { name: String, ret_is_bool: bool },
     /// Conditional over function values (`if cond then f1 else f2`).
     IteFn {
@@ -49,145 +58,717 @@ enum SymVal {
     },
 }
 
-fn bv32_lit(n: i32) -> String {
-    format!("#x{:08x}", n as u32)
+/// Result of symbolic evaluation: the value plus an optional `trapped: Bool` SMT term
+/// (always `"false"` when `trap_overflow == false`).
+#[derive(Clone, Debug)]
+struct SymEvalRes {
+    val: SymVal,
+    trapped: String,
 }
 
-fn sym_ite(cond: &str, t: SymVal, e: SymVal) -> Result<SymVal, SmtError> {
-    match (t, e) {
-        (SymVal::Bv32(a), SymVal::Bv32(b)) => Ok(SymVal::Bv32(format!("(ite {cond} {a} {b})"))),
-        (SymVal::Bool(a), SymVal::Bool(b)) => Ok(SymVal::Bool(format!("(ite {cond} {a} {b})"))),
-        (tf, ef) => Ok(SymVal::IteFn {
-            cond: cond.to_string(),
-            then_fn: Box::new(tf),
-            else_fn: Box::new(ef),
-        }),
-    }
+struct SmtCtx {
+    trap_overflow: bool,
+    next_id: usize,
+    defs: String,
+    budget: usize,
 }
 
-fn sym_apply(func: SymVal, arg: SymVal, budget: &mut usize) -> Result<SymVal, SmtError> {
-    if *budget == 0 {
-        return Err(SmtError::SymEvalBudgetExceeded);
-    }
-    *budget -= 1;
-
-    match func {
-        SymVal::Closure { env, body } => {
-            let mut next_env = (*env).clone();
-            next_env.push(arg);
-            sym_eval(&body, &Rc::new(next_env), budget)
+impl SmtCtx {
+    fn new(trap_overflow: bool, budget: usize) -> Self {
+        Self {
+            trap_overflow,
+            next_id: 0,
+            defs: String::new(),
+            budget,
         }
-        SymVal::UninterpFn { name, ret_is_bool } => {
-            let arg_term = match arg {
-                SymVal::Bv32(s) | SymVal::Bool(s) => s,
-                _ => return Err(SmtError::SymEvalInternal("non-ground arg to uninterpreted fn")),
-            };
-            let call = format!("({name} {arg_term})");
-            if ret_is_bool {
-                Ok(SymVal::Bool(call))
-            } else {
-                Ok(SymVal::Bv32(call))
+    }
+
+    fn bind_bv64(&mut self, expr: String) -> String {
+        let name = format!("t_{}", self.next_id);
+        self.next_id += 1;
+        self.defs
+            .push_str(&format!("(define-fun {name} () (_ BitVec 64) {expr})\n"));
+        name
+    }
+
+    fn bind_bool(&mut self, expr: String) -> String {
+        if expr == "false" || expr == "true" {
+            return expr;
+        }
+        let name = format!("b_{}", self.next_id);
+        self.next_id += 1;
+        self.defs
+            .push_str(&format!("(define-fun {name} () Bool {expr})\n"));
+        name
+    }
+
+    fn or_bool(&mut self, a: &str, b: &str) -> String {
+        if a == "false" {
+            return b.to_string();
+        }
+        if b == "false" {
+            return a.to_string();
+        }
+        if a == "true" || b == "true" {
+            return "true".to_string();
+        }
+        if a == b {
+            return a.to_string();
+        }
+        self.bind_bool(format!("(or {a} {b})"))
+    }
+
+    fn ite_bool(&mut self, c: &str, t: &str, e: &str) -> String {
+        if t == e {
+            return t.to_string();
+        }
+        if c == "true" {
+            return t.to_string();
+        }
+        if c == "false" {
+            return e.to_string();
+        }
+        self.bind_bool(format!("(ite {c} {t} {e})"))
+    }
+
+    fn sym_ite(&mut self, cond: &str, t: SymVal, e: SymVal) -> Result<SymVal, SmtError> {
+        match (t, e) {
+            (SymVal::Bv64(a), SymVal::Bv64(b)) => {
+                if a == b {
+                    Ok(SymVal::Bv64(a))
+                } else {
+                    Ok(SymVal::Bv64(self.bind_bv64(format!("(ite {cond} {a} {b})"))))
+                }
+            }
+            (SymVal::Bool(a), SymVal::Bool(b)) => Ok(SymVal::Bool(self.ite_bool(cond, &a, &b))),
+            (SymVal::Vec2(a0, a1), SymVal::Vec2(b0, b1)) => {
+                let r0 = if a0 == b0 {
+                    a0
+                } else {
+                    self.bind_bv64(format!("(ite {cond} {a0} {b0})"))
+                };
+                let r1 = if a1 == b1 {
+                    a1
+                } else {
+                    self.bind_bv64(format!("(ite {cond} {a1} {b1})"))
+                };
+                Ok(SymVal::Vec2(r0, r1))
+            }
+            (SymVal::Pair(a0, a1), SymVal::Pair(b0, b1)) => {
+                let p0 = self.sym_ite(cond, *a0, *b0)?;
+                let p1 = self.sym_ite(cond, *a1, *b1)?;
+                Ok(SymVal::Pair(Box::new(p0), Box::new(p1)))
+            }
+            (
+                SymVal::Opt {
+                    is_some: s1,
+                    payload: p1,
+                },
+                SymVal::Opt {
+                    is_some: s2,
+                    payload: p2,
+                },
+            ) => {
+                let is_some = self.ite_bool(cond, &s1, &s2);
+                let payload = self.sym_ite(cond, *p1, *p2)?;
+                Ok(SymVal::Opt {
+                    is_some,
+                    payload: Box::new(payload),
+                })
+            }
+            (tf, ef) => Ok(SymVal::IteFn {
+                cond: cond.to_string(),
+                then_fn: Box::new(tf),
+                else_fn: Box::new(ef),
+            }),
+        }
+    }
+
+    fn apply(&mut self, func: SymVal, arg: SymVal) -> Result<SymEvalRes, SmtError> {
+        if self.budget == 0 {
+            return Err(SmtError::SymEvalBudgetExceeded);
+        }
+        self.budget -= 1;
+
+        match func {
+            SymVal::Closure { env, body } => {
+                let mut next_env = (*env).clone();
+                next_env.push(arg);
+                self.eval(&body, &Rc::new(next_env))
+            }
+            SymVal::UninterpFn { name, ret_is_bool } => {
+                let arg_term = match arg {
+                    SymVal::Bv64(s) | SymVal::Bool(s) => s,
+                    _ => {
+                        return Err(SmtError::SymEvalInternal(
+                            "non-ground arg to uninterpreted fn",
+                        ))
+                    }
+                };
+                let call = format!("({name} {arg_term})");
+                let val = if ret_is_bool {
+                    SymVal::Bool(self.bind_bool(call))
+                } else {
+                    SymVal::Bv64(self.bind_bv64(call))
+                };
+                Ok(SymEvalRes {
+                    val,
+                    trapped: "false".to_string(),
+                })
+            }
+            SymVal::IteFn {
+                cond,
+                then_fn,
+                else_fn,
+            } => {
+                let tv = self.apply(*then_fn, arg.clone())?;
+                let ev = self.apply(*else_fn, arg)?;
+                let val = self.sym_ite(&cond, tv.val, ev.val)?;
+                let trapped = self.ite_bool(&cond, &tv.trapped, &ev.trapped);
+                Ok(SymEvalRes { val, trapped })
+            }
+            _ => Err(SmtError::SymEvalInternal("applied non-function")),
+        }
+    }
+
+    fn bv64_add(&mut self, a: &str, b: &str) -> (String, String) {
+        let res = self.bind_bv64(format!("(bvadd {a} {b})"));
+        let trap = if self.trap_overflow {
+            self.bind_bool(format!("(ovf_add {a} {b})"))
+        } else {
+            "false".to_string()
+        };
+        (res, trap)
+    }
+
+    fn bv64_sub(&mut self, a: &str, b: &str) -> (String, String) {
+        let res = self.bind_bv64(format!("(bvsub {a} {b})"));
+        let trap = if self.trap_overflow {
+            self.bind_bool(format!("(ovf_sub {a} {b})"))
+        } else {
+            "false".to_string()
+        };
+        (res, trap)
+    }
+
+    fn bv64_mul(&mut self, a: &str, b: &str) -> (String, String) {
+        let res = self.bind_bv64(format!("(bvmul {a} {b})"));
+        let trap = if self.trap_overflow {
+            self.bind_bool(format!("(ovf_mul {a} {b})"))
+        } else {
+            "false".to_string()
+        };
+        (res, trap)
+    }
+
+    fn bv64_neg(&mut self, a: &str) -> (String, String) {
+        let res = self.bind_bv64(format!("(bvneg {a})"));
+        let trap = if self.trap_overflow {
+            self.bind_bool(format!("(= {a} #x8000000000000000)"))
+        } else {
+            "false".to_string()
+        };
+        (res, trap)
+    }
+
+    fn eval(&mut self, expr: &Expr, env: &Rc<Vec<SymVal>>) -> Result<SymEvalRes, SmtError> {
+        if self.budget == 0 {
+            return Err(SmtError::SymEvalBudgetExceeded);
+        }
+        self.budget -= 1;
+
+        match expr {
+            Expr::Var(idx) => {
+                let i = *idx as usize;
+                if i < env.len() {
+                    Ok(SymEvalRes {
+                        val: env[env.len() - 1 - i].clone(),
+                        trapped: "false".to_string(),
+                    })
+                } else {
+                    Err(SmtError::SymEvalInternal("unbound var"))
+                }
+            }
+            Expr::Int(n) => Ok(SymEvalRes {
+                val: SymVal::Bv64(bv64_lit(*n)),
+                trapped: "false".to_string(),
+            }),
+            Expr::Bool(b) => Ok(SymEvalRes {
+                val: SymVal::Bool(if *b { "true" } else { "false" }.to_string()),
+                trapped: "false".to_string(),
+            }),
+            Expr::Lam(_, body) => Ok(SymEvalRes {
+                val: SymVal::Closure {
+                    env: Rc::clone(env),
+                    body: (**body).clone(),
+                },
+                trapped: "false".to_string(),
+            }),
+            Expr::App(f, a) => {
+                let fr = self.eval(f, env)?;
+                let ar = self.eval(a, env)?;
+                let app_r = self.apply(fr.val, ar.val)?;
+                let t1 = self.or_bool(&fr.trapped, &ar.trapped);
+                let trapped = self.or_bool(&t1, &app_r.trapped);
+                Ok(SymEvalRes {
+                    val: app_r.val,
+                    trapped,
+                })
+            }
+            Expr::Add(a, b) => {
+                let ra = self.eval(a, env)?;
+                let rb = self.eval(b, env)?;
+                let (SymVal::Bv64(sa), SymVal::Bv64(sb)) = (ra.val, rb.val) else {
+                    return Err(SmtError::SymEvalInternal("expected Bv64"));
+                };
+                let (v, op_trap) = self.bv64_add(&sa, &sb);
+                let t1 = self.or_bool(&ra.trapped, &rb.trapped);
+                let trapped = self.or_bool(&t1, &op_trap);
+                Ok(SymEvalRes {
+                    val: SymVal::Bv64(v),
+                    trapped,
+                })
+            }
+            Expr::Sub(a, b) => {
+                let ra = self.eval(a, env)?;
+                let rb = self.eval(b, env)?;
+                let (SymVal::Bv64(sa), SymVal::Bv64(sb)) = (ra.val, rb.val) else {
+                    return Err(SmtError::SymEvalInternal("expected Bv64"));
+                };
+                let (v, op_trap) = self.bv64_sub(&sa, &sb);
+                let t1 = self.or_bool(&ra.trapped, &rb.trapped);
+                let trapped = self.or_bool(&t1, &op_trap);
+                Ok(SymEvalRes {
+                    val: SymVal::Bv64(v),
+                    trapped,
+                })
+            }
+            Expr::Mul(a, b) => {
+                let ra = self.eval(a, env)?;
+                let rb = self.eval(b, env)?;
+                let (SymVal::Bv64(sa), SymVal::Bv64(sb)) = (ra.val, rb.val) else {
+                    return Err(SmtError::SymEvalInternal("expected Bv64"));
+                };
+                let (v, op_trap) = self.bv64_mul(&sa, &sb);
+                let t1 = self.or_bool(&ra.trapped, &rb.trapped);
+                let trapped = self.or_bool(&t1, &op_trap);
+                Ok(SymEvalRes {
+                    val: SymVal::Bv64(v),
+                    trapped,
+                })
+            }
+            Expr::Neg(a) => {
+                let ra = self.eval(a, env)?;
+                let SymVal::Bv64(sa) = ra.val else {
+                    return Err(SmtError::SymEvalInternal("expected Bv64"));
+                };
+                let (v, op_trap) = self.bv64_neg(&sa);
+                let trapped = self.or_bool(&ra.trapped, &op_trap);
+                Ok(SymEvalRes {
+                    val: SymVal::Bv64(v),
+                    trapped,
+                })
+            }
+            Expr::BitAnd(a, b) | Expr::BitOr(a, b) | Expr::BitXor(a, b) => {
+                let ra = self.eval(a, env)?;
+                let rb = self.eval(b, env)?;
+                let (SymVal::Bv64(sa), SymVal::Bv64(sb)) = (ra.val, rb.val) else {
+                    return Err(SmtError::SymEvalInternal("expected Bv64"));
+                };
+                let op = match expr {
+                    Expr::BitAnd(_, _) => "bvand",
+                    Expr::BitOr(_, _) => "bvor",
+                    _ => "bvxor",
+                };
+                let v = self.bind_bv64(format!("({op} {sa} {sb})"));
+                let trapped = self.or_bool(&ra.trapped, &rb.trapped);
+                Ok(SymEvalRes {
+                    val: SymVal::Bv64(v),
+                    trapped,
+                })
+            }
+            Expr::Shl(a, b) | Expr::Shr(a, b) => {
+                let ra = self.eval(a, env)?;
+                let rb = self.eval(b, env)?;
+                let (SymVal::Bv64(sa), SymVal::Bv64(sb)) = (ra.val, rb.val) else {
+                    return Err(SmtError::SymEvalInternal("expected Bv64"));
+                };
+                let op = if matches!(expr, Expr::Shl(_, _)) {
+                    "bvshl"
+                } else {
+                    "bvashr"
+                };
+                let v = self.bind_bv64(format!("({op} {sa} (bvand {sb} #x000000000000003f))"));
+                let trapped = self.or_bool(&ra.trapped, &rb.trapped);
+                Ok(SymEvalRes {
+                    val: SymVal::Bv64(v),
+                    trapped,
+                })
+            }
+            Expr::Min(a, b) | Expr::Max(a, b) => {
+                let ra = self.eval(a, env)?;
+                let rb = self.eval(b, env)?;
+                let (SymVal::Bv64(sa), SymVal::Bv64(sb)) = (ra.val, rb.val) else {
+                    return Err(SmtError::SymEvalInternal("expected Bv64"));
+                };
+                let cmp = if matches!(expr, Expr::Min(_, _)) {
+                    "bvsle"
+                } else {
+                    "bvsge"
+                };
+                let v = self.bind_bv64(format!("(ite ({cmp} {sa} {sb}) {sa} {sb})"));
+                let trapped = self.or_bool(&ra.trapped, &rb.trapped);
+                Ok(SymEvalRes {
+                    val: SymVal::Bv64(v),
+                    trapped,
+                })
+            }
+            Expr::Eq(a, b) | Expr::Lt(a, b) | Expr::Le(a, b) => {
+                let ra = self.eval(a, env)?;
+                let rb = self.eval(b, env)?;
+                let (SymVal::Bv64(sa), SymVal::Bv64(sb)) = (ra.val, rb.val) else {
+                    return Err(SmtError::SymEvalInternal("expected Bv64"));
+                };
+                let op = match expr {
+                    Expr::Eq(_, _) => "=",
+                    Expr::Lt(_, _) => "bvslt",
+                    _ => "bvsle",
+                };
+                let v = self.bind_bool(format!("({op} {sa} {sb})"));
+                let trapped = self.or_bool(&ra.trapped, &rb.trapped);
+                Ok(SymEvalRes {
+                    val: SymVal::Bool(v),
+                    trapped,
+                })
+            }
+            Expr::Not(a) => {
+                let ra = self.eval(a, env)?;
+                let SymVal::Bool(sa) = ra.val else {
+                    return Err(SmtError::SymEvalInternal("expected Bool"));
+                };
+                let v = self.bind_bool(format!("(not {sa})"));
+                Ok(SymEvalRes {
+                    val: SymVal::Bool(v),
+                    trapped: ra.trapped,
+                })
+            }
+            Expr::If(c, t, e) => {
+                let rc = self.eval(c, env)?;
+                let SymVal::Bool(sc) = rc.val else {
+                    return Err(SmtError::SymEvalInternal("expected Bool condition"));
+                };
+                let rt = self.eval(t, env)?;
+                let re = self.eval(e, env)?;
+                let val = self.sym_ite(&sc, rt.val, re.val)?;
+                let branch_trap = self.ite_bool(&sc, &rt.trapped, &re.trapped);
+                let trapped = self.or_bool(&rc.trapped, &branch_trap);
+                Ok(SymEvalRes { val, trapped })
+            }
+            Expr::Pair(a, b) => {
+                let ra = self.eval(a, env)?;
+                let rb = self.eval(b, env)?;
+                let trapped = self.or_bool(&ra.trapped, &rb.trapped);
+                Ok(SymEvalRes {
+                    val: SymVal::Pair(Box::new(ra.val), Box::new(rb.val)),
+                    trapped,
+                })
+            }
+            Expr::Fst(p) => {
+                let rp = self.eval(p, env)?;
+                let SymVal::Pair(a, _) = rp.val else {
+                    return Err(SmtError::SymEvalInternal("expected Pair"));
+                };
+                Ok(SymEvalRes {
+                    val: *a,
+                    trapped: rp.trapped,
+                })
+            }
+            Expr::Snd(p) => {
+                let rp = self.eval(p, env)?;
+                let SymVal::Pair(_, b) = rp.val else {
+                    return Err(SmtError::SymEvalInternal("expected Pair"));
+                };
+                Ok(SymEvalRes {
+                    val: *b,
+                    trapped: rp.trapped,
+                })
+            }
+            Expr::None(inner_ty) => Ok(SymEvalRes {
+                val: SymVal::Opt {
+                    is_some: "false".to_string(),
+                    payload: Box::new(default_sym_val(inner_ty)?),
+                },
+                trapped: "false".to_string(),
+            }),
+            Expr::Some(x) => {
+                let rx = self.eval(x, env)?;
+                Ok(SymEvalRes {
+                    val: SymVal::Opt {
+                        is_some: "true".to_string(),
+                        payload: Box::new(rx.val),
+                    },
+                    trapped: rx.trapped,
+                })
+            }
+            Expr::MatchOpt(opt, on_none, some_fn) => {
+                let ro = self.eval(opt, env)?;
+                let SymVal::Opt { is_some, payload } = ro.val else {
+                    return Err(SmtError::SymEvalInternal("expected Option"));
+                };
+                let rn = self.eval(on_none, env)?;
+                let rf = self.eval(some_fn, env)?;
+                let rs = self.apply(rf.val, *payload)?;
+                let some_trap = self.or_bool(&rf.trapped, &rs.trapped);
+                let val = self.sym_ite(&is_some, rs.val, rn.val)?;
+                let branch_trap = self.ite_bool(&is_some, &some_trap, &rn.trapped);
+                let trapped = self.or_bool(&ro.trapped, &branch_trap);
+                Ok(SymEvalRes { val, trapped })
+            }
+            Expr::VPack(a, b) => {
+                let ra = self.eval(a, env)?;
+                let rb = self.eval(b, env)?;
+                let (SymVal::Bv64(sa), SymVal::Bv64(sb)) = (ra.val, rb.val) else {
+                    return Err(SmtError::SymEvalInternal("expected Bv64"));
+                };
+                let trapped = self.or_bool(&ra.trapped, &rb.trapped);
+                Ok(SymEvalRes {
+                    val: SymVal::Vec2(sa, sb),
+                    trapped,
+                })
+            }
+            Expr::VSplat(a) => {
+                let ra = self.eval(a, env)?;
+                let SymVal::Bv64(sa) = ra.val else {
+                    return Err(SmtError::SymEvalInternal("expected Bv64"));
+                };
+                Ok(SymEvalRes {
+                    val: SymVal::Vec2(sa.clone(), sa),
+                    trapped: ra.trapped,
+                })
+            }
+            Expr::VAdd(a, b) | Expr::VSub(a, b) | Expr::VMul(a, b) => {
+                let ra = self.eval(a, env)?;
+                let rb = self.eval(b, env)?;
+                let (SymVal::Vec2(a0, a1), SymVal::Vec2(b0, b1)) = (ra.val, rb.val) else {
+                    return Err(SmtError::SymEvalInternal("expected Vec2"));
+                };
+                let ((r0, tr0), (r1, tr1)) = match expr {
+                    Expr::VAdd(_, _) => (self.bv64_add(&a0, &b0), self.bv64_add(&a1, &b1)),
+                    Expr::VSub(_, _) => (self.bv64_sub(&a0, &b0), self.bv64_sub(&a1, &b1)),
+                    _ => (self.bv64_mul(&a0, &b0), self.bv64_mul(&a1, &b1)),
+                };
+                let t_in = self.or_bool(&ra.trapped, &rb.trapped);
+                let t_op = self.or_bool(&tr0, &tr1);
+                let trapped = self.or_bool(&t_in, &t_op);
+                Ok(SymEvalRes {
+                    val: SymVal::Vec2(r0, r1),
+                    trapped,
+                })
+            }
+            Expr::VMin(a, b) | Expr::VMax(a, b) => {
+                let ra = self.eval(a, env)?;
+                let rb = self.eval(b, env)?;
+                let (SymVal::Vec2(a0, a1), SymVal::Vec2(b0, b1)) = (ra.val, rb.val) else {
+                    return Err(SmtError::SymEvalInternal("expected Vec2"));
+                };
+                let cmp = if matches!(expr, Expr::VMin(_, _)) {
+                    "bvsle"
+                } else {
+                    "bvsge"
+                };
+                let r0 = self.bind_bv64(format!("(ite ({cmp} {a0} {b0}) {a0} {b0})"));
+                let r1 = self.bind_bv64(format!("(ite ({cmp} {a1} {b1}) {a1} {b1})"));
+                let trapped = self.or_bool(&ra.trapped, &rb.trapped);
+                Ok(SymEvalRes {
+                    val: SymVal::Vec2(r0, r1),
+                    trapped,
+                })
+            }
+            Expr::VExt0(v) => {
+                let rv = self.eval(v, env)?;
+                let SymVal::Vec2(a0, _) = rv.val else {
+                    return Err(SmtError::SymEvalInternal("expected Vec2"));
+                };
+                Ok(SymEvalRes {
+                    val: SymVal::Bv64(a0),
+                    trapped: rv.trapped,
+                })
+            }
+            Expr::VExt1(v) => {
+                let rv = self.eval(v, env)?;
+                let SymVal::Vec2(_, a1) = rv.val else {
+                    return Err(SmtError::SymEvalInternal("expected Vec2"));
+                };
+                Ok(SymEvalRes {
+                    val: SymVal::Bv64(a1),
+                    trapped: rv.trapped,
+                })
             }
         }
-        SymVal::IteFn {
-            cond,
-            then_fn,
-            else_fn,
-        } => {
-            let tv = sym_apply(*then_fn, arg.clone(), budget)?;
-            let ev = sym_apply(*else_fn, arg, budget)?;
-            sym_ite(&cond, tv, ev)
-        }
-        _ => Err(SmtError::SymEvalInternal("applied non-function")),
     }
 }
 
-fn sym_eval(expr: &Expr, env: &Rc<Vec<SymVal>>, budget: &mut usize) -> Result<SymVal, SmtError> {
-    if *budget == 0 {
-        return Err(SmtError::SymEvalBudgetExceeded);
-    }
-    *budget -= 1;
-
-    match expr {
-        Expr::Var(idx) => {
-            let i = *idx as usize;
-            if i < env.len() {
-                Ok(env[env.len() - 1 - i].clone())
-            } else {
-                Err(SmtError::SymEvalInternal("unbound var"))
-            }
-        }
-        Expr::Int(n) => Ok(SymVal::Bv32(bv32_lit(*n))),
-        Expr::Bool(b) => Ok(SymVal::Bool(if *b { "true" } else { "false" }.to_string())),
-        Expr::Lam(_, body) => Ok(SymVal::Closure {
-            env: Rc::clone(env),
-            body: (**body).clone(),
-        }),
-        Expr::App(f, a) => {
-            let fv = sym_eval(f, env, budget)?;
-            let av = sym_eval(a, env, budget)?;
-            sym_apply(fv, av, budget)
-        }
-        Expr::Add(a, b) => {
-            let SymVal::Bv32(sa) = sym_eval(a, env, budget)? else {
-                return Err(SmtError::SymEvalInternal("expected Bv32"));
-            };
-            let SymVal::Bv32(sb) = sym_eval(b, env, budget)? else {
-                return Err(SmtError::SymEvalInternal("expected Bv32"));
-            };
-            Ok(SymVal::Bv32(format!("(bvadd {sa} {sb})")))
-        }
-        Expr::Sub(a, b) => {
-            let SymVal::Bv32(sa) = sym_eval(a, env, budget)? else {
-                return Err(SmtError::SymEvalInternal("expected Bv32"));
-            };
-            let SymVal::Bv32(sb) = sym_eval(b, env, budget)? else {
-                return Err(SmtError::SymEvalInternal("expected Bv32"));
-            };
-            Ok(SymVal::Bv32(format!("(bvsub {sa} {sb})")))
-        }
-        Expr::Eq(a, b) => {
-            let SymVal::Bv32(sa) = sym_eval(a, env, budget)? else {
-                return Err(SmtError::SymEvalInternal("expected Bv32"));
-            };
-            let SymVal::Bv32(sb) = sym_eval(b, env, budget)? else {
-                return Err(SmtError::SymEvalInternal("expected Bv32"));
-            };
-            Ok(SymVal::Bool(format!("(= {sa} {sb})")))
-        }
-        Expr::Lt(a, b) => {
-            let SymVal::Bv32(sa) = sym_eval(a, env, budget)? else {
-                return Err(SmtError::SymEvalInternal("expected Bv32"));
-            };
-            let SymVal::Bv32(sb) = sym_eval(b, env, budget)? else {
-                return Err(SmtError::SymEvalInternal("expected Bv32"));
-            };
-            Ok(SymVal::Bool(format!("(bvslt {sa} {sb})")))
-        }
-        Expr::If(c, t, e) => {
-            let SymVal::Bool(sc) = sym_eval(c, env, budget)? else {
-                return Err(SmtError::SymEvalInternal("expected Bool condition"));
-            };
-            let tv = sym_eval(t, env, budget)?;
-            let ev = sym_eval(e, env, budget)?;
-            sym_ite(&sc, tv, ev)
-        }
-    }
+fn bv64_lit(n: i64) -> String {
+    format!("#x{:016x}", n as u64)
 }
 
-fn smt_sort(ty: &Type) -> Option<&'static str> {
+fn default_sym_val(ty: &Type) -> Result<SymVal, SmtError> {
     match ty {
-        Type::Int => Some("(_ BitVec 32)"),
-        Type::Bool => Some("Bool"),
-        Type::Arrow(_, _) => None,
+        Type::Int => Ok(SymVal::Bv64("#x0000000000000000".to_string())),
+        Type::Bool => Ok(SymVal::Bool("false".to_string())),
+        Type::Vec2 => Ok(SymVal::Vec2(
+            "#x0000000000000000".to_string(),
+            "#x0000000000000000".to_string(),
+        )),
+        Type::Pair(a, b) => Ok(SymVal::Pair(
+            Box::new(default_sym_val(a)?),
+            Box::new(default_sym_val(b)?),
+        )),
+        Type::Option(t) => Ok(SymVal::Opt {
+            is_some: "false".to_string(),
+            payload: Box::new(default_sym_val(t)?),
+        }),
+        Type::Arrow(a, b) => Ok(SymVal::Closure {
+            env: Rc::new(Vec::new()),
+            body: default_expr_for_type(b, a),
+        }),
     }
 }
 
-/// Emit a complete `QF_UFBV` SMT-LIB2 query checking whether `orig` and `cand` are
-/// mathematically equivalent on ALL 32-bit inputs (and all uninterpreted unary functions).
+fn default_expr_for_type(ret: &Type, _arg: &Type) -> Expr {
+    match ret {
+        Type::Int => Expr::Int(0),
+        Type::Bool => Expr::Bool(false),
+        Type::Vec2 => Expr::vsplat(Expr::Int(0)),
+        Type::Pair(a, b) => Expr::pair(
+            default_expr_for_type(a, _arg),
+            default_expr_for_type(b, _arg),
+        ),
+        Type::Option(t) => Expr::none((**t).clone()),
+        Type::Arrow(a, b) => Expr::lam((**a).clone(), default_expr_for_type(b, a)),
+    }
+}
+
+fn scalar_smt_sort(ty: &Type) -> Option<&'static str> {
+    match ty {
+        Type::Int => Some("(_ BitVec 64)"),
+        Type::Bool => Some("Bool"),
+        _ => None,
+    }
+}
+
+fn declare_arg(
+    prefix: &str,
+    ty: &Type,
+    decls: &mut String,
+    has_uf: &mut bool,
+    full_ty: &Type,
+) -> Result<SymVal, SmtError> {
+    match ty {
+        Type::Int => {
+            decls.push_str(&format!("(declare-const {prefix} (_ BitVec 64))\n"));
+            Ok(SymVal::Bv64(prefix.to_string()))
+        }
+        Type::Bool => {
+            decls.push_str(&format!("(declare-const {prefix} Bool)\n"));
+            Ok(SymVal::Bool(prefix.to_string()))
+        }
+        Type::Vec2 => {
+            let lo = format!("{prefix}_0");
+            let hi = format!("{prefix}_1");
+            decls.push_str(&format!("(declare-const {lo} (_ BitVec 64))\n"));
+            decls.push_str(&format!("(declare-const {hi} (_ BitVec 64))\n"));
+            Ok(SymVal::Vec2(lo, hi))
+        }
+        Type::Pair(a, b) => {
+            let va = declare_arg(&format!("{prefix}_fst"), a, decls, has_uf, full_ty)?;
+            let vb = declare_arg(&format!("{prefix}_snd"), b, decls, has_uf, full_ty)?;
+            Ok(SymVal::Pair(Box::new(va), Box::new(vb)))
+        }
+        Type::Option(inner) => {
+            let tag = format!("{prefix}_is_some");
+            decls.push_str(&format!("(declare-const {tag} Bool)\n"));
+            let payload = declare_arg(&format!("{prefix}_val"), inner, decls, has_uf, full_ty)?;
+            Ok(SymVal::Opt {
+                is_some: tag,
+                payload: Box::new(payload),
+            })
+        }
+        Type::Arrow(a, b) => {
+            let (Some(sa), Some(sb)) = (scalar_smt_sort(a), scalar_smt_sort(b)) else {
+                return Err(SmtError::UnsupportedSignature(full_ty.clone()));
+            };
+            *has_uf = true;
+            decls.push_str(&format!("(declare-fun {prefix} ({sa}) {sb})\n"));
+            Ok(SymVal::UninterpFn {
+                name: prefix.to_string(),
+                ret_is_bool: matches!(b.as_ref(), Type::Bool),
+            })
+        }
+    }
+}
+
+fn sym_eq(lhs: &SymVal, rhs: &SymVal) -> Result<String, SmtError> {
+    match (lhs, rhs) {
+        (SymVal::Bv64(l), SymVal::Bv64(r)) | (SymVal::Bool(l), SymVal::Bool(r)) => {
+            Ok(format!("(= {l} {r})"))
+        }
+        (SymVal::Vec2(l0, l1), SymVal::Vec2(r0, r1)) => {
+            Ok(format!("(and (= {l0} {r0}) (= {l1} {r1}))"))
+        }
+        (SymVal::Pair(l0, l1), SymVal::Pair(r0, r1)) => {
+            let e0 = sym_eq(l0, r0)?;
+            let e1 = sym_eq(l1, r1)?;
+            Ok(format!("(and {e0} {e1})"))
+        }
+        (
+            SymVal::Opt {
+                is_some: ls,
+                payload: lp,
+            },
+            SymVal::Opt {
+                is_some: rs,
+                payload: rp,
+            },
+        ) => {
+            let ep = sym_eq(lp, rp)?;
+            Ok(format!("(and (= {ls} {rs}) (=> {ls} {ep}))"))
+        }
+        _ => Err(SmtError::SymEvalInternal("mismatched symbolic result sorts")),
+    }
+}
+
+fn can_emit_ret(ty: &Type) -> bool {
+    match ty {
+        Type::Int | Type::Bool | Type::Vec2 => true,
+        Type::Pair(a, b) => can_emit_ret(a) && can_emit_ret(b),
+        Type::Option(t) => can_emit_ret(t),
+        Type::Arrow(_, _) => false,
+    }
+}
+
+const OVERFLOW_HELPERS_SMT2: &str = "\
+(define-fun ovf_add ((a (_ BitVec 64)) (b (_ BitVec 64))) Bool
+  (let ((s (bvadd ((_ sign_extend 1) a) ((_ sign_extend 1) b))))
+    (not (= ((_ extract 64 64) s) ((_ extract 63 63) s)))))
+(define-fun ovf_sub ((a (_ BitVec 64)) (b (_ BitVec 64))) Bool
+  (let ((s (bvsub ((_ sign_extend 1) a) ((_ sign_extend 1) b))))
+    (not (= ((_ extract 64 64) s) ((_ extract 63 63) s)))))
+(define-fun ovf_mul ((a (_ BitVec 64)) (b (_ BitVec 64))) Bool
+  (let ((p (bvmul ((_ sign_extend 64) a) ((_ sign_extend 64) b))))
+    (not (= p ((_ sign_extend 64) ((_ extract 63 0) p))))))
+";
+
+/// Emit a complete 64-bit `QF_BV` / `QF_UFBV` SMT-LIB2 equivalence query.
 ///
-/// The query asserts `(not (= lhs rhs))` so `unsat` proves exact equivalence.
-pub fn emit_equiv_smt2(orig: &Expr, cand: &Expr) -> Result<String, SmtError> {
+/// When `trap_overflow` is `true`, signed overflow on `Add`/`Sub`/`Mul`/`Neg` (and `VAdd`/`VSub`/`VMul`)
+/// is modeled as trapping (matching Milo's runtime semantics): `orig` and `cand` are equivalent
+/// iff they trap on the exact same inputs AND produce identical outputs on all non-trapping inputs.
+pub fn emit_equiv_smt2_with_opts(
+    orig: &Expr,
+    cand: &Expr,
+    trap_overflow: bool,
+) -> Result<String, SmtError> {
     let ty_orig = check_closed(orig)?;
     let ty_cand = check_closed(cand)?;
     if ty_orig != ty_cand {
@@ -198,74 +779,73 @@ pub fn emit_equiv_smt2(orig: &Expr, cand: &Expr) -> Result<String, SmtError> {
     }
 
     let (arg_tys, ret_ty) = ty_orig.split_arrows();
-    if smt_sort(&ret_ty).is_none() {
+    if !can_emit_ret(&ret_ty) {
         return Err(SmtError::UnsupportedSignature(ty_orig));
     }
 
-    let mut script = String::new();
     let mut has_uf = false;
-    let mut sym_args = Vec::with_capacity(arg_tys.len());
-
     let mut decls = String::new();
+    let mut sym_args = Vec::with_capacity(arg_tys.len());
     for (i, arg_ty) in arg_tys.iter().enumerate() {
-        let name = format!("arg_{i}");
-        match arg_ty {
-            Type::Int => {
-                decls.push_str(&format!("(declare-const {name} (_ BitVec 32))\n"));
-                sym_args.push(SymVal::Bv32(name));
-            }
-            Type::Bool => {
-                decls.push_str(&format!("(declare-const {name} Bool)\n"));
-                sym_args.push(SymVal::Bool(name));
-            }
-            Type::Arrow(a, b) => {
-                let (Some(sa), Some(sb)) = (smt_sort(a), smt_sort(b)) else {
-                    return Err(SmtError::UnsupportedSignature(ty_orig));
-                };
-                has_uf = true;
-                decls.push_str(&format!("(declare-fun {name} ({sa}) {sb})\n"));
-                sym_args.push(SymVal::UninterpFn {
-                    name,
-                    ret_is_bool: matches!(b.as_ref(), Type::Bool),
-                });
-            }
-        }
+        let val = declare_arg(&format!("arg_{i}"), arg_ty, &mut decls, &mut has_uf, &ty_orig)?;
+        sym_args.push(val);
     }
 
+    let mut ctx = SmtCtx::new(trap_overflow, 60_000);
+    let empty = Rc::new(Vec::new());
+    let mut lhs = ctx.eval(orig, &empty)?;
+    let mut rhs = ctx.eval(cand, &empty)?;
+    for arg in &sym_args {
+        let next_l = ctx.apply(lhs.val, arg.clone())?;
+        lhs.trapped = ctx.or_bool(&lhs.trapped, &next_l.trapped);
+        lhs.val = next_l.val;
+
+        let next_r = ctx.apply(rhs.val, arg.clone())?;
+        rhs.trapped = ctx.or_bool(&rhs.trapped, &next_r.trapped);
+        rhs.val = next_r.val;
+    }
+
+    let val_eq = sym_eq(&lhs.val, &rhs.val)?;
+
+    let mut script = String::new();
     script.push_str(if has_uf {
         "(set-logic QF_UFBV)\n"
     } else {
         "(set-logic QF_BV)\n"
     });
-    script.push_str(&decls);
-
-    let mut budget = 50_000usize;
-    let empty = Rc::new(Vec::new());
-    let mut lhs_val = sym_eval(orig, &empty, &mut budget)?;
-    let mut rhs_val = sym_eval(cand, &empty, &mut budget)?;
-    for arg in &sym_args {
-        lhs_val = sym_apply(lhs_val, arg.clone(), &mut budget)?;
-        rhs_val = sym_apply(rhs_val, arg.clone(), &mut budget)?;
+    if trap_overflow {
+        script.push_str(OVERFLOW_HELPERS_SMT2);
     }
+    script.push_str(&decls);
+    script.push_str(&ctx.defs);
 
-    let (lhs_term, rhs_term) = match (lhs_val, rhs_val) {
-        (SymVal::Bv32(l), SymVal::Bv32(r)) | (SymVal::Bool(l), SymVal::Bool(r)) => (l, r),
-        _ => return Err(SmtError::SymEvalInternal("mismatched symbolic result sorts")),
-    };
-
-    script.push_str(&format!("(assert (not (= {lhs_term} {rhs_term})))\n"));
+    if trap_overflow {
+        let lt = &lhs.trapped;
+        let rt = &rhs.trapped;
+        script.push_str(&format!(
+            "(assert (not (and (= {lt} {rt}) (=> (not {lt}) {val_eq}))))\n"
+        ));
+    } else {
+        script.push_str(&format!("(assert (not {val_eq}))\n"));
+    }
     script.push_str("(check-sat)\n");
     Ok(script)
 }
 
-/// Run an external Z3 binary (e.g. `"z3"` or `".venv/bin/z3"`) on the generated `QF_UFBV` query.
-pub fn check_equiv_z3(
+/// Emit a 64-bit wrapping `QF_UFBV` equivalence query.
+pub fn emit_equiv_smt2(orig: &Expr, cand: &Expr) -> Result<String, SmtError> {
+    emit_equiv_smt2_with_opts(orig, cand, false)
+}
+
+/// Run an external Z3 binary on the generated 64-bit `QF_UFBV` query with configurable overflow semantics.
+pub fn check_equiv_z3_with_opts(
     orig: &Expr,
     cand: &Expr,
     z3_bin: &str,
     timeout_ms: u32,
+    trap_overflow: bool,
 ) -> Result<SmtOutcome, SmtError> {
-    let smt2 = emit_equiv_smt2(orig, cand)?;
+    let smt2 = emit_equiv_smt2_with_opts(orig, cand, trap_overflow)?;
     let timeout_arg = format!("-T:{}", (timeout_ms.div_ceil(1000)).max(1));
 
     let mut child = Command::new(z3_bin)
@@ -297,4 +877,14 @@ pub fn check_equiv_z3(
             detail: if stderr.is_empty() { stdout } else { stderr },
         })
     }
+}
+
+/// Run an external Z3 binary on the 64-bit wrapping `QF_UFBV` query.
+pub fn check_equiv_z3(
+    orig: &Expr,
+    cand: &Expr,
+    z3_bin: &str,
+    timeout_ms: u32,
+) -> Result<SmtOutcome, SmtError> {
+    check_equiv_z3_with_opts(orig, cand, z3_bin, timeout_ms, false)
 }

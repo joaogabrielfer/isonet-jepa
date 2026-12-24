@@ -1,4 +1,4 @@
-use core_lang::{check_closed, tokenize, Expr, Type, INT_MAX, INT_MIN};
+use core_lang::{check_closed, int_literal_index, tokenize, Expr, Type};
 use egg::{
     define_language, rewrite, Analysis, Applier, CostFunction, DidMerge, EGraph, Extractor, Id,
     Language, RecExpr, Rewrite, Runner, Subst, Var,
@@ -8,7 +8,6 @@ use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
 
-/// De Bruijn variable leaf symbol (`#0`, `#1`, ...), syntactically disjoint from `i32` and `bool`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct VarSym(pub u8);
 
@@ -20,15 +19,9 @@ impl fmt::Display for VarSym {
 
 impl FromStr for VarSym {
     type Err = String;
-
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let rest = s
-            .strip_prefix('#')
-            .ok_or_else(|| format!("expected '#<idx>', got '{s}'"))?;
-        let idx = rest
-            .parse::<u8>()
-            .map_err(|e| format!("invalid var index '{s}': {e}"))?;
-        Ok(VarSym(idx))
+        let rest = s.strip_prefix('#').ok_or_else(|| format!("expected '#<idx>', got '{s}'"))?;
+        Ok(VarSym(rest.parse::<u8>().map_err(|e| e.to_string())?))
     }
 }
 
@@ -36,26 +29,56 @@ define_language! {
     pub enum CoreLang {
         "t-int" = TInt,
         "t-bool" = TBool,
+        "t-vec2" = TVec2,
+        "t-pair" = TPair([Id; 2]),
+        "t-opt" = TOption([Id; 1]),
         "t-arrow" = TArrow([Id; 2]),
 
         Var(VarSym),
-        Int(i32),
+        Int(i64),
         Bool(bool),
 
         "lam" = Lam([Id; 2]),
         "app" = App([Id; 2]),
         "add" = Add([Id; 2]),
         "sub" = Sub([Id; 2]),
+        "mul" = Mul([Id; 2]),
+        "neg" = Neg([Id; 1]),
+        "band" = BitAnd([Id; 2]),
+        "bor" = BitOr([Id; 2]),
+        "bxor" = BitXor([Id; 2]),
+        "shl" = Shl([Id; 2]),
+        "shr" = Shr([Id; 2]),
+        "min" = Min([Id; 2]),
+        "max" = Max([Id; 2]),
         "eq" = Eq([Id; 2]),
         "lt" = Lt([Id; 2]),
+        "le" = Le([Id; 2]),
+        "not" = Not([Id; 1]),
         "if" = If([Id; 3]),
+        "pair" = Pair([Id; 2]),
+        "fst" = Fst([Id; 1]),
+        "snd" = Snd([Id; 1]),
+        "none" = None([Id; 1]),
+        "some" = Some([Id; 1]),
+        "match-opt" = MatchOpt([Id; 3]),
+        "vpack" = VPack([Id; 2]),
+        "vsplat" = VSplat([Id; 1]),
+        "vadd" = VAdd([Id; 2]),
+        "vsub" = VSub([Id; 2]),
+        "vmul" = VMul([Id; 2]),
+        "vmin" = VMin([Id; 2]),
+        "vmax" = VMax([Id; 2]),
+        "vext0" = VExt0([Id; 1]),
+        "vext1" = VExt1([Id; 1]),
     }
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum ConstVal {
-    Int(i32),
+    Int(i64),
     Bool(bool),
+    Vec2(i64, i64),
 }
 
 #[derive(Default, Clone)]
@@ -69,16 +92,56 @@ impl Analysis<CoreLang> for CoreAnalysis {
         match enode {
             CoreLang::Int(n) => Some(ConstVal::Int(*n)),
             CoreLang::Bool(b) => Some(ConstVal::Bool(*b)),
+            CoreLang::Neg([a]) => match x(a) {
+                Some(ConstVal::Int(v)) => Some(ConstVal::Int(v.wrapping_neg())),
+                _ => None,
+            },
+            CoreLang::Not([a]) => match x(a) {
+                Some(ConstVal::Bool(b)) => Some(ConstVal::Bool(!b)),
+                _ => None,
+            },
             CoreLang::Add([a, b]) => match (x(a), x(b)) {
-                (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => {
-                    Some(ConstVal::Int(va.wrapping_add(vb)))
-                }
+                (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => Some(ConstVal::Int(va.wrapping_add(vb))),
                 _ => None,
             },
             CoreLang::Sub([a, b]) => match (x(a), x(b)) {
+                (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => Some(ConstVal::Int(va.wrapping_sub(vb))),
+                _ => None,
+            },
+            CoreLang::Mul([a, b]) => match (x(a), x(b)) {
+                (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => Some(ConstVal::Int(va.wrapping_mul(vb))),
+                _ => None,
+            },
+            CoreLang::BitAnd([a, b]) => match (x(a), x(b)) {
+                (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => Some(ConstVal::Int(va & vb)),
+                _ => None,
+            },
+            CoreLang::BitOr([a, b]) => match (x(a), x(b)) {
+                (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => Some(ConstVal::Int(va | vb)),
+                _ => None,
+            },
+            CoreLang::BitXor([a, b]) => match (x(a), x(b)) {
+                (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => Some(ConstVal::Int(va ^ vb)),
+                _ => None,
+            },
+            CoreLang::Shl([a, b]) => match (x(a), x(b)) {
                 (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => {
-                    Some(ConstVal::Int(va.wrapping_sub(vb)))
+                    Some(ConstVal::Int(va.wrapping_shl((vb & 63) as u32)))
                 }
+                _ => None,
+            },
+            CoreLang::Shr([a, b]) => match (x(a), x(b)) {
+                (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => {
+                    Some(ConstVal::Int(va.wrapping_shr((vb & 63) as u32)))
+                }
+                _ => None,
+            },
+            CoreLang::Min([a, b]) => match (x(a), x(b)) {
+                (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => Some(ConstVal::Int(va.min(vb))),
+                _ => None,
+            },
+            CoreLang::Max([a, b]) => match (x(a), x(b)) {
+                (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => Some(ConstVal::Int(va.max(vb))),
                 _ => None,
             },
             CoreLang::Eq([a, b]) => match (x(a), x(b)) {
@@ -89,9 +152,59 @@ impl Analysis<CoreLang> for CoreAnalysis {
                 (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => Some(ConstVal::Bool(va < vb)),
                 _ => None,
             },
+            CoreLang::Le([a, b]) => match (x(a), x(b)) {
+                (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => Some(ConstVal::Bool(va <= vb)),
+                _ => None,
+            },
             CoreLang::If([c, t, e]) => match x(c) {
                 Some(ConstVal::Bool(true)) => x(t),
                 Some(ConstVal::Bool(false)) => x(e),
+                _ => None,
+            },
+            CoreLang::VPack([a, b]) => match (x(a), x(b)) {
+                (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => Some(ConstVal::Vec2(va, vb)),
+                _ => None,
+            },
+            CoreLang::VSplat([a]) => match x(a) {
+                Some(ConstVal::Int(va)) => Some(ConstVal::Vec2(va, va)),
+                _ => None,
+            },
+            CoreLang::VAdd([a, b]) => match (x(a), x(b)) {
+                (Some(ConstVal::Vec2(a0, a1)), Some(ConstVal::Vec2(b0, b1))) => {
+                    Some(ConstVal::Vec2(a0.wrapping_add(b0), a1.wrapping_add(b1)))
+                }
+                _ => None,
+            },
+            CoreLang::VSub([a, b]) => match (x(a), x(b)) {
+                (Some(ConstVal::Vec2(a0, a1)), Some(ConstVal::Vec2(b0, b1))) => {
+                    Some(ConstVal::Vec2(a0.wrapping_sub(b0), a1.wrapping_sub(b1)))
+                }
+                _ => None,
+            },
+            CoreLang::VMul([a, b]) => match (x(a), x(b)) {
+                (Some(ConstVal::Vec2(a0, a1)), Some(ConstVal::Vec2(b0, b1))) => {
+                    Some(ConstVal::Vec2(a0.wrapping_mul(b0), a1.wrapping_mul(b1)))
+                }
+                _ => None,
+            },
+            CoreLang::VMin([a, b]) => match (x(a), x(b)) {
+                (Some(ConstVal::Vec2(a0, a1)), Some(ConstVal::Vec2(b0, b1))) => {
+                    Some(ConstVal::Vec2(a0.min(b0), a1.min(b1)))
+                }
+                _ => None,
+            },
+            CoreLang::VMax([a, b]) => match (x(a), x(b)) {
+                (Some(ConstVal::Vec2(a0, a1)), Some(ConstVal::Vec2(b0, b1))) => {
+                    Some(ConstVal::Vec2(a0.max(b0), a1.max(b1)))
+                }
+                _ => None,
+            },
+            CoreLang::VExt0([v]) => match x(v) {
+                Some(ConstVal::Vec2(a0, _)) => Some(ConstVal::Int(a0)),
+                _ => None,
+            },
+            CoreLang::VExt1([v]) => match x(v) {
+                Some(ConstVal::Vec2(_, a1)) => Some(ConstVal::Int(a1)),
                 _ => None,
             },
             _ => None,
@@ -108,7 +221,7 @@ impl Analysis<CoreLang> for CoreAnalysis {
     fn modify(egraph: &mut EGraph<CoreLang, Self>, id: Id) {
         if let Some(val) = egraph[id].data {
             match val {
-                ConstVal::Int(n) if (INT_MIN..=INT_MAX).contains(&n) => {
+                ConstVal::Int(n) if int_literal_index(n).is_some() => {
                     let added = egraph.add(CoreLang::Int(n));
                     egraph.union(id, added);
                 }
@@ -116,24 +229,45 @@ impl Analysis<CoreLang> for CoreAnalysis {
                     let added = egraph.add(CoreLang::Bool(b));
                     egraph.union(id, added);
                 }
+                ConstVal::Vec2(a, b) if a == b && int_literal_index(a).is_some() => {
+                    let ia = egraph.add(CoreLang::Int(a));
+                    let sp = egraph.add(CoreLang::VSplat([ia]));
+                    egraph.union(id, sp);
+                }
+                ConstVal::Vec2(a, b)
+                    if int_literal_index(a).is_some() && int_literal_index(b).is_some() =>
+                {
+                    let ia = egraph.add(CoreLang::Int(a));
+                    let ib = egraph.add(CoreLang::Int(b));
+                    let vp = egraph.add(CoreLang::VPack([ia, ib]));
+                    egraph.union(id, vp);
+                }
                 _ => {}
             }
         }
     }
 }
 
-/// Rewrite rule set selection (allows training on `Core` and benchmarking generalization on `Extended`).
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum RuleSet {
     Core,
     Extended,
 }
 
-/// Convert `core_lang::Type` into an `egg` `Id`.
 fn add_type(egraph: &mut EGraph<CoreLang, CoreAnalysis>, ty: &Type) -> Id {
     match ty {
         Type::Int => egraph.add(CoreLang::TInt),
         Type::Bool => egraph.add(CoreLang::TBool),
+        Type::Vec2 => egraph.add(CoreLang::TVec2),
+        Type::Pair(a, b) => {
+            let ia = add_type(egraph, a);
+            let ib = add_type(egraph, b);
+            egraph.add(CoreLang::TPair([ia, ib]))
+        }
+        Type::Option(t) => {
+            let it = add_type(egraph, t);
+            egraph.add(CoreLang::TOption([it]))
+        }
         Type::Arrow(a, b) => {
             let ia = add_type(egraph, a);
             let ib = add_type(egraph, b);
@@ -142,7 +276,6 @@ fn add_type(egraph: &mut EGraph<CoreLang, CoreAnalysis>, ty: &Type) -> Id {
     }
 }
 
-/// Convert `core_lang::Expr` into an `egg` `Id`.
 pub fn add_expr(egraph: &mut EGraph<CoreLang, CoreAnalysis>, expr: &Expr) -> Id {
     match expr {
         Expr::Var(i) => egraph.add(CoreLang::Var(VarSym(*i))),
@@ -158,32 +291,37 @@ pub fn add_expr(egraph: &mut EGraph<CoreLang, CoreAnalysis>, expr: &Expr) -> Id 
             let ra = add_expr(egraph, a);
             egraph.add(CoreLang::App([rf, ra]))
         }
-        Expr::Add(a, b) => {
-            let ra = add_expr(egraph, a);
-            let rb = add_expr(egraph, b);
-            egraph.add(CoreLang::Add([ra, rb]))
-        }
-        Expr::Sub(a, b) => {
-            let ra = add_expr(egraph, a);
-            let rb = add_expr(egraph, b);
-            egraph.add(CoreLang::Sub([ra, rb]))
-        }
-        Expr::Eq(a, b) => {
-            let ra = add_expr(egraph, a);
-            let rb = add_expr(egraph, b);
-            egraph.add(CoreLang::Eq([ra, rb]))
-        }
-        Expr::Lt(a, b) => {
-            let ra = add_expr(egraph, a);
-            let rb = add_expr(egraph, b);
-            egraph.add(CoreLang::Lt([ra, rb]))
-        }
-        Expr::If(c, t, e) => {
-            let rc = add_expr(egraph, c);
-            let rt = add_expr(egraph, t);
-            let re = add_expr(egraph, e);
-            egraph.add(CoreLang::If([rc, rt, re]))
-        }
+        Expr::Add(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Add([ra, rb])) }
+        Expr::Sub(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Sub([ra, rb])) }
+        Expr::Mul(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Mul([ra, rb])) }
+        Expr::Neg(a) => { let ra = add_expr(egraph, a); egraph.add(CoreLang::Neg([ra])) }
+        Expr::BitAnd(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::BitAnd([ra, rb])) }
+        Expr::BitOr(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::BitOr([ra, rb])) }
+        Expr::BitXor(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::BitXor([ra, rb])) }
+        Expr::Shl(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Shl([ra, rb])) }
+        Expr::Shr(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Shr([ra, rb])) }
+        Expr::Min(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Min([ra, rb])) }
+        Expr::Max(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Max([ra, rb])) }
+        Expr::Eq(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Eq([ra, rb])) }
+        Expr::Lt(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Lt([ra, rb])) }
+        Expr::Le(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Le([ra, rb])) }
+        Expr::Not(a) => { let ra = add_expr(egraph, a); egraph.add(CoreLang::Not([ra])) }
+        Expr::If(c, t, e) => { let (rc, rt, re) = (add_expr(egraph, c), add_expr(egraph, t), add_expr(egraph, e)); egraph.add(CoreLang::If([rc, rt, re])) }
+        Expr::Pair(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Pair([ra, rb])) }
+        Expr::Fst(p) => { let rp = add_expr(egraph, p); egraph.add(CoreLang::Fst([rp])) }
+        Expr::Snd(p) => { let rp = add_expr(egraph, p); egraph.add(CoreLang::Snd([rp])) }
+        Expr::None(t) => { let it = add_type(egraph, t); egraph.add(CoreLang::None([it])) }
+        Expr::Some(x) => { let rx = add_expr(egraph, x); egraph.add(CoreLang::Some([rx])) }
+        Expr::MatchOpt(o, n, s) => { let (ro, rn, rs) = (add_expr(egraph, o), add_expr(egraph, n), add_expr(egraph, s)); egraph.add(CoreLang::MatchOpt([ro, rn, rs])) }
+        Expr::VPack(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::VPack([ra, rb])) }
+        Expr::VSplat(a) => { let ra = add_expr(egraph, a); egraph.add(CoreLang::VSplat([ra])) }
+        Expr::VAdd(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::VAdd([ra, rb])) }
+        Expr::VSub(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::VSub([ra, rb])) }
+        Expr::VMul(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::VMul([ra, rb])) }
+        Expr::VMin(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::VMin([ra, rb])) }
+        Expr::VMax(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::VMax([ra, rb])) }
+        Expr::VExt0(a) => { let ra = add_expr(egraph, a); egraph.add(CoreLang::VExt0([ra])) }
+        Expr::VExt1(a) => { let ra = add_expr(egraph, a); egraph.add(CoreLang::VExt1([ra])) }
     }
 }
 
@@ -197,6 +335,16 @@ fn push_type(rec: &mut RecExpr<CoreLang>, ty: &Type) -> Id {
     match ty {
         Type::Int => rec.add(CoreLang::TInt),
         Type::Bool => rec.add(CoreLang::TBool),
+        Type::Vec2 => rec.add(CoreLang::TVec2),
+        Type::Pair(a, b) => {
+            let ia = push_type(rec, a);
+            let ib = push_type(rec, b);
+            rec.add(CoreLang::TPair([ia, ib]))
+        }
+        Type::Option(t) => {
+            let it = push_type(rec, t);
+            rec.add(CoreLang::TOption([it]))
+        }
         Type::Arrow(a, b) => {
             let ia = push_type(rec, a);
             let ib = push_type(rec, b);
@@ -210,42 +358,39 @@ fn push_expr(rec: &mut RecExpr<CoreLang>, expr: &Expr) -> Id {
         Expr::Var(i) => rec.add(CoreLang::Var(VarSym(*i))),
         Expr::Int(n) => rec.add(CoreLang::Int(*n)),
         Expr::Bool(b) => rec.add(CoreLang::Bool(*b)),
-        Expr::Lam(ty, body) => {
-            let it = push_type(rec, ty);
-            let ib = push_expr(rec, body);
-            rec.add(CoreLang::Lam([it, ib]))
-        }
-        Expr::App(f, a) => {
-            let rf = push_expr(rec, f);
-            let ra = push_expr(rec, a);
-            rec.add(CoreLang::App([rf, ra]))
-        }
-        Expr::Add(a, b) => {
-            let ra = push_expr(rec, a);
-            let rb = push_expr(rec, b);
-            rec.add(CoreLang::Add([ra, rb]))
-        }
-        Expr::Sub(a, b) => {
-            let ra = push_expr(rec, a);
-            let rb = push_expr(rec, b);
-            rec.add(CoreLang::Sub([ra, rb]))
-        }
-        Expr::Eq(a, b) => {
-            let ra = push_expr(rec, a);
-            let rb = push_expr(rec, b);
-            rec.add(CoreLang::Eq([ra, rb]))
-        }
-        Expr::Lt(a, b) => {
-            let ra = push_expr(rec, a);
-            let rb = push_expr(rec, b);
-            rec.add(CoreLang::Lt([ra, rb]))
-        }
-        Expr::If(c, t, e) => {
-            let rc = push_expr(rec, c);
-            let rt = push_expr(rec, t);
-            let re = push_expr(rec, e);
-            rec.add(CoreLang::If([rc, rt, re]))
-        }
+        Expr::Lam(ty, body) => { let (it, ib) = (push_type(rec, ty), push_expr(rec, body)); rec.add(CoreLang::Lam([it, ib])) }
+        Expr::App(f, a) => { let (rf, ra) = (push_expr(rec, f), push_expr(rec, a)); rec.add(CoreLang::App([rf, ra])) }
+        Expr::Add(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Add([ra, rb])) }
+        Expr::Sub(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Sub([ra, rb])) }
+        Expr::Mul(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Mul([ra, rb])) }
+        Expr::Neg(a) => { let ra = push_expr(rec, a); rec.add(CoreLang::Neg([ra])) }
+        Expr::BitAnd(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::BitAnd([ra, rb])) }
+        Expr::BitOr(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::BitOr([ra, rb])) }
+        Expr::BitXor(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::BitXor([ra, rb])) }
+        Expr::Shl(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Shl([ra, rb])) }
+        Expr::Shr(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Shr([ra, rb])) }
+        Expr::Min(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Min([ra, rb])) }
+        Expr::Max(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Max([ra, rb])) }
+        Expr::Eq(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Eq([ra, rb])) }
+        Expr::Lt(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Lt([ra, rb])) }
+        Expr::Le(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Le([ra, rb])) }
+        Expr::Not(a) => { let ra = push_expr(rec, a); rec.add(CoreLang::Not([ra])) }
+        Expr::If(c, t, e) => { let (rc, rt, re) = (push_expr(rec, c), push_expr(rec, t), push_expr(rec, e)); rec.add(CoreLang::If([rc, rt, re])) }
+        Expr::Pair(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Pair([ra, rb])) }
+        Expr::Fst(p) => { let rp = push_expr(rec, p); rec.add(CoreLang::Fst([rp])) }
+        Expr::Snd(p) => { let rp = push_expr(rec, p); rec.add(CoreLang::Snd([rp])) }
+        Expr::None(t) => { let it = push_type(rec, t); rec.add(CoreLang::None([it])) }
+        Expr::Some(x) => { let rx = push_expr(rec, x); rec.add(CoreLang::Some([rx])) }
+        Expr::MatchOpt(o, n, s) => { let (ro, rn, rs) = (push_expr(rec, o), push_expr(rec, n), push_expr(rec, s)); rec.add(CoreLang::MatchOpt([ro, rn, rs])) }
+        Expr::VPack(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::VPack([ra, rb])) }
+        Expr::VSplat(a) => { let ra = push_expr(rec, a); rec.add(CoreLang::VSplat([ra])) }
+        Expr::VAdd(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::VAdd([ra, rb])) }
+        Expr::VSub(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::VSub([ra, rb])) }
+        Expr::VMul(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::VMul([ra, rb])) }
+        Expr::VMin(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::VMin([ra, rb])) }
+        Expr::VMax(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::VMax([ra, rb])) }
+        Expr::VExt0(a) => { let ra = push_expr(rec, a); rec.add(CoreLang::VExt0([ra])) }
+        Expr::VExt1(a) => { let ra = push_expr(rec, a); rec.add(CoreLang::VExt1([ra])) }
     }
 }
 
@@ -253,10 +398,10 @@ fn recexpr_to_type(rec: &RecExpr<CoreLang>, id: Id) -> Option<Type> {
     match &rec[id] {
         CoreLang::TInt => Some(Type::Int),
         CoreLang::TBool => Some(Type::Bool),
-        CoreLang::TArrow([a, b]) => Some(Type::arrow(
-            recexpr_to_type(rec, *a)?,
-            recexpr_to_type(rec, *b)?,
-        )),
+        CoreLang::TVec2 => Some(Type::Vec2),
+        CoreLang::TPair([a, b]) => Some(Type::pair(recexpr_to_type(rec, *a)?, recexpr_to_type(rec, *b)?)),
+        CoreLang::TOption([t]) => Some(Type::option(recexpr_to_type(rec, *t)?)),
+        CoreLang::TArrow([a, b]) => Some(Type::arrow(recexpr_to_type(rec, *a)?, recexpr_to_type(rec, *b)?)),
         _ => None,
     }
 }
@@ -266,40 +411,43 @@ pub fn recexpr_to_expr(rec: &RecExpr<CoreLang>, id: Id) -> Option<Expr> {
         CoreLang::Var(VarSym(i)) => Some(Expr::Var(*i)),
         CoreLang::Int(n) => Some(Expr::Int(*n)),
         CoreLang::Bool(b) => Some(Expr::Bool(*b)),
-        CoreLang::Lam([ty, body]) => Some(Expr::lam(
-            recexpr_to_type(rec, *ty)?,
-            recexpr_to_expr(rec, *body)?,
-        )),
-        CoreLang::App([f, a]) => Some(Expr::app(
-            recexpr_to_expr(rec, *f)?,
-            recexpr_to_expr(rec, *a)?,
-        )),
-        CoreLang::Add([a, b]) => Some(Expr::add(
-            recexpr_to_expr(rec, *a)?,
-            recexpr_to_expr(rec, *b)?,
-        )),
-        CoreLang::Sub([a, b]) => Some(Expr::sub(
-            recexpr_to_expr(rec, *a)?,
-            recexpr_to_expr(rec, *b)?,
-        )),
-        CoreLang::Eq([a, b]) => Some(Expr::eq(
-            recexpr_to_expr(rec, *a)?,
-            recexpr_to_expr(rec, *b)?,
-        )),
-        CoreLang::Lt([a, b]) => Some(Expr::lt(
-            recexpr_to_expr(rec, *a)?,
-            recexpr_to_expr(rec, *b)?,
-        )),
-        CoreLang::If([c, t, e]) => Some(Expr::if_expr(
-            recexpr_to_expr(rec, *c)?,
-            recexpr_to_expr(rec, *t)?,
-            recexpr_to_expr(rec, *e)?,
-        )),
+        CoreLang::Lam([ty, body]) => Some(Expr::lam(recexpr_to_type(rec, *ty)?, recexpr_to_expr(rec, *body)?)),
+        CoreLang::App([f, a]) => Some(Expr::app(recexpr_to_expr(rec, *f)?, recexpr_to_expr(rec, *a)?)),
+        CoreLang::Add([a, b]) => Some(Expr::add(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::Sub([a, b]) => Some(Expr::sub(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::Mul([a, b]) => Some(Expr::mul(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::Neg([a]) => Some(Expr::neg(recexpr_to_expr(rec, *a)?)),
+        CoreLang::BitAnd([a, b]) => Some(Expr::bit_and(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::BitOr([a, b]) => Some(Expr::bit_or(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::BitXor([a, b]) => Some(Expr::bit_xor(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::Shl([a, b]) => Some(Expr::shl(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::Shr([a, b]) => Some(Expr::shr(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::Min([a, b]) => Some(Expr::min_expr(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::Max([a, b]) => Some(Expr::max_expr(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::Eq([a, b]) => Some(Expr::eq(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::Lt([a, b]) => Some(Expr::lt(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::Le([a, b]) => Some(Expr::le(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::Not([a]) => Some(Expr::not_expr(recexpr_to_expr(rec, *a)?)),
+        CoreLang::If([c, t, e]) => Some(Expr::if_expr(recexpr_to_expr(rec, *c)?, recexpr_to_expr(rec, *t)?, recexpr_to_expr(rec, *e)?)),
+        CoreLang::Pair([a, b]) => Some(Expr::pair(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::Fst([p]) => Some(Expr::fst(recexpr_to_expr(rec, *p)?)),
+        CoreLang::Snd([p]) => Some(Expr::snd(recexpr_to_expr(rec, *p)?)),
+        CoreLang::None([t]) => Some(Expr::none(recexpr_to_type(rec, *t)?)),
+        CoreLang::Some([x]) => Some(Expr::some(recexpr_to_expr(rec, *x)?)),
+        CoreLang::MatchOpt([o, n, s]) => Some(Expr::match_opt(recexpr_to_expr(rec, *o)?, recexpr_to_expr(rec, *n)?, recexpr_to_expr(rec, *s)?)),
+        CoreLang::VPack([a, b]) => Some(Expr::vpack(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::VSplat([a]) => Some(Expr::vsplat(recexpr_to_expr(rec, *a)?)),
+        CoreLang::VAdd([a, b]) => Some(Expr::vadd(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::VSub([a, b]) => Some(Expr::vsub(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::VMul([a, b]) => Some(Expr::vmul(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::VMin([a, b]) => Some(Expr::vmin(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::VMax([a, b]) => Some(Expr::vmax(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::VExt0([a]) => Some(Expr::vext0(recexpr_to_expr(rec, *a)?)),
+        CoreLang::VExt1([a]) => Some(Expr::vext1(recexpr_to_expr(rec, *a)?)),
         _ => None,
     }
 }
 
-/// Extract a small finite `Expr` from `egraph` starting at `id` with cycle protection.
 fn extract_small_expr(
     egraph: &EGraph<CoreLang, CoreAnalysis>,
     id: Id,
@@ -318,43 +466,59 @@ fn extract_small_expr(
             CoreLang::Var(VarSym(i)) => Some(Expr::Var(*i)),
             CoreLang::Int(n) => Some(Expr::Int(*n)),
             CoreLang::Bool(b) => Some(Expr::Bool(*b)),
+            CoreLang::None([t]) => Some(Expr::none(extract_small_type(egraph, *t, max_depth, visiting)?)),
             _ if max_depth == 0 => None,
-            CoreLang::Lam([ty, body]) => {
-                let t = extract_small_type(egraph, *ty, max_depth, visiting)?;
-                let b = extract_small_expr(egraph, *body, max_depth - 1, visiting)?;
-                Some(Expr::lam(t, b))
-            }
+            CoreLang::Lam([ty, body]) => Some(Expr::lam(
+                extract_small_type(egraph, *ty, max_depth, visiting)?,
+                extract_small_expr(egraph, *body, max_depth - 1, visiting)?,
+            )),
             CoreLang::App([f, a]) => Some(Expr::app(
                 extract_small_expr(egraph, *f, max_depth - 1, visiting)?,
                 extract_small_expr(egraph, *a, max_depth - 1, visiting)?,
             )),
-            CoreLang::Add([a, b]) => Some(Expr::add(
-                extract_small_expr(egraph, *a, max_depth - 1, visiting)?,
-                extract_small_expr(egraph, *b, max_depth - 1, visiting)?,
-            )),
-            CoreLang::Sub([a, b]) => Some(Expr::sub(
-                extract_small_expr(egraph, *a, max_depth - 1, visiting)?,
-                extract_small_expr(egraph, *b, max_depth - 1, visiting)?,
-            )),
-            CoreLang::Eq([a, b]) => Some(Expr::eq(
-                extract_small_expr(egraph, *a, max_depth - 1, visiting)?,
-                extract_small_expr(egraph, *b, max_depth - 1, visiting)?,
-            )),
-            CoreLang::Lt([a, b]) => Some(Expr::lt(
-                extract_small_expr(egraph, *a, max_depth - 1, visiting)?,
-                extract_small_expr(egraph, *b, max_depth - 1, visiting)?,
-            )),
+            CoreLang::Add([a, b]) => Some(Expr::add(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::Sub([a, b]) => Some(Expr::sub(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::Mul([a, b]) => Some(Expr::mul(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::Neg([a]) => Some(Expr::neg(extract_small_expr(egraph, *a, max_depth - 1, visiting)?)),
+            CoreLang::BitAnd([a, b]) => Some(Expr::bit_and(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::BitOr([a, b]) => Some(Expr::bit_or(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::BitXor([a, b]) => Some(Expr::bit_xor(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::Shl([a, b]) => Some(Expr::shl(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::Shr([a, b]) => Some(Expr::shr(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::Min([a, b]) => Some(Expr::min_expr(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::Max([a, b]) => Some(Expr::max_expr(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::Eq([a, b]) => Some(Expr::eq(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::Lt([a, b]) => Some(Expr::lt(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::Le([a, b]) => Some(Expr::le(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::Not([a]) => Some(Expr::not_expr(extract_small_expr(egraph, *a, max_depth - 1, visiting)?)),
             CoreLang::If([c, t, e]) => Some(Expr::if_expr(
                 extract_small_expr(egraph, *c, max_depth - 1, visiting)?,
                 extract_small_expr(egraph, *t, max_depth - 1, visiting)?,
                 extract_small_expr(egraph, *e, max_depth - 1, visiting)?,
             )),
+            CoreLang::Pair([a, b]) => Some(Expr::pair(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::Fst([p]) => Some(Expr::fst(extract_small_expr(egraph, *p, max_depth - 1, visiting)?)),
+            CoreLang::Snd([p]) => Some(Expr::snd(extract_small_expr(egraph, *p, max_depth - 1, visiting)?)),
+            CoreLang::Some([x]) => Some(Expr::some(extract_small_expr(egraph, *x, max_depth - 1, visiting)?)),
+            CoreLang::MatchOpt([o, n, s]) => Some(Expr::match_opt(
+                extract_small_expr(egraph, *o, max_depth - 1, visiting)?,
+                extract_small_expr(egraph, *n, max_depth - 1, visiting)?,
+                extract_small_expr(egraph, *s, max_depth - 1, visiting)?,
+            )),
+            CoreLang::VPack([a, b]) => Some(Expr::vpack(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::VSplat([a]) => Some(Expr::vsplat(extract_small_expr(egraph, *a, max_depth - 1, visiting)?)),
+            CoreLang::VAdd([a, b]) => Some(Expr::vadd(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::VSub([a, b]) => Some(Expr::vsub(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::VMul([a, b]) => Some(Expr::vmul(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::VMin([a, b]) => Some(Expr::vmin(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::VMax([a, b]) => Some(Expr::vmax(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::VExt0([a]) => Some(Expr::vext0(extract_small_expr(egraph, *a, max_depth - 1, visiting)?)),
+            CoreLang::VExt1([a]) => Some(Expr::vext1(extract_small_expr(egraph, *a, max_depth - 1, visiting)?)),
             _ => None,
         };
 
         if let Some(expr) = candidate {
-            let replace = best.as_ref().is_none_or(|b| expr.size() < b.size());
-            if replace {
+            if best.as_ref().is_none_or(|b| expr.size() < b.size()) {
                 best = Some(expr);
             }
         }
@@ -380,6 +544,14 @@ fn extract_small_type(
         res = match node {
             CoreLang::TInt => Some(Type::Int),
             CoreLang::TBool => Some(Type::Bool),
+            CoreLang::TVec2 => Some(Type::Vec2),
+            CoreLang::TPair([a, b]) if max_depth > 0 => Some(Type::pair(
+                extract_small_type(egraph, *a, max_depth - 1, visiting)?,
+                extract_small_type(egraph, *b, max_depth - 1, visiting)?,
+            )),
+            CoreLang::TOption([t]) if max_depth > 0 => {
+                Some(Type::option(extract_small_type(egraph, *t, max_depth - 1, visiting)?))
+            }
             CoreLang::TArrow([a, b]) if max_depth > 0 => Some(Type::arrow(
                 extract_small_type(egraph, *a, max_depth - 1, visiting)?,
                 extract_small_type(egraph, *b, max_depth - 1, visiting)?,
@@ -397,20 +569,43 @@ fn extract_small_type(
 fn has_free_var(expr: &Expr, target: usize) -> bool {
     match expr {
         Expr::Var(i) => (*i as usize) == target,
-        Expr::Int(_) | Expr::Bool(_) => false,
+        Expr::Int(_) | Expr::Bool(_) | Expr::None(_) => false,
         Expr::Lam(_, body) => has_free_var(body, target + 1),
+        Expr::Neg(a)
+        | Expr::Not(a)
+        | Expr::Fst(a)
+        | Expr::Snd(a)
+        | Expr::Some(a)
+        | Expr::VSplat(a)
+        | Expr::VExt0(a)
+        | Expr::VExt1(a) => has_free_var(a, target),
         Expr::App(a, b)
         | Expr::Add(a, b)
         | Expr::Sub(a, b)
+        | Expr::Mul(a, b)
+        | Expr::BitAnd(a, b)
+        | Expr::BitOr(a, b)
+        | Expr::BitXor(a, b)
+        | Expr::Shl(a, b)
+        | Expr::Shr(a, b)
+        | Expr::Min(a, b)
+        | Expr::Max(a, b)
         | Expr::Eq(a, b)
-        | Expr::Lt(a, b) => has_free_var(a, target) || has_free_var(b, target),
-        Expr::If(c, t, e) => {
+        | Expr::Lt(a, b)
+        | Expr::Le(a, b)
+        | Expr::Pair(a, b)
+        | Expr::VPack(a, b)
+        | Expr::VAdd(a, b)
+        | Expr::VSub(a, b)
+        | Expr::VMul(a, b)
+        | Expr::VMin(a, b)
+        | Expr::VMax(a, b) => has_free_var(a, target) || has_free_var(b, target),
+        Expr::If(c, t, e) | Expr::MatchOpt(c, t, e) => {
             has_free_var(c, target) || has_free_var(t, target) || has_free_var(e, target)
         }
     }
 }
 
-/// Sound De Bruijn beta-reduction applier: `(app (lam ?ty ?body) ?arg) => body[0 := arg]`.
 struct BetaApplier {
     body: Var,
     arg: Var,
@@ -433,9 +628,8 @@ impl Applier<CoreLang, CoreAnalysis> for BetaApplier {
         let Some(arg_expr) = extract_small_expr(egraph, subst[self.arg], 8, &mut visiting) else {
             return vec![];
         };
-
         let reduced = Expr::beta_subst(&body_expr, &arg_expr);
-        if reduced.size() > 48 {
+        if reduced.size() > 56 {
             return vec![];
         }
         let new_id = add_expr(egraph, &reduced);
@@ -447,7 +641,6 @@ impl Applier<CoreLang, CoreAnalysis> for BetaApplier {
     }
 }
 
-/// Sound De Bruijn eta-reduction applier: `(lam ?ty (app ?f #0)) => shift(-1, ?f)` when `#0` not free in `?f`.
 struct EtaApplier {
     func: Var,
 }
@@ -480,32 +673,94 @@ impl Applier<CoreLang, CoreAnalysis> for EtaApplier {
 
 pub fn rules(rule_set: RuleSet) -> Vec<Rewrite<CoreLang, CoreAnalysis>> {
     let mut r: Vec<Rewrite<CoreLang, CoreAnalysis>> = vec![
-        // Commutativity
+        // Algebraic arithmetic
         rewrite!("add-comm"; "(add ?a ?b)" => "(add ?b ?a)"),
-        rewrite!("eq-comm"; "(eq ?a ?b)" => "(eq ?b ?a)"),
-        // Associativity
+        rewrite!("mul-comm"; "(mul ?a ?b)" => "(mul ?b ?a)"),
         rewrite!("add-assoc-r"; "(add (add ?a ?b) ?c)" => "(add ?a (add ?b ?c))"),
         rewrite!("add-assoc-l"; "(add ?a (add ?b ?c))" => "(add (add ?a ?b) ?c)"),
-        // Additive / subtractive identities & cancellation
         rewrite!("add-zero"; "(add ?a 0)" => "?a"),
         rewrite!("sub-zero"; "(sub ?a 0)" => "?a"),
         rewrite!("sub-self"; "(sub ?a ?a)" => "0"),
         rewrite!("sub-add-cancel"; "(sub (add ?a ?b) ?b)" => "?a"),
         rewrite!("add-sub-cancel"; "(add (sub ?a ?b) ?b)" => "?a"),
-        rewrite!("sub-add-l"; "(sub ?a (add ?b ?c))" => "(sub (sub ?a ?b) ?c)"),
-        rewrite!("sub-add-r"; "(sub (sub ?a ?b) ?c)" => "(sub ?a (add ?b ?c))"),
-        rewrite!("add-sub-l"; "(add ?a (sub ?b ?c))" => "(sub (add ?a ?b) ?c)"),
-        rewrite!("add-sub-r"; "(sub (add ?a ?b) ?c)" => "(add ?a (sub ?b ?c))"),
-        // Comparisons
+        rewrite!("mul-zero"; "(mul ?a 0)" => "0"),
+        rewrite!("mul-one"; "(mul ?a 1)" => "?a"),
+        rewrite!("mul-neg-one"; "(mul ?a -1)" => "(neg ?a)"),
+        rewrite!("neg-neg"; "(neg (neg ?a))" => "?a"),
+        rewrite!("zero-sub"; "(sub 0 ?a)" => "(neg ?a)"),
+        rewrite!("add-neg"; "(add ?a (neg ?b))" => "(sub ?a ?b)"),
+        // Strength reduction (Mul -> Shift!)
+        rewrite!("mul-2-shl"; "(mul ?a 2)" => "(shl ?a 1)"),
+        rewrite!("mul-4-shl"; "(mul ?a 4)" => "(shl ?a 2)"),
+        rewrite!("mul-8-shl"; "(mul ?a 8)" => "(shl ?a 3)"),
+        rewrite!("mul-16-shl"; "(mul ?a 16)" => "(shl ?a 4)"),
+        rewrite!("add-self-shl"; "(add ?a ?a)" => "(shl ?a 1)"),
+        // Bitwise identities & bit-tricks
+        rewrite!("band-comm"; "(band ?a ?b)" => "(band ?b ?a)"),
+        rewrite!("bor-comm"; "(bor ?a ?b)" => "(bor ?b ?a)"),
+        rewrite!("bxor-comm"; "(bxor ?a ?b)" => "(bxor ?b ?a)"),
+        rewrite!("band-zero"; "(band ?a 0)" => "0"),
+        rewrite!("band-neg1"; "(band ?a -1)" => "?a"),
+        rewrite!("band-self"; "(band ?a ?a)" => "?a"),
+        rewrite!("bor-zero"; "(bor ?a 0)" => "?a"),
+        rewrite!("bor-neg1"; "(bor ?a -1)" => "-1"),
+        rewrite!("bor-self"; "(bor ?a ?a)" => "?a"),
+        rewrite!("bxor-zero"; "(bxor ?a 0)" => "?a"),
+        rewrite!("bxor-self"; "(bxor ?a ?a)" => "0"),
+        rewrite!("bxor-cancel"; "(bxor (bxor ?a ?b) ?b)" => "?a"),
+        rewrite!("shl-zero"; "(shl ?a 0)" => "?a"),
+        rewrite!("shr-zero"; "(shr ?a 0)" => "?a"),
+        rewrite!("zero-shl"; "(shl 0 ?a)" => "0"),
+        rewrite!("zero-shr"; "(shr 0 ?a)" => "0"),
+        // Branchless Min / Max & comparisons
+        rewrite!("min-comm"; "(min ?a ?b)" => "(min ?b ?a)"),
+        rewrite!("max-comm"; "(max ?a ?b)" => "(max ?b ?a)"),
+        rewrite!("min-self"; "(min ?a ?a)" => "?a"),
+        rewrite!("max-self"; "(max ?a ?a)" => "?a"),
+        rewrite!("if-lt-min"; "(if (lt ?a ?b) ?a ?b)" => "(min ?a ?b)"),
+        rewrite!("if-le-min"; "(if (le ?a ?b) ?a ?b)" => "(min ?a ?b)"),
+        rewrite!("if-lt-max"; "(if (lt ?a ?b) ?b ?a)" => "(max ?a ?b)"),
+        rewrite!("if-le-max"; "(if (le ?a ?b) ?b ?a)" => "(max ?a ?b)"),
+        rewrite!("eq-comm"; "(eq ?a ?b)" => "(eq ?b ?a)"),
         rewrite!("eq-self"; "(eq ?a ?a)" => "true"),
         rewrite!("lt-self"; "(lt ?a ?a)" => "false"),
-        // Conditionals
+        rewrite!("le-self"; "(le ?a ?a)" => "true"),
+        rewrite!("not-not"; "(not (not ?a))" => "?a"),
+        rewrite!("if-not"; "(if (not ?c) ?t ?e)" => "(if ?c ?e ?t)"),
         rewrite!("if-true"; "(if true ?t ?e)" => "?t"),
         rewrite!("if-false"; "(if false ?t ?e)" => "?e"),
         rewrite!("if-same"; "(if ?c ?a ?a)" => "?a"),
-        rewrite!("if-nest-then"; "(if ?c (if ?c ?a ?b) ?d)" => "(if ?c ?a ?d)"),
-        rewrite!("if-nest-else"; "(if ?c ?a (if ?c ?b ?d))" => "(if ?c ?a ?d)"),
-        // Lambda calculus beta & eta
+        // Pair & Option deforestation (eliminating intermediate heap boxes!)
+        rewrite!("fst-pair"; "(fst (pair ?a ?b))" => "?a"),
+        rewrite!("snd-pair"; "(snd (pair ?a ?b))" => "?b"),
+        rewrite!("pair-eta"; "(pair (fst ?p) (snd ?p))" => "?p"),
+        rewrite!("match-none"; "(match-opt (none ?t) ?n ?s)" => "?n"),
+        rewrite!("match-some"; "(match-opt (some ?x) ?n ?s)" => "(app ?s ?x)"),
+        // SIMD Vector identities & Scalar <-> SIMD vectorization!
+        rewrite!("vext0-pack"; "(vext0 (vpack ?a ?b))" => "?a"),
+        rewrite!("vext1-pack"; "(vext1 (vpack ?a ?b))" => "?b"),
+        rewrite!("vext0-splat"; "(vext0 (vsplat ?a))" => "?a"),
+        rewrite!("vext1-splat"; "(vext1 (vsplat ?a))" => "?a"),
+        rewrite!("vpack-same"; "(vpack ?a ?a)" => "(vsplat ?a)"),
+        rewrite!("vpack-eta"; "(vpack (vext0 ?v) (vext1 ?v))" => "?v"),
+        rewrite!("vadd-comm"; "(vadd ?a ?b)" => "(vadd ?b ?a)"),
+        rewrite!("vmul-comm"; "(vmul ?a ?b)" => "(vmul ?b ?a)"),
+        rewrite!("vmin-comm"; "(vmin ?a ?b)" => "(vmin ?b ?a)"),
+        rewrite!("vmax-comm"; "(vmax ?a ?b)" => "(vmax ?b ?a)"),
+        rewrite!("vadd-zero"; "(vadd ?a (vsplat 0))" => "?a"),
+        rewrite!("vsub-zero"; "(vsub ?a (vsplat 0))" => "?a"),
+        rewrite!("vsub-self"; "(vsub ?a ?a)" => "(vsplat 0)"),
+        rewrite!("vmul-zero"; "(vmul ?a (vsplat 0))" => "(vsplat 0)"),
+        rewrite!("vmul-one"; "(vmul ?a (vsplat 1))" => "?a"),
+        rewrite!("vmin-self"; "(vmin ?a ?a)" => "?a"),
+        rewrite!("vmax-self"; "(vmax ?a ?a)" => "?a"),
+        // Scalar -> SIMD SLP vectorization rewrites!
+        rewrite!("vec-add"; "(vpack (add ?a ?b) (add ?c ?d))" => "(vadd (vpack ?a ?c) (vpack ?b ?d))"),
+        rewrite!("vec-sub"; "(vpack (sub ?a ?b) (sub ?c ?d))" => "(vsub (vpack ?a ?c) (vpack ?b ?d))"),
+        rewrite!("vec-mul"; "(vpack (mul ?a ?b) (mul ?c ?d))" => "(vmul (vpack ?a ?c) (vpack ?b ?d))"),
+        rewrite!("vec-min"; "(vpack (min ?a ?b) (min ?c ?d))" => "(vmin (vpack ?a ?c) (vpack ?b ?d))"),
+        rewrite!("vec-max"; "(vpack (max ?a ?b) (max ?c ?d))" => "(vmax (vpack ?a ?c) (vpack ?b ?d))"),
+        // Beta & Eta
         rewrite!("beta"; "(app (lam ?ty ?body) ?arg)" => {
             BetaApplier {
                 body: "?body".parse().unwrap(),
@@ -521,30 +776,34 @@ pub fn rules(rule_set: RuleSet) -> Vec<Rewrite<CoreLang, CoreAnalysis>> {
 
     if rule_set == RuleSet::Extended {
         r.extend(vec![
+            rewrite!("sub-add-l"; "(sub ?a (add ?b ?c))" => "(sub (sub ?a ?b) ?c)"),
             rewrite!("sub-sub-l"; "(sub ?a (sub ?b ?c))" => "(add (sub ?a ?b) ?c)"),
-            rewrite!("sub-sub-r"; "(add (sub ?a ?b) ?c)" => "(sub ?a (sub ?b ?c))"),
-            rewrite!("neg-neg"; "(sub 0 (sub 0 ?a))" => "?a"),
+            rewrite!("add-sub-l"; "(add ?a (sub ?b ?c))" => "(sub (add ?a ?b) ?c)"),
             rewrite!("sub-chain"; "(add (sub ?a ?b) (sub ?b ?c))" => "(sub ?a ?c)"),
             rewrite!("sub-diff"; "(sub (sub ?a ?b) (sub ?a ?c))" => "(sub ?c ?b)"),
-            rewrite!("eq-sub-zero-l"; "(eq (sub ?a ?b) 0)" => "(eq ?a ?b)"),
-            rewrite!("eq-sub-zero-r"; "(eq ?a ?b)" => "(eq (sub ?a ?b) 0)"),
+            rewrite!("mul-dist-add"; "(add (mul ?a ?c) (mul ?b ?c))" => "(mul (add ?a ?b) ?c)"),
+            rewrite!("mul-dist-sub"; "(sub (mul ?a ?c) (mul ?b ?c))" => "(mul (sub ?a ?b) ?c)"),
+            rewrite!("band-absorb"; "(band ?a (bor ?a ?b))" => "?a"),
+            rewrite!("bor-absorb"; "(bor ?a (band ?a ?b))" => "?a"),
+            rewrite!("if-nest-then"; "(if ?c (if ?c ?a ?b) ?d)" => "(if ?c ?a ?d)"),
+            rewrite!("if-nest-else"; "(if ?c ?a (if ?c ?b ?d))" => "(if ?c ?a ?d)"),
+            rewrite!("vadd-splat"; "(vadd (vsplat ?a) (vsplat ?b))" => "(vsplat (add ?a ?b))"),
+            rewrite!("vsub-splat"; "(vsub (vsplat ?a) (vsplat ?b))" => "(vsplat (sub ?a ?b))"),
+            rewrite!("vmul-splat"; "(vmul (vsplat ?a) (vsplat ?b))" => "(vsplat (mul ?a ?b))"),
+            rewrite!("vec-add-rev"; "(vadd (vpack ?a ?c) (vpack ?b ?d))" => "(vpack (add ?a ?b) (add ?c ?d))"),
+            rewrite!("vec-mul-rev"; "(vmul (vpack ?a ?c) (vpack ?b ?d))" => "(vpack (mul ?a ?b) (mul ?c ?d))"),
             rewrite!("add-if-l"; "(add (if ?c ?a ?b) ?x)" => "(if ?c (add ?a ?x) (add ?b ?x))"),
-            rewrite!("add-if-r"; "(if ?c (add ?a ?x) (add ?b ?x))" => "(add (if ?c ?a ?b) ?x)"),
-            rewrite!("sub-if-l"; "(sub (if ?c ?a ?b) ?x)" => "(if ?c (sub ?a ?x) (sub ?b ?x))"),
-            rewrite!("sub-if-r"; "(if ?c (sub ?a ?x) (sub ?b ?x))" => "(sub (if ?c ?a ?b) ?x)"),
-            rewrite!("eq-if-l"; "(eq (if ?c ?a ?b) ?x)" => "(if ?c (eq ?a ?x) (eq ?b ?x))"),
-            rewrite!("lt-if-l"; "(lt (if ?c ?a ?b) ?x)" => "(if ?c (lt ?a ?x) (lt ?b ?x))"),
-            rewrite!("if-eq-sub"; "(if (eq ?a ?b) (sub ?a ?b) ?e)" => "(if (eq ?a ?b) 0 ?e)"),
+            rewrite!("fst-if"; "(fst (if ?c ?a ?b))" => "(if ?c (fst ?a) (fst ?b))"),
+            rewrite!("snd-if"; "(snd (if ?c ?a ?b))" => "(if ?c (snd ?a) (snd ?b))"),
         ]);
     }
 
     r
 }
 
-/// Cost function approximating Interaction Net execution steps for `egg::Extractor`.
-struct InetApproxCost;
+struct CraneliftApproxCost;
 
-impl CostFunction<CoreLang> for InetApproxCost {
+impl CostFunction<CoreLang> for CraneliftApproxCost {
     type Cost = usize;
 
     fn cost<C>(&mut self, enode: &CoreLang, mut costs: C) -> Self::Cost
@@ -552,18 +811,50 @@ impl CostFunction<CoreLang> for InetApproxCost {
         C: FnMut(Id) -> Self::Cost,
     {
         let base = match enode {
-            CoreLang::TInt | CoreLang::TBool | CoreLang::TArrow(_) => 0,
-            CoreLang::Int(_) | CoreLang::Bool(_) | CoreLang::Var(_) => 1,
-            CoreLang::Add(_) | CoreLang::Sub(_) | CoreLang::Eq(_) | CoreLang::Lt(_) => 4,
-            CoreLang::If(_) => 5,
-            CoreLang::Lam(_) => 2,
+            CoreLang::TInt
+            | CoreLang::TBool
+            | CoreLang::TVec2
+            | CoreLang::TPair(_)
+            | CoreLang::TOption(_)
+            | CoreLang::TArrow(_) => 0,
+            CoreLang::Int(_) | CoreLang::Bool(_) | CoreLang::Var(_) | CoreLang::None(_) => 1,
+            CoreLang::Neg(_)
+            | CoreLang::Not(_)
+            | CoreLang::BitAnd(_)
+            | CoreLang::BitOr(_)
+            | CoreLang::BitXor(_)
+            | CoreLang::Shl(_)
+            | CoreLang::Shr(_)
+            | CoreLang::VPack(_)
+            | CoreLang::VSplat(_)
+            | CoreLang::VAdd(_)
+            | CoreLang::VSub(_)
+            | CoreLang::VMin(_)
+            | CoreLang::VMax(_)
+            | CoreLang::VExt0(_)
+            | CoreLang::VExt1(_) => 2,
+            CoreLang::Add(_)
+            | CoreLang::Sub(_)
+            | CoreLang::Min(_)
+            | CoreLang::Max(_)
+            | CoreLang::Eq(_)
+            | CoreLang::Lt(_)
+            | CoreLang::Le(_)
+            | CoreLang::VMul(_)
+            | CoreLang::Lam(_) => 3,
+            CoreLang::Mul(_)
+            | CoreLang::If(_)
+            | CoreLang::Pair(_)
+            | CoreLang::Fst(_)
+            | CoreLang::Snd(_)
+            | CoreLang::Some(_)
+            | CoreLang::MatchOpt(_) => 5,
             CoreLang::App(_) => 6,
         };
         enode.fold(base, |acc, id| acc.saturating_add(costs(id)))
     }
 }
 
-/// Randomized cost function to sample diverse structurally valid equivalents from an e-class.
 struct RandomCost {
     seed: u64,
 }
@@ -587,16 +878,11 @@ impl CostFunction<CoreLang> for RandomCost {
 
 #[derive(Clone, Debug)]
 pub struct EGraphResult {
-    /// Best (lowest approximate cost) valid equivalent AST extracted from the e-class.
     pub best_expr: Expr,
-    /// Distinct valid equivalent AST (`!= anchor`) sampled from the e-class, if found.
     pub sampled_equiv: Option<Expr>,
-    /// Number of e-nodes explored during saturation.
     pub egraph_nodes: usize,
 }
 
-/// Saturate `anchor` with `rule_set`, extracting both the optimal equivalent and a diverse
-/// distinct equivalent `A_eq != anchor`.
 pub fn saturate_and_sample<R: Rng>(
     anchor: &Expr,
     expected_type: &Type,
@@ -607,22 +893,19 @@ pub fn saturate_and_sample<R: Rng>(
     let rec = expr_to_recexpr(anchor);
     let runner = Runner::<CoreLang, CoreAnalysis>::default()
         .with_expr(&rec)
-        .with_iter_limit(8)
+        .with_iter_limit(7)
         .with_node_limit(1_500)
         .run(&rules(rule_set));
 
     let root = runner.egraph.find(runner.roots[0]);
     let egraph_nodes = runner.egraph.total_number_of_nodes();
 
-    // 1. Optimal extraction
-    let best_extractor = Extractor::new(&runner.egraph, InetApproxCost);
+    let best_extractor = Extractor::new(&runner.egraph, CraneliftApproxCost);
     let (_cost, best_rec) = best_extractor.find_best(root);
     let best_expr = recexpr_to_expr(&best_rec, Id::from(best_rec.as_ref().len() - 1))
         .filter(|e| is_valid_candidate(e, expected_type, max_tokens))
         .unwrap_or_else(|| anchor.clone());
 
-    // 2. Sample diverse distinct equivalent from the e-class
-    let mut sampled_equiv: Option<Expr> = None;
     let mut candidates: Vec<Expr> = Vec::new();
     if best_expr != *anchor {
         candidates.push(best_expr.clone());
@@ -642,14 +925,11 @@ pub fn saturate_and_sample<R: Rng>(
         }
     }
 
-    if !candidates.is_empty() {
-        sampled_equiv = Some(candidates.swap_remove(rng.random_range(0..candidates.len())));
-    } else if let Some(expanded) = safe_semantic_expand(anchor, expected_type, max_tokens, rng) {
-        // Fallback when the anchor is already canonical under non-expanding e-graph rules:
-        // apply a guaranteed semantics-preserving structural wrapper so the JEPA still sees
-        // a valid equivalence pair (e.g. `e -> e + 0` or `e -> (λx. x) e`).
-        sampled_equiv = Some(expanded);
-    }
+    let sampled_equiv = if !candidates.is_empty() {
+        Some(candidates.swap_remove(rng.random_range(0..candidates.len())))
+    } else {
+        safe_semantic_expand(anchor, expected_type, max_tokens, rng)
+    };
 
     EGraphResult {
         best_expr,
@@ -668,8 +948,6 @@ fn is_valid_candidate(expr: &Expr, expected_type: &Type, max_tokens: usize) -> b
     }
 }
 
-/// Apply one guaranteed semantics-preserving expansion to `expr` (e.g., `+ 0`, `- 0`,
-/// `if true then e else e`, or `(λx. x) e`) when `egg`'s e-class has size 1.
 fn safe_semantic_expand<R: Rng>(
     expr: &Expr,
     ty: &Type,
@@ -680,24 +958,34 @@ fn safe_semantic_expand<R: Rng>(
     match ty {
         Type::Int => {
             options.push(Expr::add(expr.clone(), Expr::Int(0)));
-            options.push(Expr::add(Expr::Int(0), expr.clone()));
-            options.push(Expr::sub(expr.clone(), Expr::Int(0)));
+            options.push(Expr::mul(expr.clone(), Expr::Int(1)));
+            options.push(Expr::bit_or(expr.clone(), Expr::Int(0)));
+            options.push(Expr::bit_xor(expr.clone(), Expr::Int(0)));
+            options.push(Expr::fst(Expr::pair(expr.clone(), Expr::Int(0))));
             options.push(Expr::app(Expr::lam(Type::Int, Expr::Var(0)), expr.clone()));
-            options.push(Expr::if_expr(Expr::Bool(true), expr.clone(), Expr::Int(0)));
         }
         Type::Bool => {
-            options.push(Expr::app(Expr::lam(Type::Bool, Expr::Var(0)), expr.clone()));
+            options.push(Expr::not_expr(Expr::not_expr(expr.clone())));
             options.push(Expr::if_expr(Expr::Bool(true), expr.clone(), Expr::Bool(false)));
-            options.push(Expr::if_expr(Expr::Bool(false), Expr::Bool(true), expr.clone()));
+            options.push(Expr::app(Expr::lam(Type::Bool, Expr::Var(0)), expr.clone()));
+        }
+        Type::Vec2 => {
+            options.push(Expr::vadd(expr.clone(), Expr::vsplat(Expr::Int(0))));
+            options.push(Expr::vmul(expr.clone(), Expr::vsplat(Expr::Int(1))));
+            options.push(Expr::vpack(Expr::vext0(expr.clone()), Expr::vext1(expr.clone())));
+        }
+        Type::Pair(_, _) => {
+            options.push(Expr::pair(Expr::fst(expr.clone()), Expr::snd(expr.clone())));
+        }
+        Type::Option(_) => {
+            options.push(Expr::if_expr(Expr::Bool(true), expr.clone(), expr.clone()));
         }
         Type::Arrow(arg_ty, ret_ty) => {
-            // Wrap lambda body with a safe expansion if `expr` is a `Lam`, or beta-expand outer term.
             if let Expr::Lam(lty, body) = expr {
                 if let Some(body_exp) = safe_expand_open(body, ret_ty, rng) {
                     options.push(Expr::lam(lty.clone(), body_exp));
                 }
             }
-            // Eta-expansion: `λx:A. (shift(+1, expr) #0)`
             options.push(Expr::lam(
                 (**arg_ty).clone(),
                 Expr::app(expr.shift(1, 0), Expr::Var(0)),
@@ -718,19 +1006,14 @@ fn safe_semantic_expand<R: Rng>(
 
 fn safe_expand_open<R: Rng>(expr: &Expr, ty: &Type, rng: &mut R) -> Option<Expr> {
     match ty {
-        Type::Int => {
-            let choice = rng.random_range(0..3);
-            Some(match choice {
-                0 => Expr::add(expr.clone(), Expr::Int(0)),
-                1 => Expr::sub(expr.clone(), Expr::Int(0)),
-                _ => Expr::if_expr(Expr::Bool(true), expr.clone(), Expr::Int(0)),
-            })
-        }
-        Type::Bool => Some(Expr::if_expr(
-            Expr::Bool(true),
-            expr.clone(),
-            Expr::Bool(false),
-        )),
+        Type::Int => Some(match rng.random_range(0..4) {
+            0 => Expr::add(expr.clone(), Expr::Int(0)),
+            1 => Expr::bit_xor(expr.clone(), Expr::Int(0)),
+            2 => Expr::fst(Expr::pair(expr.clone(), Expr::Int(0))),
+            _ => Expr::mul(expr.clone(), Expr::Int(1)),
+        }),
+        Type::Bool => Some(Expr::not_expr(Expr::not_expr(expr.clone()))),
+        Type::Vec2 => Some(Expr::vadd(expr.clone(), Expr::vsplat(Expr::Int(0)))),
         Type::Arrow(_, ret) => {
             if let Expr::Lam(lty, body) = expr {
                 safe_expand_open(body, ret, rng).map(|b| Expr::lam(lty.clone(), b))
@@ -738,5 +1021,6 @@ fn safe_expand_open<R: Rng>(expr: &Expr, ty: &Type, rng: &mut R) -> Option<Expr>
                 None
             }
         }
+        _ => None,
     }
 }

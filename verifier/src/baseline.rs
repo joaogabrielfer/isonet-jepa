@@ -2,6 +2,7 @@ use crate::fuzz::{build_fuzz_probes, fuzz_equiv, FuzzOutcome};
 use core_lang::{check_closed, tokenize, Expr, Type, TypeMaskDecoder};
 use data_gen::egraph::{saturate_and_sample, RuleSet};
 use data_gen::mutate::one_node_mutations;
+use data_gen::pipeline::collect_fast_contractions;
 use data_gen::traces::run_execution_profile;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
@@ -13,13 +14,27 @@ pub struct BaselineResult {
     pub best_steps: usize,
     pub orig_peak_nodes: usize,
     pub best_peak_nodes: usize,
+    pub orig_dup_count: usize,
+    pub best_dup_count: usize,
+    pub uses_simd: bool,
     pub best_expr_tokens: Vec<u8>,
     pub improved: bool,
     pub proposals_evaluated: usize,
 }
 
+fn is_strictly_better(
+    cand_steps: usize,
+    cand_peak: usize,
+    cand_dup: usize,
+    best_steps: usize,
+    best_peak: usize,
+    best_dup: usize,
+) -> bool {
+    (cand_steps, cand_peak, cand_dup) < (best_steps, best_peak, best_dup)
+}
+
 /// Equality-saturation baseline (`egg` with either `Core` or `Extended` rules),
-/// verified with `fuzz_equiv` and measured in exact Interaction Net steps.
+/// verified with `fuzz_equiv` and measured in exact Interaction Net 3-axis metrics.
 pub fn egg_superoptimize(
     orig: &Expr,
     rule_set: RuleSet,
@@ -37,41 +52,49 @@ pub fn egg_superoptimize(
     let mut best_expr = orig.clone();
     let mut best_steps = orig_prof.total_trace_steps;
     let mut best_peak = orig_prof.max_peak_nodes;
+    let mut best_dup = orig_prof.total_dup_count;
 
     if res.best_expr != *orig {
         if let Ok(FuzzOutcome::Equivalent {
             cand_total_steps,
             cand_peak_nodes,
+            cand_dup_count,
             ..
         }) = fuzz_equiv(orig, &res.best_expr, num_probes, fuel)
         {
-            if cand_total_steps < best_steps
-                || (cand_total_steps == best_steps && cand_peak_nodes < best_peak)
-            {
+            if is_strictly_better(
+                cand_total_steps,
+                cand_peak_nodes,
+                cand_dup_count,
+                best_steps,
+                best_peak,
+                best_dup,
+            ) {
                 best_steps = cand_total_steps;
                 best_peak = cand_peak_nodes;
+                best_dup = cand_dup_count;
                 best_expr = res.best_expr;
             }
         }
     }
 
+    let uses_simd = best_expr.uses_simd();
     let best_expr_tokens = core_lang::tokenize_ids(&best_expr, &[]).ok()?;
     Some(BaselineResult {
         orig_steps: orig_prof.total_trace_steps,
         best_steps,
         orig_peak_nodes: orig_prof.max_peak_nodes,
         best_peak_nodes: best_peak,
+        orig_dup_count: orig_prof.total_dup_count,
+        best_dup_count: best_dup,
+        uses_simd,
         best_expr_tokens,
         improved: best_steps < orig_prof.total_trace_steps,
         proposals_evaluated: res.egraph_nodes,
     })
 }
 
-/// STOKE-style Metropolis-Hastings MCMC superoptimizer baseline directly over our Core AST.
-///
-/// Uses a joint energy combining behavioral mismatch count on `probes` (correctness penalty)
-/// and exact Interaction Net reduction steps (cost), exploring single-node mutations and
-/// typed subtree replacements.
+/// STOKE-style Metropolis-Hastings MCMC superoptimizer baseline directly over Milo-Core v3 AST.
 pub fn mcmc_superoptimize(
     orig: &Expr,
     budget_proposals: usize,
@@ -92,6 +115,7 @@ pub fn mcmc_superoptimize(
     let mut best_equiv = orig.clone();
     let mut best_steps = orig_prof.total_trace_steps;
     let mut best_peak = orig_prof.max_peak_nodes;
+    let mut best_dup = orig_prof.total_dup_count;
 
     let beta = 0.25_f64;
     let mismatch_weight = 50.0_f64;
@@ -122,15 +146,21 @@ pub fn mcmc_superoptimize(
         let cand_energy = (mismatches as f64) * mismatch_weight + (prof.total_trace_steps as f64);
 
         if mismatches == 0
-            && (prof.total_trace_steps < best_steps
-                || (prof.total_trace_steps == best_steps && prof.max_peak_nodes < best_peak))
+            && is_strictly_better(
+                prof.total_trace_steps,
+                prof.max_peak_nodes,
+                prof.total_dup_count,
+                best_steps,
+                best_peak,
+                best_dup,
+            )
         {
-            // Double-check against a broader fuzz suite before accepting as best equivalent.
             if let Ok(FuzzOutcome::Equivalent { .. }) =
                 fuzz_equiv(orig, &cand, num_probes.max(24), fuel)
             {
                 best_steps = prof.total_trace_steps;
                 best_peak = prof.max_peak_nodes;
+                best_dup = prof.total_dup_count;
                 best_equiv = cand.clone();
             }
         }
@@ -148,12 +178,16 @@ pub fn mcmc_superoptimize(
         }
     }
 
+    let uses_simd = best_equiv.uses_simd();
     let best_expr_tokens = core_lang::tokenize_ids(&best_equiv, &[]).ok()?;
     Some(BaselineResult {
         orig_steps: orig_prof.total_trace_steps,
         best_steps,
         orig_peak_nodes: orig_prof.max_peak_nodes,
         best_peak_nodes: best_peak,
+        orig_dup_count: orig_prof.total_dup_count,
+        best_dup_count: best_dup,
+        uses_simd,
         best_expr_tokens,
         improved: best_steps < orig_prof.total_trace_steps,
         proposals_evaluated: budget_proposals,
@@ -168,24 +202,20 @@ fn propose_mcmc_move<R: Rng>(
 ) -> Option<Expr> {
     let r = rng.random_range(0..100);
     if r < 45 {
-        // 1-node mutation
         let muts = one_node_mutations(expr);
         if muts.is_empty() {
             return None;
         }
         Some(muts[rng.random_range(0..muts.len())].clone())
     } else if r < 80 {
-        // Subtree simplification / contraction (replace a random subexpression with a smaller
-        // same-typed child, leaf, or variable in scope)
         let mut env = Vec::new();
         let mut candidates = Vec::new();
-        collect_contractions(expr, &mut env, &mut candidates);
+        collect_fast_contractions(expr, &mut env, &mut candidates);
         if candidates.is_empty() {
             return None;
         }
         Some(candidates[rng.random_range(0..candidates.len())].clone())
     } else {
-        // Fresh small random expression of the same type (global restart move)
         let depth = rng.random_range(0..=3);
         let mut dec = TypeMaskDecoder::new(expected_ty.clone(), depth, 1);
         while !dec.is_done() {
@@ -197,95 +227,5 @@ fn propose_mcmc_move<R: Rng>(
             dec.step(tok).ok()?;
         }
         dec.finish().ok()
-    }
-}
-
-fn collect_contractions(expr: &Expr, env: &mut Vec<Type>, out: &mut Vec<Expr>) {
-    let Ok(my_ty) = core_lang::type_check(expr, env) else {
-        return;
-    };
-
-    // Replace entire subexpression with a matching in-scope variable or small constant
-    for (idx, ty) in env.iter().rev().enumerate() {
-        if *ty == my_ty && idx < core_lang::MAX_VAR {
-            let v = Expr::Var(idx as u8);
-            if v != *expr {
-                out.push(v);
-            }
-        }
-    }
-    match my_ty {
-        Type::Int => {
-            for c in [0, 1, -1] {
-                let lit = Expr::Int(c);
-                if lit != *expr {
-                    out.push(lit);
-                }
-            }
-        }
-        Type::Bool => {
-            for b in [true, false] {
-                let lit = Expr::Bool(b);
-                if lit != *expr {
-                    out.push(lit);
-                }
-            }
-        }
-        Type::Arrow(_, _) => {}
-    }
-
-    // Also allow lifting same-typed immediate children (e.g., `Add(a, b) -> a`, `If(c, t, e) -> t`)
-    match expr {
-        Expr::Add(a, b) | Expr::Sub(a, b) => {
-            out.push((**a).clone());
-            out.push((**b).clone());
-            let mut a_c = Vec::new();
-            collect_contractions(a, env, &mut a_c);
-            for ac in a_c {
-                out.push(if matches!(expr, Expr::Add(_, _)) {
-                    Expr::add(ac, (**b).clone())
-                } else {
-                    Expr::sub(ac, (**b).clone())
-                });
-            }
-            let mut b_c = Vec::new();
-            collect_contractions(b, env, &mut b_c);
-            for bc in b_c {
-                out.push(if matches!(expr, Expr::Add(_, _)) {
-                    Expr::add((**a).clone(), bc)
-                } else {
-                    Expr::sub((**a).clone(), bc)
-                });
-            }
-        }
-        Expr::If(c, t, e) => {
-            out.push((**t).clone());
-            out.push((**e).clone());
-            let mut t_c = Vec::new();
-            collect_contractions(t, env, &mut t_c);
-            for tc in t_c {
-                out.push(Expr::if_expr((**c).clone(), tc, (**e).clone()));
-            }
-            let mut e_c = Vec::new();
-            collect_contractions(e, env, &mut e_c);
-            for ec in e_c {
-                out.push(Expr::if_expr((**c).clone(), (**t).clone(), ec));
-            }
-        }
-        Expr::Lam(arg_ty, body) => {
-            env.push(arg_ty.clone());
-            let mut body_c = Vec::new();
-            collect_contractions(body, env, &mut body_c);
-            env.pop();
-            for bc in body_c {
-                out.push(Expr::lam(arg_ty.clone(), bc));
-            }
-        }
-        Expr::App(f, a) => {
-            if let Expr::Lam(_, body) = f.as_ref() {
-                out.push(Expr::beta_subst(body, a));
-            }
-        }
-        _ => {}
     }
 }
