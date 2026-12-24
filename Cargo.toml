@@ -4,6 +4,7 @@ members = [
     "core-lang",
     "inet-runtime",
     "data-gen",
+    "verifier",
 ]
 
 [workspace.package]

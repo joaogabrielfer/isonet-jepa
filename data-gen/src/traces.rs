@@ -204,7 +204,7 @@ pub fn run_execution_profile(
         })?;
         let input_tokens = args
             .iter()
-            .map(|a| tokenize_ids(a, &[]).expect("probe inputs must be tokenizable"))
+            .map(|a| tokenize_ids(a, &[]).unwrap_or_default())
             .collect();
         total_trace_steps += steps;
         traces.push(TraceEntry {
