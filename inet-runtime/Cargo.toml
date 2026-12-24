@@ -1,0 +1,13 @@
+[package]
+name = "inet-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+core-lang = { path = "../core-lang" }
+thiserror.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+rand.workspace = true

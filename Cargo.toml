@@ -1,0 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    "core-lang",
+    "inet-runtime",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+thiserror = "2"
+rand = "0.9"
+serde = { version = "1", features = ["derive"] }
