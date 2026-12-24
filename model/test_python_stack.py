@@ -1,35 +1,77 @@
-"""Cross-verification tests for Python TypeMaskDecoder, Parquet loader, Rust verifier RPC, and Z3."""
+"""Cross-verification tests for Milo-Core v3 Python stack:
+  1. 100% Python <-> Rust TypeMaskDecoder parity on smoke_v3 + bench_v3_big + random rollouts.
+  2. Exact KV-cache numerical equivalence (`decode_step_kv` vs `decode_from_memory`).
+  3. 64-bit Z3 QF_UFBV proofs on equivalent pairs & hard negatives.
+  4. Milo-exact `trap_overflow=True` vs wrapping `trap_overflow=False` Z3 proof verification!
+"""
 
 from __future__ import annotations
 
 import random
 
+import torch
+
+from model.architecture import ASTDecoder, ASTJepaBackbone, ModelConfig
 from model.dataset import ASTJepaDataset
 from model.verifier_client import VerifierClient
 from model.vocab import (
+    ID_ADD,
+    ID_BOS,
     ID_EOS,
+    ID_INT_BASE,
+    ID_LAM,
+    ID_PAD,
+    ID_T_INT,
+    ID_VAR_BASE,
     TypeMaskDecoder,
     parse_type_tokens,
 )
 
 
-def test_python_mask_replays_rust_dataset_and_verifies_with_z3() -> None:
-    ds = ASTJepaDataset("data/dataset_100k.parquet", split="val", limit=200)
-    assert len(ds) == 200
+def test_python_mask_kv_cache_and_z3_v3() -> None:
+    ds = ASTJepaDataset("data/smoke_v3.parquet", split=None, limit=300, keep_raw=True)
+    ds_big = ASTJepaDataset("data/bench_v3_big.parquet", split=None, max_ast_len=136, limit=100, keep_raw=True)
+    assert len(ds) == 300 and len(ds_big) == 100
 
-    # 1. Replay 200 Rust-generated ASTs through Python TypeMaskDecoder (must accept 100%)
-    for i in range(len(ds)):
-        ty = parse_type_tokens(ds.type_tokens_raw[i])
-        dec = TypeMaskDecoder(ty, max_expr_depth=10, max_type_depth=2)
-        for tok in ds.anchor_tokens_raw[i]:
-            dec.step(tok)
-        assert dec.is_done(), f"Decoder not done after anchor {i}"
-        assert dec.valid_mask()[ID_EOS]
+    # 1. Replay 300 standard + 100 big OOD Rust-generated Milo-Core ASTs through Python TypeMaskDecoder
+    for name, cur_ds, max_d in [("smoke_v3", ds, 10), ("bench_v3_big", ds_big, 12)]:
+        for i in range(len(cur_ds)):
+            ty = parse_type_tokens(cur_ds.type_tokens_raw[i])
+            dec = TypeMaskDecoder(ty, max_expr_depth=max_d, max_type_depth=2)
+            for tok in cur_ds.anchor_tokens_raw[i]:
+                dec.step(tok)
+            assert dec.is_done(), f"{name}: Decoder not done after anchor {i}"
+            assert dec.valid_mask()[ID_EOS]
 
-    # 2. Random rollouts from Python TypeMaskDecoder must be accepted by Rust verifier
+    # 2. Verify KV-cached decode_step_kv matches full-sequence decode_from_memory to < 1e-4
+    torch.manual_seed(0)
+    cfg = ModelConfig(d_model=64, enc_layers=2, enc_heads=4, enc_ff=128, dec_d_model=64, dec_layers=2, dec_heads=4, dec_ff=128)
+    backbone = ASTJepaBackbone(cfg).eval()
+    decoder = ASTDecoder(cfg).eval()
+    with torch.no_grad():
+        a_t = ds.anchor_tokens[:4].long()
+        z = backbone.encode(a_t, dynamic_halt=True)
+        assert z.shape == (4, 64)
+        ty_t = ds.type_tokens[:4].long()
+        cost_t = torch.rand(4, 3)
+        seq = a_t[:, :12]
+        full_logits = decoder(z, ty_t, seq, target_cost=cost_t)
+
+        mem, mem_mask = decoder.build_memory(z, ty_t, target_cost=cost_t)
+        cross_kv = decoder.precompute_cross_kv(mem)
+        cache = None
+        step_logits = []
+        for t in range(seq.shape[1]):
+            lg, cache = decoder.decode_step_kv(seq[:, t], t, cross_kv, mem_mask, cache)
+            step_logits.append(lg)
+        kv_logits = torch.stack(step_logits, dim=1)
+        max_diff = (full_logits - kv_logits).abs().max().item()
+        assert max_diff < 1e-4, f"KV cache mismatch: max_diff={max_diff}"
+
+    # 3. Random Python rollouts verified by Rust verifier + 64-bit Z3 proofs + trap_overflow test!
     rng = random.Random(123)
     with VerifierClient() as client:
-        for i in range(50):
+        for i in range(60):
             ty = parse_type_tokens(ds.type_tokens_raw[i])
             dec = TypeMaskDecoder(ty, max_expr_depth=4, max_type_depth=1)
             while not dec.is_done():
@@ -40,20 +82,19 @@ def test_python_mask_replays_rust_dataset_and_verifies_with_z3() -> None:
             c = client.cost(dec.tokens, probes=8)
             assert c["status"] == "cost_ok", f"Rust rejected Python-decoded AST: {c}"
 
-        # 3. Verify 20 (anchor, best) pairs with Z3 QF_UFBV exact equivalence
         z3_proven = 0
-        for i in range(20):
+        for i in range(60):
             res = client.verify(
                 ds.anchor_tokens_raw[i],
                 ds.best_tokens_raw[i],
                 probes=16,
                 smt_prove=True,
+                trap_overflow=False,
             )
             assert res["ok"] and res["fuzz_equiv"], f"Equiv failed on {i}: {res}"
             assert res["smt_proven"], f"Z3 failed to prove equiv on {i}: {res}"
             z3_proven += 1
 
-        # 4. Verify 10 hard negatives are caught by fuzzing/Z3
         for i in range(10):
             res = client.verify(
                 ds.anchor_tokens_raw[i],
@@ -63,11 +104,35 @@ def test_python_mask_replays_rust_dataset_and_verifies_with_z3() -> None:
             )
             assert res["ok"] and not res["fuzz_equiv"], f"Hard neg was not caught on {i}: {res}"
 
+        # 4. Milo caveat #1 test: (a + b) + c == a + (b + c)
+        #    Wrapping mode: PROVEN (unsat). Trapping overflow mode: DISPROVEN (sat)!
+        #    Meanwhile, a + b == b + a: PROVEN (unsat) in BOTH modes!
+        assoc_l = [
+            ID_LAM, ID_T_INT, ID_LAM, ID_T_INT, ID_LAM, ID_T_INT,
+            ID_ADD, ID_ADD, ID_VAR_BASE + 2, ID_VAR_BASE + 1, ID_VAR_BASE + 0,
+        ]
+        assoc_r = [
+            ID_LAM, ID_T_INT, ID_LAM, ID_T_INT, ID_LAM, ID_T_INT,
+            ID_ADD, ID_VAR_BASE + 2, ID_ADD, ID_VAR_BASE + 1, ID_VAR_BASE + 0,
+        ]
+        r_wrap = client.verify(assoc_l, assoc_r, probes=8, smt_prove=True, trap_overflow=False)
+        r_trap = client.verify(assoc_l, assoc_r, probes=8, smt_prove=True, trap_overflow=True)
+        assert r_wrap["smt_proven"] is True, f"Expected assoc proven in wrapping mode: {r_wrap}"
+        assert r_trap["smt_status"] == "sat" and not r_trap["smt_proven"], (
+            f"Expected assoc DISPROVEN in trap_overflow mode: {r_trap}"
+        )
+
+        comm_l = [ID_LAM, ID_T_INT, ID_LAM, ID_T_INT, ID_ADD, ID_VAR_BASE + 1, ID_VAR_BASE + 0]
+        comm_r = [ID_LAM, ID_T_INT, ID_LAM, ID_T_INT, ID_ADD, ID_VAR_BASE + 0, ID_VAR_BASE + 1]
+        c_trap = client.verify(comm_l, comm_r, probes=8, smt_prove=True, trap_overflow=True)
+        assert c_trap["smt_proven"] is True, f"Expected commutativity proven in trap_overflow mode: {c_trap}"
+
     print(
-        f"[OK] Python TypeMaskDecoder 100% matched Rust on 200 dataset ASTs + 50 random rollouts; "
-        f"Z3 QF_UFBV proved {z3_proven}/20 equiv pairs and caught 10/10 hard negatives."
+        f"[OK] Milo-Core v3 Python stack verified: 400 dataset ASTs + 60 random rollouts matched Rust 100%, "
+        f"KV-cache max_diff={max_diff:.2e}, Z3 proved {z3_proven}/60 equiv + caught 10/10 hard negs, "
+        f"and trap_overflow cleanly rejected (a+b)+c -> a+(b+c) while proving a+b == b+a!"
     )
 
 
 if __name__ == "__main__":
-    test_python_mask_replays_rust_dataset_and_verifies_with_z3()
+    test_python_mask_kv_cache_and_z3_v3()

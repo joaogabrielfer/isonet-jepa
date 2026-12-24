@@ -1,36 +1,89 @@
-"""Exact Python mirror of `core-lang`'s 64-token prefix vocabulary and TypeMaskDecoder.
+"""Exact Python mirror of Milo-Core v3's 128-token prefix vocabulary and TypeMaskDecoder.
 
-Verified 1-to-1 against the Rust `core-lang` implementation so batched GPU decoding
-can enforce 100% syntactic and type validity without per-token IPC overhead.
+Verified 1-to-1 against `core-lang/src/tokens.rs` and `core-lang/src/mask.rs` so batched
+GPU KV-cached decoding enforces 100% syntactic and type validity with zero IPC overhead.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Optional, Tuple, Union
+from typing import List, Tuple, Union
 
-VOCAB_SIZE = 64
-INT_MIN = -16
-INT_MAX = 16
+VOCAB_SIZE = 128
 MAX_VAR = 16
 
 ID_PAD = 0
 ID_BOS = 1
 ID_EOS = 2
+
+# Types (3..=8)
 ID_T_INT = 3
 ID_T_BOOL = 4
-ID_T_ARROW = 5
-ID_LAM = 6
-ID_APP = 7
-ID_ADD = 8
-ID_SUB = 9
-ID_EQ = 10
-ID_LT = 11
-ID_IF = 12
-ID_BOOL_FALSE = 13
-ID_BOOL_TRUE = 14
-ID_VAR_BASE = 15  # 15..=30
-ID_INT_BASE = 31  # 31..=63
+ID_T_VEC2 = 5
+ID_T_PAIR = 6
+ID_T_OPTION = 7
+ID_T_ARROW = 8
+
+# Expression constructors (9..=43)
+ID_LAM = 9
+ID_APP = 10
+ID_BOOL_FALSE = 11
+ID_BOOL_TRUE = 12
+ID_ADD = 13
+ID_SUB = 14
+ID_MUL = 15
+ID_NEG = 16
+ID_BIT_AND = 17
+ID_BIT_OR = 18
+ID_BIT_XOR = 19
+ID_SHL = 20
+ID_SHR = 21
+ID_MIN = 22
+ID_MAX = 23
+ID_EQ = 24
+ID_LT = 25
+ID_LE = 26
+ID_NOT = 27
+ID_IF = 28
+ID_PAIR = 29
+ID_FST = 30
+ID_SND = 31
+ID_NONE = 32
+ID_SOME = 33
+ID_MATCH_OPT = 34
+ID_VPACK = 35
+ID_VSPLAT = 36
+ID_VADD = 37
+ID_VSUB = 38
+ID_VMUL = 39
+ID_VMIN = 40
+ID_VMAX = 41
+ID_VEXT0 = 42
+ID_VEXT1 = 43
+
+# Variables (44..=59, 16 slots)
+ID_VAR_BASE = 44
+# Curated i64 literals (60..=107, 48 slots)
+ID_INT_BASE = 60
+ID_INT_END = 108
+
+_INT_BIN_OPS = (
+    ID_ADD,
+    ID_SUB,
+    ID_MUL,
+    ID_BIT_AND,
+    ID_BIT_OR,
+    ID_BIT_XOR,
+    ID_SHL,
+    ID_SHR,
+    ID_MIN,
+    ID_MAX,
+)
+_INT_CMP_OPS = (ID_EQ, ID_LT, ID_LE)
+_VEC2_BIN_OPS = (ID_VADD, ID_VSUB, ID_VMUL, ID_VMIN, ID_VMAX)
+_SIMD_TOKEN_IDS = frozenset(
+    (ID_VPACK, ID_VSPLAT, ID_VADD, ID_VSUB, ID_VMUL, ID_VMIN, ID_VMAX, ID_VEXT0, ID_VEXT1)
+)
 
 
 @dataclass(frozen=True)
@@ -44,15 +97,32 @@ class TBool:
 
 
 @dataclass(frozen=True)
+class TVec2:
+    pass
+
+
+@dataclass(frozen=True)
+class TPair:
+    a: "Type"
+    b: "Type"
+
+
+@dataclass(frozen=True)
+class TOption:
+    inner: "Type"
+
+
+@dataclass(frozen=True)
 class TArrow:
     arg: "Type"
     ret: "Type"
 
 
-Type = Union[TInt, TBool, TArrow]
+Type = Union[TInt, TBool, TVec2, TPair, TOption, TArrow]
 
 TYPE_INT = TInt()
 TYPE_BOOL = TBool()
+TYPE_VEC2 = TVec2()
 
 
 def parse_type_tokens(ids: List[int]) -> Type:
@@ -66,6 +136,14 @@ def parse_type_tokens(ids: List[int]) -> Type:
             return TYPE_INT
         if tok == ID_T_BOOL:
             return TYPE_BOOL
+        if tok == ID_T_VEC2:
+            return TYPE_VEC2
+        if tok == ID_T_PAIR:
+            a = rec()
+            b = rec()
+            return TPair(a, b)
+        if tok == ID_T_OPTION:
+            return TOption(rec())
         if tok == ID_T_ARROW:
             a = rec()
             b = rec()
@@ -83,6 +161,12 @@ def tokenize_type(ty: Type) -> List[int]:
         return [ID_T_INT]
     if isinstance(ty, TBool):
         return [ID_T_BOOL]
+    if isinstance(ty, TVec2):
+        return [ID_T_VEC2]
+    if isinstance(ty, TPair):
+        return [ID_T_PAIR] + tokenize_type(ty.a) + tokenize_type(ty.b)
+    if isinstance(ty, TOption):
+        return [ID_T_OPTION] + tokenize_type(ty.inner)
     return [ID_T_ARROW] + tokenize_type(ty.arg) + tokenize_type(ty.ret)
 
 
@@ -94,8 +178,12 @@ def arrow_chain_len(ty: Type) -> int:
     return n
 
 
+def tokens_use_simd(toks: List[int]) -> bool:
+    return any(t in _SIMD_TOKEN_IDS for t in toks)
+
+
 class TypeMaskDecoder:
-    """Exact state-machine mirror of Rust `core_lang::TypeMaskDecoder`."""
+    """Exact state-machine mirror of Rust `core_lang::TypeMaskDecoder` (Milo-Core v3)."""
 
     __slots__ = (
         "target_type",
@@ -111,13 +199,6 @@ class TypeMaskDecoder:
         self.target_type = target_type
         self.max_type_depth = max_type_depth
         self.env: List[Type] = []
-        # Tasks are tuples:
-        # ("expr", expected_type, depth_left)
-        # ("exact", token_id)
-        # ("free_type", type_depth_left)
-        # ("combine_arrow",)
-        # ("finish_app", ret_ty, child_depth)
-        # ("pop_env",)
         self.tasks: List[Tuple] = [("expr", target_type, max_expr_depth)]
         self.completed_types: List[Type] = []
         self.tokens: List[int] = []
@@ -149,11 +230,16 @@ class TypeMaskDecoder:
         if kind == "exact":
             mask[top[1]] = True
         elif kind == "free_type":
-            type_depth_left = top[1]
+            type_depth_left: int = top[1]
+            allow_arrow: bool = top[2]
             mask[ID_T_INT] = True
             mask[ID_T_BOOL] = True
+            mask[ID_T_VEC2] = True
             if type_depth_left > 0:
-                mask[ID_T_ARROW] = True
+                mask[ID_T_PAIR] = True
+                mask[ID_T_OPTION] = True
+                if allow_arrow:
+                    mask[ID_T_ARROW] = True
         elif kind == "expr":
             expected: Type = top[1]
             depth_left: int = top[2]
@@ -164,26 +250,45 @@ class TypeMaskDecoder:
                     mask[ID_VAR_BASE + db_idx] = True
 
             if isinstance(expected, TInt):
-                for tok_id in range(ID_INT_BASE, VOCAB_SIZE):
+                for tok_id in range(ID_INT_BASE, ID_INT_END):
                     mask[tok_id] = True
                 if depth_left > 0:
-                    mask[ID_ADD] = True
-                    mask[ID_SUB] = True
+                    for op in _INT_BIN_OPS:
+                        mask[op] = True
+                    mask[ID_NEG] = True
+                    mask[ID_VEXT0] = True
+                    mask[ID_VEXT1] = True
             elif isinstance(expected, TBool):
                 mask[ID_BOOL_FALSE] = True
                 mask[ID_BOOL_TRUE] = True
                 if depth_left > 0:
-                    mask[ID_EQ] = True
-                    mask[ID_LT] = True
+                    for op in _INT_CMP_OPS:
+                        mask[op] = True
+                    mask[ID_NOT] = True
+            elif isinstance(expected, TVec2):
+                mask[ID_VSPLAT] = True
+                if depth_left > 0:
+                    mask[ID_VPACK] = True
+                    for op in _VEC2_BIN_OPS:
+                        mask[op] = True
+            elif isinstance(expected, TPair):
+                mask[ID_PAIR] = True
+            elif isinstance(expected, TOption):
+                mask[ID_NONE] = True
+                if depth_left > 0:
+                    mask[ID_SOME] = True
             else:  # TArrow
                 if len(self.env) < MAX_VAR:
                     mask[ID_LAM] = True
 
             if depth_left > 0:
                 mask[ID_IF] = True
+                mask[ID_FST] = True
+                mask[ID_SND] = True
                 min_binders = arrow_chain_len(expected)
                 if len(self.env) + 1 + min_binders < MAX_VAR:
                     mask[ID_APP] = True
+                    mask[ID_MATCH_OPT] = True
         else:
             raise RuntimeError(f"Undrained internal task: {top}")
 
@@ -205,16 +310,28 @@ class TypeMaskDecoder:
         if kind == "exact":
             pass
         elif kind == "free_type":
-            type_depth_left = top[1]
+            type_depth_left: int = top[1]
+            allow_arrow: bool = top[2]
             if token_id == ID_T_INT:
                 self.completed_types.append(TYPE_INT)
             elif token_id == ID_T_BOOL:
                 self.completed_types.append(TYPE_BOOL)
+            elif token_id == ID_T_VEC2:
+                self.completed_types.append(TYPE_VEC2)
+            elif token_id == ID_T_OPTION:
+                nd = type_depth_left - 1
+                self.tasks.append(("combine_option",))
+                self.tasks.append(("free_type", nd, allow_arrow))
+            elif token_id == ID_T_PAIR:
+                nd = type_depth_left - 1
+                self.tasks.append(("combine_pair",))
+                self.tasks.append(("free_type", nd, allow_arrow))
+                self.tasks.append(("free_type", nd, allow_arrow))
             elif token_id == ID_T_ARROW:
                 nd = type_depth_left - 1
                 self.tasks.append(("combine_arrow",))
-                self.tasks.append(("free_type", nd))
-                self.tasks.append(("free_type", nd))
+                self.tasks.append(("free_type", nd, allow_arrow))
+                self.tasks.append(("free_type", nd, allow_arrow))
         elif kind == "expr":
             expected: Type = top[1]
             depth_left: int = top[2]
@@ -230,18 +347,57 @@ class TypeMaskDecoder:
                     self.tasks.append(("exact", tok))
             elif token_id == ID_APP:
                 rem = max(0, MAX_VAR - (len(self.env) + 1 + arrow_chain_len(expected)))
-                allowed_td = min(self.max_type_depth, rem)
+                td = min(self.max_type_depth, rem)
                 self.tasks.append(("finish_app", expected, depth_left - 1))
-                self.tasks.append(("free_type", allowed_td))
-            elif token_id in (ID_ADD, ID_SUB, ID_EQ, ID_LT):
+                self.tasks.append(("free_type", td, rem > 0))
+            elif token_id in _INT_BIN_OPS or token_id in _INT_CMP_OPS or token_id == ID_VPACK:
                 cd = depth_left - 1
                 self.tasks.append(("expr", TYPE_INT, cd))
                 self.tasks.append(("expr", TYPE_INT, cd))
+            elif token_id == ID_NEG:
+                self.tasks.append(("expr", TYPE_INT, depth_left - 1))
+            elif token_id == ID_VSPLAT:
+                self.tasks.append(("expr", TYPE_INT, max(0, depth_left - 1)))
+            elif token_id == ID_NOT:
+                self.tasks.append(("expr", TYPE_BOOL, depth_left - 1))
+            elif token_id in _VEC2_BIN_OPS:
+                cd = depth_left - 1
+                self.tasks.append(("expr", TYPE_VEC2, cd))
+                self.tasks.append(("expr", TYPE_VEC2, cd))
+            elif token_id in (ID_VEXT0, ID_VEXT1):
+                self.tasks.append(("expr", TYPE_VEC2, depth_left - 1))
             elif token_id == ID_IF:
                 cd = depth_left - 1
                 self.tasks.append(("expr", expected, cd))
                 self.tasks.append(("expr", expected, cd))
                 self.tasks.append(("expr", TYPE_BOOL, cd))
+            elif token_id == ID_PAIR:
+                assert isinstance(expected, TPair)
+                cd = max(0, depth_left - 1)
+                self.tasks.append(("expr", expected.b, cd))
+                self.tasks.append(("expr", expected.a, cd))
+            elif token_id == ID_FST:
+                rem = max(0, MAX_VAR - (len(self.env) + arrow_chain_len(expected)))
+                td = min(self.max_type_depth, rem)
+                self.tasks.append(("finish_fst", expected, depth_left - 1))
+                self.tasks.append(("free_type", td, False))
+            elif token_id == ID_SND:
+                rem = max(0, MAX_VAR - (len(self.env) + arrow_chain_len(expected)))
+                td = min(self.max_type_depth, rem)
+                self.tasks.append(("finish_snd", expected, depth_left - 1))
+                self.tasks.append(("free_type", td, False))
+            elif token_id == ID_NONE:
+                assert isinstance(expected, TOption)
+                for tok in reversed(tokenize_type(expected.inner)):
+                    self.tasks.append(("exact", tok))
+            elif token_id == ID_SOME:
+                assert isinstance(expected, TOption)
+                self.tasks.append(("expr", expected.inner, depth_left - 1))
+            elif token_id == ID_MATCH_OPT:
+                rem = max(0, MAX_VAR - (len(self.env) + 1 + arrow_chain_len(expected)))
+                td = min(self.max_type_depth, rem)
+                self.tasks.append(("finish_match_opt", expected, depth_left - 1))
+                self.tasks.append(("free_type", td, False))
             else:
                 raise RuntimeError(f"Unhandled expr token: {token_id}")
 
@@ -255,11 +411,34 @@ class TypeMaskDecoder:
                 ret = self.completed_types.pop()
                 arg = self.completed_types.pop()
                 self.completed_types.append(TArrow(arg, ret))
+            elif kind == "combine_pair":
+                self.tasks.pop()
+                b = self.completed_types.pop()
+                a = self.completed_types.pop()
+                self.completed_types.append(TPair(a, b))
+            elif kind == "combine_option":
+                self.tasks.pop()
+                t = self.completed_types.pop()
+                self.completed_types.append(TOption(t))
             elif kind == "finish_app":
                 _, ret_ty, child_depth = self.tasks.pop()
                 arg_ty = self.completed_types.pop()
                 self.tasks.append(("expr", arg_ty, child_depth))
                 self.tasks.append(("expr", TArrow(arg_ty, ret_ty), child_depth))
+            elif kind == "finish_fst":
+                _, fst_ty, child_depth = self.tasks.pop()
+                snd_ty = self.completed_types.pop()
+                self.tasks.append(("expr", TPair(fst_ty, snd_ty), child_depth))
+            elif kind == "finish_snd":
+                _, snd_ty, child_depth = self.tasks.pop()
+                fst_ty = self.completed_types.pop()
+                self.tasks.append(("expr", TPair(fst_ty, snd_ty), child_depth))
+            elif kind == "finish_match_opt":
+                _, ret_ty, child_depth = self.tasks.pop()
+                inner_ty = self.completed_types.pop()
+                self.tasks.append(("expr", TArrow(inner_ty, ret_ty), child_depth))
+                self.tasks.append(("expr", ret_ty, child_depth))
+                self.tasks.append(("expr", TOption(inner_ty), child_depth))
             elif kind == "pop_env":
                 self.tasks.pop()
                 self.env.pop()

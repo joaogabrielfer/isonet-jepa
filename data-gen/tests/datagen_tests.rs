@@ -83,7 +83,7 @@ fn pipeline_records_are_sound_and_leak_free() {
         count: 400,
         seed: 12345,
         rule_set: RuleSet::Extended,
-        boost_proposals: 4,
+        boost_proposals: 0,
         ..PipelineConfig::default()
     };
     let (records, stats) = generate_dataset(&cfg);

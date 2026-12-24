@@ -1,9 +1,10 @@
-"""Phase 3 (Stage 2): Freeze E_theta and train Cost+Space-Conditioned ASTDecoder (D_psi) + CostHead (C_omega)."""
+"""Phase 3 (Stage 2, v3): Freeze Dynamic E_theta and train 3-Axis Cost-Conditioned KV-Cached Decoder + CostHead."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 from typing import Dict
@@ -76,7 +77,10 @@ def run_epoch(
     batch_size: int,
     device: torch.device,
     optimizer: torch.optim.Optimizer | None = None,
+    scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
     use_amp: bool = True,
+    enc_loops: int | None = None,
+    log_every: int = 500,
 ) -> Dict[str, float]:
     training = optimizer is not None
     backbone.eval()
@@ -85,7 +89,15 @@ def run_epoch(
 
     batches = _make_length_bucketed_batches(ds, batch_size, training)
     total_batches = len(batches)
-    sums = {"dec_loss": 0.0, "dec_acc": 0.0, "best_acc": 0.0, "cost_loss": 0.0, "time_mae": 0.0, "space_mae": 0.0}
+    sums = {
+        "dec_loss": 0.0,
+        "dec_acc": 0.0,
+        "best_acc": 0.0,
+        "cost_loss": 0.0,
+        "time_mae": 0.0,
+        "space_mae": 0.0,
+        "dup_mae": 0.0,
+    }
     steps = 0
     t_start = time.time()
     amp_dtype = (
@@ -102,27 +114,45 @@ def run_epoch(
         best = ds.best_tokens[idx].to(device=device, dtype=torch.long, non_blocking=True)
         neg = ds.neg_tokens[idx].to(device=device, dtype=torch.long, non_blocking=True)
 
-        a_t = torch.log1p(ds.anchor_steps[idx].to(device, non_blocking=True))
-        e_t = torch.log1p(ds.equiv_steps[idx].to(device, non_blocking=True))
-        b_t = torch.log1p(ds.best_steps[idx].to(device, non_blocking=True))
-        n_t = torch.log1p(ds.neg_steps[idx].to(device, non_blocking=True))
-
-        a_s = torch.log1p(ds.anchor_peak_nodes[idx].to(device, non_blocking=True))
-        e_s = torch.log1p(ds.equiv_peak_nodes[idx].to(device, non_blocking=True))
-        b_s = torch.log1p(ds.best_peak_nodes[idx].to(device, non_blocking=True))
-        n_s = torch.log1p(ds.neg_peak_nodes[idx].to(device, non_blocking=True))
-
-        c_a = torch.stack([a_t, a_s], dim=-1)
-        c_e = torch.stack([e_t, e_s], dim=-1)
-        c_b = torch.stack([b_t, b_s], dim=-1)
-        c_n = torch.stack([n_t, n_s], dim=-1)
+        c_a = torch.stack(
+            [
+                torch.log1p(ds.anchor_steps[idx].to(device, non_blocking=True)),
+                torch.log1p(ds.anchor_peak_nodes[idx].to(device, non_blocking=True)),
+                torch.log1p(ds.anchor_dup_count[idx].to(device, non_blocking=True)),
+            ],
+            dim=-1,
+        )
+        c_e = torch.stack(
+            [
+                torch.log1p(ds.equiv_steps[idx].to(device, non_blocking=True)),
+                torch.log1p(ds.equiv_peak_nodes[idx].to(device, non_blocking=True)),
+                torch.log1p(ds.equiv_dup_count[idx].to(device, non_blocking=True)),
+            ],
+            dim=-1,
+        )
+        c_b = torch.stack(
+            [
+                torch.log1p(ds.best_steps[idx].to(device, non_blocking=True)),
+                torch.log1p(ds.best_peak_nodes[idx].to(device, non_blocking=True)),
+                torch.log1p(ds.best_dup_count[idx].to(device, non_blocking=True)),
+            ],
+            dim=-1,
+        )
+        c_n = torch.stack(
+            [
+                torch.log1p(ds.neg_steps[idx].to(device, non_blocking=True)),
+                torch.log1p(ds.neg_peak_nodes[idx].to(device, non_blocking=True)),
+                torch.log1p(ds.neg_dup_count[idx].to(device, non_blocking=True)),
+            ],
+            dim=-1,
+        )
 
         ast_cat = _trim_pad(torch.cat([anchor, equiv, best, neg], dim=0))
         with torch.no_grad():
             with torch.amp.autocast(
                 device_type=device.type, dtype=amp_dtype, enabled=use_amp and device.type == "cuda"
             ):
-                z_all = backbone.encode(ast_cat).float()
+                z_all = backbone.encode(ast_cat, num_loops=enc_loops, dynamic_halt=(enc_loops is None)).float()
         z_a, z_eq, z_best, _z_neg = z_all.split(B, dim=0)
 
         if training:
@@ -132,49 +162,35 @@ def run_epoch(
             with torch.amp.autocast(
                 device_type=device.type, dtype=amp_dtype, enabled=use_amp and device.type == "cuda"
             ):
-                if decoder.cfg.cost_conditioned:
-                    # Cross-basin cost-conditioned supervision:
-                    # 1. z_anchor conditioned on c_best -> best (teaches direct optimization jump!)
-                    # 2. z_best   conditioned on c_best -> best (reinforces canonical low-cost decoding)
-                    # 3. z_anchor conditioned on c_e    -> equiv
-                    # 4. z_anchor conditioned on c_a    -> anchor
-                    loss_opt, acc_opt = _decode_ce_loss(
-                        decoder,
-                        torch.cat([z_a, z_best], dim=0),
-                        torch.cat([type_toks, type_toks], dim=0),
-                        _trim_pad(torch.cat([best, best], dim=0)),
-                        target_cost=torch.cat([c_b, c_b], dim=0),
-                    )
-                    loss_aux, acc_aux = _decode_ce_loss(
-                        decoder,
-                        torch.cat([z_a, z_a], dim=0),
-                        torch.cat([type_toks, type_toks], dim=0),
-                        _trim_pad(torch.cat([equiv, anchor], dim=0)),
-                        target_cost=torch.cat([c_e, c_a], dim=0),
-                    )
-                    dec_loss = 0.65 * loss_opt + 0.35 * loss_aux
-                    dec_acc = 0.5 * (acc_opt + acc_aux)
-                    best_acc = acc_opt
-                else:
-                    z_dec = torch.cat([z_a, z_eq, z_best], dim=0)
-                    t_dec = torch.cat([type_toks, type_toks, type_toks], dim=0)
-                    y_dec = _trim_pad(torch.cat([anchor, equiv, best], dim=0))
-                    dec_loss, dec_acc = _decode_ce_loss(decoder, z_dec, t_dec, y_dec)
-                    best_acc = dec_acc
+                # Cross-basin 3-axis cost-conditioned supervision:
+                #   1. (z_anchor, c_best) -> best  (direct semantic superoptimization jump!)
+                #   2. (z_best,   c_best) -> best  (canonical low-cost reconstruction)
+                #   3. (z_anchor, c_e)    -> equiv (equivalence basin coverage)
+                #   4. (z_anchor, c_a)    -> anchor
+                loss_opt, acc_opt = _decode_ce_loss(
+                    decoder,
+                    torch.cat([z_a, z_best], dim=0),
+                    torch.cat([type_toks, type_toks], dim=0),
+                    _trim_pad(torch.cat([best, best], dim=0)),
+                    target_cost=torch.cat([c_b, c_b], dim=0),
+                )
+                loss_aux, acc_aux = _decode_ce_loss(
+                    decoder,
+                    torch.cat([z_a, z_a], dim=0),
+                    torch.cat([type_toks, type_toks], dim=0),
+                    _trim_pad(torch.cat([equiv, anchor], dim=0)),
+                    target_cost=torch.cat([c_e, c_a], dim=0),
+                )
+                dec_loss = 0.65 * loss_opt + 0.35 * loss_aux
+                dec_acc = 0.5 * (acc_opt + acc_aux)
+                best_acc = acc_opt
 
-                # Cost head (joint time + space in v2, time-only in v1)
-                if cost_head.predict_space:
-                    c_tgt = torch.cat([c_a, c_e, c_b, c_n], dim=0)
-                    c_pred = cost_head(z_all)
-                    cost_loss = F.smooth_l1_loss(c_pred, c_tgt)
-                    time_mae = (c_pred[:, 0] - c_tgt[:, 0]).abs().mean().item()
-                    space_mae = (c_pred[:, 1] - c_tgt[:, 1]).abs().mean().item()
-                else:
-                    c_tgt = torch.cat([a_t, e_t, b_t, n_t], dim=0)
-                    c_pred = cost_head(z_all)
-                    cost_loss = F.smooth_l1_loss(c_pred, c_tgt)
-                    time_mae = (c_pred - c_tgt).abs().mean().item()
-                    space_mae = 0.0
+                c_tgt = torch.cat([c_a, c_e, c_b, c_n], dim=0)
+                c_pred = cost_head(z_all)
+                cost_loss = F.smooth_l1_loss(c_pred, c_tgt)
+                time_mae = (c_pred[:, 0] - c_tgt[:, 0]).abs().mean().item()
+                space_mae = (c_pred[:, 1] - c_tgt[:, 1]).abs().mean().item()
+                dup_mae = (c_pred[:, 2] - c_tgt[:, 2]).abs().mean().item()
 
                 total = dec_loss + cost_loss
 
@@ -184,6 +200,8 @@ def run_epoch(
                     list(decoder.parameters()) + list(cost_head.parameters()), 1.0
                 )
                 optimizer.step()
+                if scheduler is not None:
+                    scheduler.step()
 
         sums["dec_loss"] += dec_loss.item()
         sums["dec_acc"] += dec_acc
@@ -191,13 +209,15 @@ def run_epoch(
         sums["cost_loss"] += cost_loss.item()
         sums["time_mae"] += time_mae
         sums["space_mae"] += space_mae
+        sums["dup_mae"] += dup_mae
         steps += 1
-        if training and steps % 1000 == 0:
+        if training and log_every > 0 and steps % log_every == 0:
             dt = time.time() - t_start
             print(
                 f"  step {steps:5d}/{total_batches} ({dt:.0f}s) | "
                 f"dec={sums['dec_loss']/steps:.4f} best_acc={sums['best_acc']/steps:.3f} | "
-                f"mae(time={sums['time_mae']/steps:.3f}, space={sums['space_mae']/steps:.3f})"
+                f"mae(time={sums['time_mae']/steps:.3f}, space={sums['space_mae']/steps:.3f}, dup={sums['dup_mae']/steps:.3f})",
+                flush=True,
             )
 
     return {k: v / max(steps, 1) for k, v in sums.items()}
@@ -207,14 +227,16 @@ def run_epoch(
 def evaluate_decoder_fidelity(
     backbone: ASTJepaBackbone,
     decoder: ASTDecoder,
+    cost_head: CostHead,
     dataset: ASTJepaDataset,
     device: torch.device,
     num_samples: int = 100,
     beam_size: int = 4,
 ) -> Dict[str, float]:
-    """Measure semantic equivalence and immediate step-reduction rate of `decode(encode(A), c=0)`."""
+    """Measure semantic equivalence and immediate step-reduction rate using feasible predicted cost."""
     backbone.eval()
     decoder.eval()
+    cost_head.eval()
     n = min(num_samples, len(dataset))
     sem_equiv_top1 = 0
     sem_equiv_topk = 0
@@ -225,6 +247,12 @@ def evaluate_decoder_fidelity(
         for i in range(n):
             a_toks = dataset.anchor_tokens[i : i + 1].to(device=device, dtype=torch.long)
             z = backbone.encode(a_toks)[0]
+            c_pred = cost_head(z.unsqueeze(0))[0]
+            target_cost = (
+                max(0.0, float(c_pred[0].item()) - 0.5),
+                max(0.0, float(c_pred[1].item()) - 0.3),
+                max(0.0, float(c_pred[2].item()) - 0.3),
+            )
             orig_raw = dataset.anchor_tokens_raw[i]
             type_raw = dataset.type_tokens_raw[i]
 
@@ -233,8 +261,8 @@ def evaluate_decoder_fidelity(
                 z,
                 type_raw,
                 beam_size=beam_size,
-                max_expr_depth=6,
-                target_cost=(0.0, 0.0) if decoder.cfg.cost_conditioned else None,
+                max_expr_depth=7,
+                target_cost=target_cost,
             )
             if not cands:
                 continue
@@ -266,20 +294,22 @@ def evaluate_decoder_fidelity(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train frozen-backbone ASTDecoder and CostHead")
-    parser.add_argument("--data", type=str, default="data/dataset_100k.parquet")
-    parser.add_argument("--jepa-ckpt", type=str, default="checkpoints/jepa_backbone.pt")
-    parser.add_argument("--out", type=str, default="checkpoints/decoder_and_cost_v2a.pt")
-    parser.add_argument("--epochs", type=int, default=12)
-    parser.add_argument("--batch-size", type=int, default=128)
+    parser = argparse.ArgumentParser(description="Train Milo-Core v3 3-Axis Decoder & CostHead")
+    parser.add_argument("--data", type=str, default="data/dataset_v3_2m.parquet")
+    parser.add_argument("--jepa-ckpt", type=str, default="checkpoints/v3/jepa_v3.pt")
+    parser.add_argument("--out", type=str, default="checkpoints/v3/decoder_v3.pt")
+    parser.add_argument("--epochs", type=int, default=4)
+    parser.add_argument("--batch-size", type=int, default=512)
     parser.add_argument("--lr", type=float, default=1.5e-3)
-    parser.add_argument("--eval-samples", type=int, default=100)
-    parser.add_argument("--cost-conditioned", action="store_true", default=True)
-    parser.add_argument("--no-cost-conditioned", dest="cost_conditioned", action="store_false")
-    parser.add_argument("--max-ast-len", type=int, default=80)
+    parser.add_argument("--dec-d-model", type=int, default=256)
+    parser.add_argument("--dec-layers", type=int, default=2)
+    parser.add_argument("--dec-ff", type=int, default=768)
+    parser.add_argument("--enc-loops", type=int, default=None)
+    parser.add_argument("--eval-samples", type=int, default=0)
+    parser.add_argument("--max-ast-len", type=int, default=84)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit", type=int, default=None)
-    parser.add_argument("--val-limit", type=int, default=8000)
+    parser.add_argument("--val-limit", type=int, default=12000)
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
@@ -296,16 +326,20 @@ def main() -> None:
     backbone.eval()
 
     dec_cfg = ModelConfig(**cfg.__dict__)
-    dec_cfg.cost_conditioned = args.cost_conditioned
-    dec_cfg.predict_space = args.cost_conditioned
+    dec_cfg.dec_d_model = args.dec_d_model
+    dec_cfg.dec_layers = args.dec_layers
+    dec_cfg.dec_ff = args.dec_ff
+    dec_cfg.cost_conditioned = True
+    dec_cfg.cost_dims = 3
     dec_cfg.max_seq_len = max(dec_cfg.max_seq_len, args.max_ast_len + 8)
 
     decoder = ASTDecoder(dec_cfg).to(device)
-    cost_head = CostHead(dec_cfg.d_model, predict_space=dec_cfg.predict_space).to(device)
+    cost_head = CostHead(dec_cfg.d_model, hidden=dec_cfg.d_model, cost_dims=3).to(device)
     print(
-        f"[train_decoder] Frozen E_theta (loops={cfg.enc_loops}) | "
-        f"D_psi={count_parameters(decoder):,} (cost_cond={dec_cfg.cost_conditioned}) | "
-        f"C_omega={count_parameters(cost_head):,} (space={dec_cfg.predict_space})"
+        f"[train_decoder_v3] Frozen Dynamic E_theta | "
+        f"D_psi={count_parameters(decoder):,} (3-axis cost_cond) | "
+        f"C_omega={count_parameters(cost_head):,} (time+space+dup)",
+        flush=True,
     )
 
     train_ds = ASTJepaDataset(args.data, split="train", max_ast_len=args.max_ast_len, limit=args.limit)
@@ -314,16 +348,27 @@ def main() -> None:
         split="val",
         max_ast_len=args.max_ast_len,
         limit=min(args.val_limit, args.limit) if args.limit else args.val_limit,
-        keep_raw=True,
+        keep_raw=(args.eval_samples > 0),
     )
-    print(f"[train_decoder] train={len(train_ds):,}, val={len(val_ds):,}")
+    print(f"[train_decoder_v3] train={len(train_ds):,}, val={len(val_ds):,}", flush=True)
+
+    steps_per_epoch = max(1, len(train_ds) // args.batch_size)
+    total_steps = steps_per_epoch * args.epochs
+    warmup_steps = max(100, int(0.05 * total_steps))
 
     optimizer = torch.optim.AdamW(
         list(decoder.parameters()) + list(cost_head.parameters()),
         lr=args.lr,
         weight_decay=1e-2,
     )
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-5)
+
+    def lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return (step + 1) / float(warmup_steps)
+        progress = (step - warmup_steps) / max(total_steps - warmup_steps, 1)
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -332,9 +377,14 @@ def main() -> None:
 
     for epoch in range(1, args.epochs + 1):
         t0 = time.time()
-        tr = run_epoch(backbone, decoder, cost_head, train_ds, args.batch_size, device, optimizer=optimizer)
-        va = run_epoch(backbone, decoder, cost_head, val_ds, args.batch_size, device, optimizer=None)
-        scheduler.step()
+        tr = run_epoch(
+            backbone, decoder, cost_head, train_ds, args.batch_size, device,
+            optimizer=optimizer, scheduler=scheduler, enc_loops=args.enc_loops,
+        )
+        va = run_epoch(
+            backbone, decoder, cost_head, val_ds, args.batch_size, device,
+            optimizer=None, enc_loops=args.enc_loops,
+        )
         dt = time.time() - t0
 
         val_total = va["dec_loss"] + va["cost_loss"]
@@ -342,7 +392,8 @@ def main() -> None:
             f"Epoch {epoch:02d}/{args.epochs} ({dt:.1f}s) | "
             f"dec(tr={tr['dec_loss']:.4f}, val={va['dec_loss']:.4f}) "
             f"best_acc(tr={tr['best_acc']:.3f}, val={va['best_acc']:.3f}) | "
-            f"mae(time={va['time_mae']:.3f}, space={va['space_mae']:.3f})"
+            f"mae(time={va['time_mae']:.3f}, space={va['space_mae']:.3f}, dup={va['dup_mae']:.3f})",
+            flush=True,
         )
         history.append({"epoch": epoch, "train": tr, "val": va})
 
@@ -360,13 +411,16 @@ def main() -> None:
                 out_path,
             )
 
-    best_ckpt = torch.load(out_path, map_location=device, weights_only=False)
-    decoder.load_state_dict(best_ckpt["decoder_state_dict"])
-    fidelity = evaluate_decoder_fidelity(
-        backbone, decoder, val_ds, device, num_samples=args.eval_samples, beam_size=4
-    )
-    print(f"[train_decoder] Val type-masked decoder fidelity: {json.dumps(fidelity, indent=2)}")
-    out_path.with_suffix(".fidelity.json").write_text(json.dumps(fidelity, indent=2))
+    if args.eval_samples > 0:
+        best_ckpt = torch.load(out_path, map_location=device, weights_only=False)
+        decoder.load_state_dict(best_ckpt["decoder_state_dict"])
+        cost_head.load_state_dict(best_ckpt["cost_head_state_dict"])
+        fidelity = evaluate_decoder_fidelity(
+            backbone, decoder, cost_head, val_ds, device,
+            num_samples=args.eval_samples, beam_size=4,
+        )
+        print(f"[train_decoder_v3] Val type-masked decoder fidelity: {json.dumps(fidelity, indent=2)}", flush=True)
+        out_path.with_suffix(".fidelity.json").write_text(json.dumps(fidelity, indent=2))
 
 
 if __name__ == "__main__":

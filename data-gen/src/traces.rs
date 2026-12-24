@@ -92,10 +92,10 @@ fn ho_int_fn_pool() -> Vec<Expr> {
     ]
 }
 
-const INT_PROBES: [i64; 8] = [0, 1, -1, 2, -3, 5, -7, 13];
-const INT_PROBES_2: [i64; 8] = [0, -1, 2, 2, 4, -5, -7, 6];
-const INT_PROBES_3: [i64; 8] = [1, 0, -2, 3, -4, 5, 0, -6];
-const INT_PROBES_4: [i64; 8] = [-2, 3, 0, -1, 7, -8, 12, 1];
+const INT_PROBES: [i64; 8] = [0, 1, -1, 5, -17, 64, -257, 1025];
+const INT_PROBES_2: [i64; 8] = [0, -1, 3, -8, 32, -128, 256, -1024];
+const INT_PROBES_3: [i64; 8] = [1, 0, -2, 7, -33, 127, -512, 2048];
+const INT_PROBES_4: [i64; 8] = [-2, 4, 0, -1, 16, -65, 512, -4096];
 
 pub fn canonical_probes(ty: &Type, k: usize) -> Vec<Vec<Expr>> {
     let (arg_tys, _ret) = ty.split_arrows();

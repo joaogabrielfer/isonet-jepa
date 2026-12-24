@@ -1,4 +1,4 @@
-"""Phase 3 (Stage 1): Fast GPU training of LeJEPA / Looped-Transformer AST-JEPA backbone."""
+"""Phase 3 (Stage 1, v3): Autonomous Dynamic Looped AST-JEPA backbone training on Milo-Core v3."""
 
 from __future__ import annotations
 
@@ -47,8 +47,9 @@ def run_epoch(
     weights: LossWeights,
     device: torch.device,
     optimizer: torch.optim.Optimizer | None = None,
+    scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
     use_amp: bool = True,
-    log_every: int = 1000,
+    log_every: int = 500,
 ) -> Dict[str, float]:
     training = optimizer is not None
     model.train(training)
@@ -62,6 +63,7 @@ def run_epoch(
     )
 
     sums: Dict[str, float] = {}
+    loop_sum = 0.0
     steps = 0
     t_start = time.time()
 
@@ -78,12 +80,15 @@ def run_epoch(
         t_in = torch.cat(
             [ds.trace_inputs[idx, p1], ds.trace_inputs[idx, p2]], dim=0
         ).to(device=device, dtype=torch.long, non_blocking=True)
-        t_out = torch.cat(
-            [ds.trace_outputs[idx, p1], ds.trace_outputs[idx, p2]], dim=0
+        t_out_lo = torch.cat(
+            [ds.trace_outputs_lo[idx, p1], ds.trace_outputs_lo[idx, p2]], dim=0
         ).to(device=device, dtype=torch.long, non_blocking=True)
-        t_bool = torch.cat([ds.trace_is_bool[idx], ds.trace_is_bool[idx]], dim=0).to(
-            device=device, non_blocking=True
-        )
+        t_out_hi = torch.cat(
+            [ds.trace_outputs_hi[idx, p1], ds.trace_outputs_hi[idx, p2]], dim=0
+        ).to(device=device, dtype=torch.long, non_blocking=True)
+        t_out_kind = torch.cat(
+            [ds.trace_output_kind[idx], ds.trace_output_kind[idx]], dim=0
+        ).to(device=device, dtype=torch.long, non_blocking=True)
 
         ast_cat = _trim_pad(torch.cat([anchor, equiv, best, neg], dim=0))
         t_in = _trim_pad(t_in)
@@ -97,11 +102,15 @@ def run_epoch(
                 dtype=amp_dtype,
                 enabled=use_amp and device.type == "cuda",
             ):
+                # During training, encode uses randomized T ~ Uniform(min_loops, max_loops) + T-BPTT.
+                # During eval, encode uses dynamic fixed-point halting!
                 z_cat = model.encode(ast_cat)
+                loop_sum += model.encoder.last_loops_run
+                fp_delta_sq = model.encoder.last_delta_sq
                 z_a, z_eq, z_best, z_neg = z_cat.split(B, dim=0)
 
-                z_in = model.encode(t_in)
-                z_out = model.out_encoder(t_out, t_bool)
+                z_in = model.encode(t_in, num_loops=model.cfg.enc_min_loops)
+                z_out = model.out_encoder(t_out_lo, t_out_hi, t_out_kind)
 
                 zeros = torch.zeros_like(z_a)
                 pred_a_to_eq = model.predictor(z_a, zeros, mode=0)
@@ -121,11 +130,17 @@ def run_epoch(
                     z_out.float(),
                     weights,
                 )
+                if training and fp_delta_sq is not None:
+                    # Gentle fixed-point contraction nudge so autonomous loops converge cleanly
+                    loss = loss + 0.03 * fp_delta_sq
+                    metrics["fp_rms"] = model.encoder.last_delta_rms
 
             if training:
                 loss.backward()
                 torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 optimizer.step()
+                if scheduler is not None:
+                    scheduler.step()
 
         for k, v in metrics.items():
             sums[k] = sums.get(k, 0.0) + v
@@ -134,31 +149,39 @@ def run_epoch(
             dt = time.time() - t_start
             print(
                 f"  step {steps:5d}/{total_batches} ({dt:.0f}s) | "
-                f"loss={sums['loss']/steps:.3f} "
+                f"loss={sums['loss']/steps:.3f} avg_T={loop_sum/steps:.1f} | "
                 f"dist(eq={sums['dist_eq']/steps:.3f}, neg={sums['dist_neg']/steps:.3f}) "
                 f"cos(eq={sums['cos_eq']/steps:.3f}, neg={sums['cos_neg']/steps:.3f}) "
-                f"std={sums['z_std']/steps:.3f}"
+                f"std={sums['z_std']/steps:.3f}",
+                flush=True,
             )
 
-    return {k: v / max(steps, 1) for k, v in sums.items()}
+    out = {k: v / max(steps, 1) for k, v in sums.items()}
+    out["avg_loops"] = loop_sum / max(steps, 1)
+    return out
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train isonet-jepa LeJEPA / Looped backbone")
-    parser.add_argument("--data", type=str, default="data/dataset_100k.parquet")
-    parser.add_argument("--out", type=str, default="checkpoints/jepa_backbone.pt")
-    parser.add_argument("--epochs", type=int, default=20)
-    parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--lr", type=float, default=1e-3)
+    parser = argparse.ArgumentParser(description="Train Milo-Core v3 Autonomous Dynamic Looped JEPA")
+    parser.add_argument("--data", type=str, default="data/dataset_v3_2m.parquet")
+    parser.add_argument("--out", type=str, default="checkpoints/v3/jepa_v3.pt")
+    parser.add_argument("--epochs", type=int, default=6)
+    parser.add_argument("--batch-size", type=int, default=512)
+    parser.add_argument("--lr", type=float, default=1.2e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-2)
-    parser.add_argument("--d-model", type=int, default=256)
-    parser.add_argument("--enc-layers", type=int, default=4)
-    parser.add_argument("--enc-loops", type=int, default=1)
-    parser.add_argument("--pred-loops", type=int, default=1)
-    parser.add_argument("--max-ast-len", type=int, default=80)
+    parser.add_argument("--d-model", type=int, default=384)
+    parser.add_argument("--enc-layers", type=int, default=2)
+    parser.add_argument("--enc-heads", type=int, default=8)
+    parser.add_argument("--enc-ff", type=int, default=1536)
+    parser.add_argument("--enc-min-loops", type=int, default=2)
+    parser.add_argument("--enc-max-loops", type=int, default=10)
+    parser.add_argument("--enc-bptt-loops", type=int, default=3)
+    parser.add_argument("--halt-eps", type=float, default=0.03)
+    parser.add_argument("--pred-loops", type=int, default=2)
+    parser.add_argument("--max-ast-len", type=int, default=84)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--limit", type=int, default=None)
-    parser.add_argument("--val-limit", type=int, default=8000)
+    parser.add_argument("--val-limit", type=int, default=12000)
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
@@ -166,7 +189,7 @@ def main() -> None:
     torch.backends.cudnn.allow_tf32 = True
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    print(f"[train_jepa] Loading dataset from {args.data} on {device}...")
+    print(f"[train_jepa_v3] Loading dataset from {args.data} on {device}...", flush=True)
     train_ds = ASTJepaDataset(args.data, split="train", max_ast_len=args.max_ast_len, limit=args.limit)
     val_ds = ASTJepaDataset(
         args.data,
@@ -174,30 +197,40 @@ def main() -> None:
         max_ast_len=args.max_ast_len,
         limit=min(args.val_limit, args.limit) if args.limit else args.val_limit,
     )
-    print(f"[train_jepa] train={len(train_ds):,}, val={len(val_ds):,}")
+    print(f"[train_jepa_v3] train={len(train_ds):,}, val={len(val_ds):,}", flush=True)
 
     cfg = ModelConfig(
         d_model=args.d_model,
         enc_layers=args.enc_layers,
-        enc_loops=args.enc_loops,
+        enc_heads=args.enc_heads,
+        enc_ff=args.enc_ff,
+        enc_dynamic_loops=True,
+        enc_min_loops=args.enc_min_loops,
+        enc_max_loops=args.enc_max_loops,
+        enc_bptt_loops=args.enc_bptt_loops,
+        halt_eps=args.halt_eps,
         pred_loops=args.pred_loops,
-        max_seq_len=max(136, args.max_ast_len + 8),
+        max_seq_len=max(144, args.max_ast_len + 8),
     )
     model = ASTJepaBackbone(cfg).to(device)
-    eff_depth = cfg.enc_layers * cfg.enc_loops
     print(
-        f"[train_jepa] ASTJepaBackbone params: total={count_parameters(model):,} "
-        f"(encoder={count_parameters(model.encoder):,}, layers={cfg.enc_layers}x{cfg.enc_loops}={eff_depth} eff depth, "
-        f"predictor={count_parameters(model.predictor):,}, pred_loops={cfg.pred_loops})"
+        f"[train_jepa_v3] ASTJepaBackbone params: total={count_parameters(model):,} "
+        f"(encoder={count_parameters(model.encoder):,}, {cfg.enc_layers} shared layers, "
+        f"dynamic T~U({cfg.enc_min_loops},{cfg.enc_max_loops}) T-BPTT={cfg.enc_bptt_loops}, "
+        f"predictor={count_parameters(model.predictor):,} x{cfg.pred_loops})",
+        flush=True,
     )
+
+    steps_per_epoch = max(1, len(train_ds) // args.batch_size)
+    total_steps = steps_per_epoch * args.epochs
+    warmup_steps = max(100, int(0.05 * total_steps))
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
 
-    def lr_lambda(ep: int) -> float:
-        warmup = min(2, max(1, args.epochs // 4))
-        if ep < warmup:
-            return (ep + 1) / float(warmup)
-        progress = (ep - warmup) / max(args.epochs - warmup, 1)
+    def lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return (step + 1) / float(warmup_steps)
+        progress = (step - warmup_steps) / max(total_steps - warmup_steps, 1)
         return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * progress))
 
     scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
@@ -210,21 +243,23 @@ def main() -> None:
 
     for epoch in range(1, args.epochs + 1):
         t0 = time.time()
-        tr = run_epoch(model, train_ds, args.batch_size, weights, device, optimizer=optimizer)
+        tr = run_epoch(
+            model, train_ds, args.batch_size, weights, device,
+            optimizer=optimizer, scheduler=scheduler,
+        )
         va = run_epoch(model, val_ds, args.batch_size, weights, device, optimizer=None)
-        scheduler.step()
         dt = time.time() - t0
 
         margin = va["dist_neg"] - va["dist_eq"]
         cos_gap = va["cos_eq"] - va["cos_neg"]
-        # Combined selection metric: cosine separation + distance margin
         score = cos_gap + 0.5 * margin
         print(
             f"Epoch {epoch:02d}/{args.epochs} ({dt:.1f}s) | "
-            f"tr={tr['loss']:.3f} val={va['loss']:.3f} | "
+            f"tr={tr['loss']:.3f} val={va['loss']:.3f} halt_T={va['avg_loops']:.1f} | "
             f"dist(eq={va['dist_eq']:.3f}, best={va['dist_best']:.3f}, neg={va['dist_neg']:.3f}, gap={margin:+.3f}) | "
             f"cos(eq={va['cos_eq']:.3f}, neg={va['cos_neg']:.3f}, gap={cos_gap:+.3f}) | "
-            f"std={va['z_std']:.3f}"
+            f"std={va['z_std']:.3f}",
+            flush=True,
         )
 
         rec = {"epoch": epoch, "train": tr, "val": va, "margin": margin, "cos_gap": cos_gap}
@@ -245,7 +280,7 @@ def main() -> None:
 
     hist_path = out_path.with_suffix(".history.json")
     hist_path.write_text(json.dumps(history, indent=2))
-    print(f"[train_jepa] Saved best checkpoint (score={best_val_score:+.3f}) to {out_path}")
+    print(f"[train_jepa_v3] Saved best checkpoint (score={best_val_score:+.3f}) to {out_path}", flush=True)
 
 
 if __name__ == "__main__":

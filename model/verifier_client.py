@@ -1,11 +1,11 @@
-"""Fast persistent RPC client for the Rust `verifier` binary + in-process Z3 SMT checks."""
+"""Fast persistent RPC client for the Rust `verifier` binary + in-process 64-bit Z3 SMT checks."""
 
 from __future__ import annotations
 
 import json
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
 try:
     import z3
@@ -52,8 +52,9 @@ class VerifierClient:
         probes: int = 16,
         smt_prove: bool = True,
         smt_timeout_ms: int = 1000,
+        trap_overflow: bool = False,
     ) -> Dict[str, Any]:
-        """Verify behavioral equivalence via Rust inet fuzzing + optional in-process Z3 QF_UFBV proof."""
+        """Verify behavioral equivalence via Rust inet fuzzing + optional 64-bit Z3 QF_UFBV proof."""
         resp = self._rpc(
             {
                 "op": "verify",
@@ -61,6 +62,7 @@ class VerifierClient:
                 "cand_tokens": [int(t) for t in cand_tokens],
                 "probes": probes,
                 "emit_smt2": smt_prove,
+                "trap_overflow": trap_overflow,
             }
         )
         if resp.get("status") != "verify_ok":
@@ -88,6 +90,9 @@ class VerifierClient:
             "cand_steps": resp.get("cand_steps"),
             "orig_peak_nodes": resp.get("orig_peak_nodes"),
             "cand_peak_nodes": resp.get("cand_peak_nodes"),
+            "orig_dup_count": resp.get("orig_dup_count"),
+            "cand_dup_count": resp.get("cand_dup_count"),
+            "cand_uses_simd": bool(resp.get("cand_uses_simd", False)),
             "orig_pretty": resp.get("orig_pretty", ""),
             "cand_pretty": resp.get("cand_pretty", ""),
         }
@@ -96,7 +101,11 @@ class VerifierClient:
         return self._rpc({"op": "cost", "tokens": [int(t) for t in tokens], "probes": probes})
 
     def egg_baseline(
-        self, tokens: List[int], extended: bool = False, probes: int = 16
+        self,
+        tokens: List[int],
+        extended: bool = False,
+        probes: int = 16,
+        max_tokens: int = 128,
     ) -> Dict[str, Any]:
         return self._rpc(
             {
@@ -104,11 +113,17 @@ class VerifierClient:
                 "tokens": [int(t) for t in tokens],
                 "extended": extended,
                 "probes": probes,
+                "max_tokens": max_tokens,
             }
         )
 
     def mcmc_baseline(
-        self, tokens: List[int], budget: int = 200, probes: int = 16, seed: int = 42
+        self,
+        tokens: List[int],
+        budget: int = 200,
+        probes: int = 16,
+        max_tokens: int = 128,
+        seed: int = 42,
     ) -> Dict[str, Any]:
         return self._rpc(
             {
@@ -116,6 +131,7 @@ class VerifierClient:
                 "tokens": [int(t) for t in tokens],
                 "budget": budget,
                 "probes": probes,
+                "max_tokens": max_tokens,
                 "seed": seed,
             }
         )
@@ -134,13 +150,9 @@ class VerifierClient:
 
 
 def check_smt2_z3(smt2: str, timeout_ms: int = 1000) -> str:
-    """Solve an emitted `QF_BV`/`QF_UFBV` SMT-LIB2 equivalence query in-process with Z3.
-
-    Returns `'unsat'` (proven equivalent), `'sat'` (counterexample), or `'unknown'`.
-    """
+    """Solve an emitted 64-bit `QF_BV`/`QF_UFBV` SMT-LIB2 equivalence query in-process with Z3."""
     if z3 is None:
         return "no_z3"
-    # Strip `(check-sat)` and `(set-logic ...)` if needed? Z3's `from_string` handles them cleanly.
     s = z3.Solver()
     s.set("timeout", timeout_ms)
     try:
