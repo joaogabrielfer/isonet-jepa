@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "core-lang",
     "inet-runtime",
+    "data-gen",
 ]
 
 [workspace.package]

@@ -1,0 +1,197 @@
+use crate::pipeline::DataRecord;
+use arrow_array::builder::{
+    BooleanBuilder, Int32Builder, ListBuilder, StringBuilder, UInt32Builder, UInt64Builder,
+    UInt8Builder,
+};
+use arrow_array::{ArrayRef, RecordBatch};
+use arrow_schema::{DataType, Field, Schema};
+use parquet::arrow::ArrowWriter;
+use parquet::basic::Compression;
+use parquet::file::properties::WriterProperties;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::sync::Arc;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ExportError {
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("Arrow error: {0}")]
+    Arrow(#[from] arrow_schema::ArrowError),
+    #[error("Parquet error: {0}")]
+    Parquet(#[from] parquet::errors::ParquetError),
+}
+
+/// Export records as newline-delimited JSON (`.jsonl`).
+pub fn write_jsonl(path: &Path, records: &[DataRecord]) -> Result<(), ExportError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let file = File::create(path)?;
+    let mut writer = BufWriter::new(file);
+    for rec in records {
+        serde_json::to_writer(&mut writer, rec)?;
+        writer.write_all(b"\n")?;
+    }
+    writer.flush()?;
+    Ok(())
+}
+
+fn parquet_schema() -> Arc<Schema> {
+    let u8_item = Arc::new(Field::new("item", DataType::UInt8, true));
+    let i32_item = Arc::new(Field::new("item", DataType::Int32, true));
+    let u8_list_type = DataType::List(u8_item.clone());
+    let u8_list_list_type = DataType::List(Arc::new(Field::new("item", u8_list_type.clone(), true)));
+
+    Arc::new(Schema::new(vec![
+        Field::new("id", DataType::UInt64, false),
+        Field::new("split", DataType::Utf8, false),
+        Field::new("behavior_hash", DataType::UInt64, false),
+        Field::new("type_tokens", u8_list_type.clone(), false),
+        Field::new("anchor_tokens", u8_list_type.clone(), false),
+        Field::new("anchor_size", DataType::UInt32, false),
+        Field::new("anchor_depth", DataType::UInt32, false),
+        Field::new("anchor_static_steps", DataType::UInt32, false),
+        Field::new("anchor_trace_steps", DataType::UInt32, false),
+        Field::new("equiv_tokens", u8_list_type.clone(), false),
+        Field::new("equiv_size", DataType::UInt32, false),
+        Field::new("equiv_trace_steps", DataType::UInt32, false),
+        Field::new("best_tokens", u8_list_type.clone(), false),
+        Field::new("best_size", DataType::UInt32, false),
+        Field::new("best_trace_steps", DataType::UInt32, false),
+        Field::new("neg_tokens", u8_list_type, false),
+        Field::new("neg_size", DataType::UInt32, false),
+        Field::new("neg_trace_steps", DataType::UInt32, false),
+        Field::new("trace_input_tokens", u8_list_list_type, false),
+        Field::new("trace_output_is_bool", DataType::Boolean, false),
+        Field::new("trace_outputs", DataType::List(i32_item), false),
+    ]))
+}
+
+/// Export records as Snappy-compressed Apache Parquet (`.parquet`).
+pub fn write_parquet(path: &Path, records: &[DataRecord]) -> Result<(), ExportError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let schema = parquet_schema();
+    let file = File::create(path)?;
+    let props = WriterProperties::builder()
+        .set_compression(Compression::SNAPPY)
+        .build();
+    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props))?;
+
+    const BATCH_SIZE: usize = 16_384;
+    for chunk in records.chunks(BATCH_SIZE) {
+        let batch = build_record_batch(schema.clone(), chunk)?;
+        writer.write(&batch)?;
+    }
+
+    writer.close()?;
+    Ok(())
+}
+
+fn build_record_batch(
+    schema: Arc<Schema>,
+    chunk: &[DataRecord],
+) -> Result<RecordBatch, ExportError> {
+    let n = chunk.len();
+    let mut id = UInt64Builder::with_capacity(n);
+    let mut split = StringBuilder::with_capacity(n, n * 6);
+    let mut behavior_hash = UInt64Builder::with_capacity(n);
+    let mut type_tokens = ListBuilder::new(UInt8Builder::new());
+    let mut anchor_tokens = ListBuilder::new(UInt8Builder::new());
+    let mut anchor_size = UInt32Builder::with_capacity(n);
+    let mut anchor_depth = UInt32Builder::with_capacity(n);
+    let mut anchor_static_steps = UInt32Builder::with_capacity(n);
+    let mut anchor_trace_steps = UInt32Builder::with_capacity(n);
+    let mut equiv_tokens = ListBuilder::new(UInt8Builder::new());
+    let mut equiv_size = UInt32Builder::with_capacity(n);
+    let mut equiv_trace_steps = UInt32Builder::with_capacity(n);
+    let mut best_tokens = ListBuilder::new(UInt8Builder::new());
+    let mut best_size = UInt32Builder::with_capacity(n);
+    let mut best_trace_steps = UInt32Builder::with_capacity(n);
+    let mut neg_tokens = ListBuilder::new(UInt8Builder::new());
+    let mut neg_size = UInt32Builder::with_capacity(n);
+    let mut neg_trace_steps = UInt32Builder::with_capacity(n);
+    let mut trace_input_tokens = ListBuilder::new(ListBuilder::new(UInt8Builder::new()));
+    let mut trace_output_is_bool = BooleanBuilder::with_capacity(n);
+    let mut trace_outputs = ListBuilder::new(Int32Builder::new());
+
+    for r in chunk {
+        id.append_value(r.id);
+        split.append_value(&r.split);
+        behavior_hash.append_value(r.behavior_hash);
+
+        append_u8_slice(&mut type_tokens, &r.type_tokens);
+        append_u8_slice(&mut anchor_tokens, &r.anchor_tokens);
+        anchor_size.append_value(r.anchor_size);
+        anchor_depth.append_value(r.anchor_depth);
+        anchor_static_steps.append_value(r.anchor_static_steps);
+        anchor_trace_steps.append_value(r.anchor_trace_steps);
+
+        append_u8_slice(&mut equiv_tokens, &r.equiv_tokens);
+        equiv_size.append_value(r.equiv_size);
+        equiv_trace_steps.append_value(r.equiv_trace_steps);
+
+        append_u8_slice(&mut best_tokens, &r.best_tokens);
+        best_size.append_value(r.best_size);
+        best_trace_steps.append_value(r.best_trace_steps);
+
+        append_u8_slice(&mut neg_tokens, &r.neg_tokens);
+        neg_size.append_value(r.neg_size);
+        neg_trace_steps.append_value(r.neg_trace_steps);
+
+        for probe_toks in &r.trace_input_tokens {
+            append_u8_slice(trace_input_tokens.values(), probe_toks);
+        }
+        trace_input_tokens.append(true);
+
+        trace_output_is_bool.append_value(r.trace_output_is_bool);
+
+        for &v in &r.trace_outputs {
+            trace_outputs.values().append_value(v);
+        }
+        trace_outputs.append(true);
+    }
+
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(id.finish()),
+        Arc::new(split.finish()),
+        Arc::new(behavior_hash.finish()),
+        Arc::new(type_tokens.finish()),
+        Arc::new(anchor_tokens.finish()),
+        Arc::new(anchor_size.finish()),
+        Arc::new(anchor_depth.finish()),
+        Arc::new(anchor_static_steps.finish()),
+        Arc::new(anchor_trace_steps.finish()),
+        Arc::new(equiv_tokens.finish()),
+        Arc::new(equiv_size.finish()),
+        Arc::new(equiv_trace_steps.finish()),
+        Arc::new(best_tokens.finish()),
+        Arc::new(best_size.finish()),
+        Arc::new(best_trace_steps.finish()),
+        Arc::new(neg_tokens.finish()),
+        Arc::new(neg_size.finish()),
+        Arc::new(neg_trace_steps.finish()),
+        Arc::new(trace_input_tokens.finish()),
+        Arc::new(trace_output_is_bool.finish()),
+        Arc::new(trace_outputs.finish()),
+    ];
+
+    Ok(RecordBatch::try_new(schema, columns)?)
+}
+
+fn append_u8_slice(builder: &mut ListBuilder<UInt8Builder>, slice: &[u8]) {
+    for &b in slice {
+        builder.values().append_value(b);
+    }
+    builder.append(true);
+}
