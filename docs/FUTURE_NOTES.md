@@ -32,3 +32,23 @@ In **Unison** (and **Blood**), the canonical, nameless (De Bruijn), content-addr
 2. **Cost-model alignment:** v3 uses Cranelift-calibrated op weights + `peak_live_nodes` + `dup_count`; once Milo has VM/Cranelift timing hooks, swap only the tiny `CostHead` $C_\omega(z)$ on real measured VM/native costs while keeping $E_\theta$ frozen.
 3. **Scope & purity:** Recursive calls stay opaque (`QF_UFBV`), translator gets dedicated round-trip tests, and purity boundary hooks into Milo M5.
 4. **Shipping bar:** Always benchmark against `egg + Z3` alone on real Milo programs (including future self-hosted Milo compiler IR).
+
+---
+
+## 3. Self-Play Data Flywheel & Tandem Compiler Co-Design (v3+ / Long-Term Scaling)
+
+### A. Continuous Verified Self-Play Ledger (Starting Now!)
+Every time `isonet-jepa` + `verifier` discovers a Z3-proven optimization `orig → opt` (especially ones beating `egg(Extended)` or discovered on OOD depth 6–9 / real Milo functions), append it to a permanent **Verified Optimization Ledger** (`data/selfplay_ledger.jsonl` / Parquet):
+- Record `(orig_tokens, opt_tokens, type_tokens, cost_before, cost_after, trap_overflow_proven, source_tag)`.
+- Periodically fold ledger discoveries back into training (replay buffer + harder mutated/expanded variants of winning programs) so every generation of JEPA strictly surpasses the last.
+- Because every entry is **Z3-proven**, the self-play loop has **zero model-collapse / hallucination drift** (unlike LLM synthetic self-training).
+
+### B. Designing the Milo Compiler to Generate Elite Training Data
+1. **IR Dump Hook (`milo build --dump-pure-ir`):** Export every pure function & pure expression sub-DAG from real Milo programs (stdlib, benchmarks, and eventually the self-hosted Milo compiler!) as normalized `Milo-Core` tuples + type signatures + live execution traces from `milo test`.
+2. **Real Execution Profiles as `CostHead` Labels:** Capture actual `milo-vm` opcode counts / Cranelift native cycle counts + heap allocation counts per pure sub-DAG to train hardware-accurate `CostHead`s on the frozen semantic JEPA.
+3. **Pass-Trace Equivalence Mining:** Whenever Milo's own deterministic passes (constant folding, CSE, inlining, dead-code elimination, Perceus reuse analysis) rewrite `IR_before → IR_after`, log `(IR_before, IR_after)` as free, real-world equivalence pairs!
+4. **Long-Term Tandem Compiler Optimizations (50M–500M Scale):**
+   - **Patch/Block-Level JEPA:** Move from single-vector pooling to per-basic-block / per-subtree latents ($z_1, \dots, z_K$) to optimize 2k–8k token functions without compression bottlenecks.
+   - **Proof-Carrying Optimization (Witness Emission):** Beyond Z3's loop-free `QF_UFBV` horizon, have JEPA emit compact rewrite witnesses / pass schedules that Milo's compiler verifies in microseconds.
+   - **Joint Cross-Abstraction Jumps:** Combine ADT deforestation + Perceus/FBIP in-place reuse (`dup_count → 0`) + branchless lowering + SIMD vectorization in a single latent search, overcoming traditional compiler phase-ordering limits.
+   - **Paper / Benchmark Milestone:** Benchmark matched-parameter Seq2Seq vs. JEPA+latent search on real Milo → Cranelift native binaries and public Souper/LLVM bitvector corpora.

@@ -39,20 +39,20 @@ image = (
     image=image,
     gpu="L40S",
     volumes={"/vol": vol},
-    timeout=3000,  # 50 min hard cap (~$1.60 max)
+    timeout=3300,  # 55 min hard cap (~$1.75 max)
     cpu=8,
     memory=32768,
 )
 def train_jepa_remote(
     remote_dataset: str = "/vol/data/dataset_v3_2m.parquet",
-    epochs: int = 5,
+    epochs: int = 4,
     batch_size: int = 512,
-    lr: float = 1.0e-3,
+    lr: float = 3.5e-4,
     d_model: int = 384,
     enc_layers: int = 2,
-    enc_min_loops: int = 2,
+    enc_min_loops: int = 3,
     enc_max_loops: int = 6,
-    enc_bptt_loops: int = 4,
+    enc_bptt_loops: int = 6,
 ) -> dict:
     import torch
 
@@ -82,6 +82,7 @@ def train_jepa_remote(
         "--enc-min-loops", str(enc_min_loops),
         "--enc-max-loops", str(enc_max_loops),
         "--enc-bptt-loops", str(enc_bptt_loops),
+        "--curriculum-fixed-epochs", "1",
         "--halt-eps", "0.08",
         "--pred-loops", "2",
         "--max-ast-len", "84",
@@ -151,8 +152,8 @@ def train_decoder_remote(
 @app.local_entrypoint()
 def main(
     dataset: str = "data/dataset_v3_2m.parquet",
-    jepa_epochs: int = 5,
-    dec_epochs: int = 4,
+    jepa_epochs: int = 4,
+    dec_epochs: int = 3,
     batch_size: int = 512,
     skip_upload: bool = False,
     skip_jepa: bool = False,

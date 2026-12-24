@@ -49,6 +49,7 @@ def run_epoch(
     optimizer: torch.optim.Optimizer | None = None,
     scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
     use_amp: bool = True,
+    train_num_loops: int | None = None,
     eval_num_loops: int | None = None,
     log_every: int = 500,
 ) -> Dict[str, float]:
@@ -104,7 +105,7 @@ def run_epoch(
                 enabled=use_amp and device.type == "cuda",
             ):
                 if training:
-                    z_cat = model.encode(ast_cat)
+                    z_cat = model.encode(ast_cat, num_loops=train_num_loops)
                 else:
                     z_cat = model.encode(
                         ast_cat,
@@ -177,10 +178,11 @@ def main() -> None:
     parser.add_argument("--enc-layers", type=int, default=2)
     parser.add_argument("--enc-heads", type=int, default=8)
     parser.add_argument("--enc-ff", type=int, default=1536)
-    parser.add_argument("--enc-min-loops", type=int, default=2)
-    parser.add_argument("--enc-max-loops", type=int, default=10)
-    parser.add_argument("--enc-bptt-loops", type=int, default=3)
-    parser.add_argument("--halt-eps", type=float, default=0.03)
+    parser.add_argument("--enc-min-loops", type=int, default=3)
+    parser.add_argument("--enc-max-loops", type=int, default=6)
+    parser.add_argument("--enc-bptt-loops", type=int, default=6)
+    parser.add_argument("--curriculum-fixed-epochs", type=int, default=1)
+    parser.add_argument("--halt-eps", type=float, default=0.08)
     parser.add_argument("--pred-loops", type=int, default=2)
     parser.add_argument("--max-ast-len", type=int, default=84)
     parser.add_argument("--seed", type=int, default=42)
@@ -247,9 +249,10 @@ def main() -> None:
 
     for epoch in range(1, args.epochs + 1):
         t0 = time.time()
+        fixed_t = args.enc_min_loops if epoch <= args.curriculum_fixed_epochs else None
         tr = run_epoch(
             model, train_ds, args.batch_size, weights, device,
-            optimizer=optimizer, scheduler=scheduler,
+            optimizer=optimizer, scheduler=scheduler, train_num_loops=fixed_t,
         )
         va = run_epoch(
             model, val_ds, args.batch_size, weights, device,

@@ -332,6 +332,7 @@ def main() -> None:
     parser.add_argument("--halt-eps", type=float, default=None)
     parser.add_argument("--trap-overflow", action="store_true")
     parser.add_argument("--no-smt", action="store_true")
+    parser.add_argument("--ledger", type=str, default="data/selfplay_ledger.jsonl")
     parser.add_argument("--out", type=str, default="runs/superopt_v3.json")
     args = parser.parse_args()
 
@@ -518,6 +519,31 @@ def main() -> None:
                 hyb_beats_egg_core += 1
             if e2j_steps < ee["best_steps"]:
                 hyb_beats_egg_ext += 1
+
+            if jr.improved and jr.smt_proven and args.ledger:
+                ledger_entry = {
+                    "source": args.data,
+                    "split": args.split,
+                    "type_tokens": ty,
+                    "orig_tokens": orig,
+                    "opt_tokens": jr.best_tokens,
+                    "orig_steps": jr.orig_steps,
+                    "opt_steps": jr.best_steps,
+                    "orig_peak_nodes": jr.orig_peak_nodes,
+                    "opt_peak_nodes": jr.best_peak_nodes,
+                    "orig_dup_count": jr.orig_dup_count,
+                    "opt_dup_count": jr.best_dup_count,
+                    "beats_egg_core": jr.best_steps < ec["best_steps"],
+                    "beats_egg_ext": jr.best_steps < ee["best_steps"],
+                    "uses_simd": jr.best_uses_simd,
+                    "trap_overflow": args.trap_overflow,
+                    "orig_pretty": jr.orig_pretty,
+                    "opt_pretty": jr.best_pretty,
+                }
+                ledger_p = Path(args.ledger)
+                ledger_p.parent.mkdir(parents=True, exist_ok=True)
+                with ledger_p.open("a") as lf:
+                    lf.write(json.dumps(ledger_entry) + "\n")
 
             if jr.best_steps < ec["best_steps"] and len(examples) < 12:
                 examples.append(
