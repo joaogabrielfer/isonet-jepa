@@ -1,5 +1,5 @@
 use core_lang::{tokenize_ids, Expr, Type};
-use inet_runtime::{eval_inet, eval_inet_applied, NetValue, ReduceError};
+use inet_runtime::{eval_inet_applied_metrics, eval_inet_metrics, NetValue, ReduceError};
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -42,6 +42,8 @@ pub struct TraceEntry {
     pub output: GroundOutput,
     /// Exact Interaction Net reduction step count for this input.
     pub steps: usize,
+    /// Peak simultaneously live Interaction Net nodes during reduction (space cost).
+    pub peak_live_nodes: usize,
 }
 
 /// Complete execution profile of a program over a canonical probe suite.
@@ -52,6 +54,8 @@ pub struct ExecutionProfile {
     pub static_steps: usize,
     /// Sum of interaction steps across all probes (for ground expressions, equals `static_steps`).
     pub total_trace_steps: usize,
+    /// Peak live Interaction Net nodes observed across all probes (exact space cost).
+    pub max_peak_nodes: usize,
 }
 
 impl ExecutionProfile {
@@ -176,7 +180,10 @@ pub fn run_execution_profile(
     probes: &[Vec<Expr>],
     fuel: usize,
 ) -> Result<ExecutionProfile, ReduceError> {
-    let (static_val, static_steps) = eval_inet(expr, fuel)?;
+    let static_m = eval_inet_metrics(expr, fuel)?;
+    let static_val = static_m.value;
+    let static_steps = static_m.steps;
+    let mut max_peak_nodes = static_m.peak_live_nodes;
 
     // Ground expression (no arguments): single trace entry directly from static evaluation.
     if probes.len() == 1 && probes[0].is_empty() {
@@ -188,9 +195,11 @@ pub fn run_execution_profile(
                 input_tokens: vec![],
                 output: out,
                 steps: static_steps,
+                peak_live_nodes: max_peak_nodes,
             }],
             static_steps,
             total_trace_steps: static_steps,
+            max_peak_nodes,
         });
     }
 
@@ -198,19 +207,23 @@ pub fn run_execution_profile(
     let mut total_trace_steps = 0usize;
 
     for args in probes {
-        let (val, steps) = eval_inet_applied(expr, args, fuel)?;
-        let out = GroundOutput::from_net_value(val).ok_or(ReduceError::NonValueRoot {
+        let m = eval_inet_applied_metrics(expr, args, fuel)?;
+        let out = GroundOutput::from_net_value(m.value).ok_or(ReduceError::NonValueRoot {
             agent: inet_runtime::Agent::Lam { level: 0 },
         })?;
         let input_tokens = args
             .iter()
             .map(|a| tokenize_ids(a, &[]).unwrap_or_default())
             .collect();
-        total_trace_steps += steps;
+        total_trace_steps += m.steps;
+        if m.peak_live_nodes > max_peak_nodes {
+            max_peak_nodes = m.peak_live_nodes;
+        }
         traces.push(TraceEntry {
             input_tokens,
             output: out,
-            steps,
+            steps: m.steps,
+            peak_live_nodes: m.peak_live_nodes,
         });
     }
 
@@ -218,5 +231,6 @@ pub fn run_execution_profile(
         traces,
         static_steps,
         total_trace_steps,
+        max_peak_nodes,
     })
 }

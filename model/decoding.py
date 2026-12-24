@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import torch
 import torch.nn.functional as F
@@ -36,6 +36,7 @@ def type_masked_beam_search(
     max_expr_depth: int = 6,
     max_type_depth: int = 1,
     length_penalty: float = 0.0,
+    target_cost: Optional[Tuple[float, float]] = None,
 ) -> List[Tuple[List[int], float]]:
     """Decode `beam_size` 100%-type-valid candidate AST token lists from a single latent `z`.
 
@@ -61,8 +62,14 @@ def type_masked_beam_search(
     t_pad = type_tokens_raw[:max_t] + [ID_PAD] * max(0, max_t - len(type_tokens_raw))
     type_tensor = torch.tensor([t_pad], dtype=torch.long, device=device)
 
+    cost_t = None
+    if decoder.cfg.cost_conditioned:
+        if target_cost is None:
+            target_cost = (0.0, 0.0)
+        cost_t = torch.tensor([[target_cost[0], target_cost[1]]], dtype=z.dtype, device=device)
+
     # Precompute cross-attention memory once for `z`
-    memory_1, mem_pad_1 = decoder.build_memory(z, type_tensor)
+    memory_1, mem_pad_1 = decoder.build_memory(z, type_tensor, target_cost=cost_t)
 
     init_masker = TypeMaskDecoder(
         target_type, max_expr_depth=max_expr_depth, max_type_depth=max_type_depth

@@ -1,6 +1,6 @@
 use clap::{Parser, ValueEnum};
 use data_gen::{
-    generate_dataset, write_jsonl, write_parquet, GenConfig, PipelineConfig, RuleSet,
+    generate_dataset, generate_dataset_to_parquet, write_jsonl, GenConfig, PipelineConfig, RuleSet,
 };
 use std::path::PathBuf;
 use std::time::Instant;
@@ -47,6 +47,14 @@ struct Args {
     #[arg(long, default_value_t = 6)]
     max_depth: usize,
 
+    /// Minimum AST node size.
+    #[arg(long, default_value_t = 5)]
+    min_size: usize,
+
+    /// Maximum AST node size.
+    #[arg(long, default_value_t = 40)]
+    max_size: usize,
+
     /// Maximum prefix token length.
     #[arg(long, default_value_t = 72)]
     max_tokens: usize,
@@ -55,9 +63,17 @@ struct Args {
     #[arg(long, default_value_t = 8)]
     probes: usize,
 
-    /// E-graph rewrite rule set (`core` for training, `extended` for held-out benchmarks).
+    /// E-graph rewrite rule set (`core` or `extended`).
     #[arg(long, value_enum, default_value_t = CliRuleSet::Core)]
     rules: CliRuleSet,
+
+    /// Optional fast stochastic contraction proposals per anchor to discover targets beyond `egg`.
+    #[arg(long, default_value_t = 0)]
+    boost_proposals: usize,
+
+    /// Optional fixed split label override (e.g. `test` for OOD benchmarks).
+    #[arg(long)]
+    force_split: Option<String>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -70,9 +86,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             CliRuleSet::Core => RuleSet::Core,
             CliRuleSet::Extended => RuleSet::Extended,
         },
+        boost_proposals: args.boost_proposals,
+        force_split: args.force_split,
         synth: GenConfig {
             min_depth: args.min_depth,
             max_depth: args.max_depth,
+            min_size: args.min_size,
+            max_size: args.max_size,
             max_tokens: args.max_tokens,
             ..GenConfig::default()
         },
@@ -80,15 +100,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let t0 = Instant::now();
-    let (records, stats) = generate_dataset(&cfg);
-    let gen_secs = t0.elapsed().as_secs_f64();
-
-    let t1 = Instant::now();
-    match args.format {
-        OutputFormat::Parquet => write_parquet(&args.output, &records)?,
-        OutputFormat::Jsonl => write_jsonl(&args.output, &records)?,
-    }
-    let write_secs = t1.elapsed().as_secs_f64();
+    let stats = match args.format {
+        OutputFormat::Parquet => generate_dataset_to_parquet(&cfg, &args.output)?,
+        OutputFormat::Jsonl => {
+            let (records, s) = generate_dataset(&cfg);
+            write_jsonl(&args.output, &records)?;
+            s
+        }
+    };
+    let total_secs = t0.elapsed().as_secs_f64();
 
     let pct_improved = if stats.generated > 0 {
         100.0 * (stats.improved_by_egg as f64) / (stats.generated as f64)
@@ -97,21 +117,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     println!(
-        "Generated {} records in {:.2}s ({:.0} rec/s) -> {} ({:.2}s write)",
+        "Generated {} records in {:.2}s ({:.0} rec/s) -> {}",
         stats.generated,
-        gen_secs,
-        stats.generated as f64 / gen_secs.max(1e-6),
+        total_secs,
+        stats.generated as f64 / total_secs.max(1e-6),
         args.output.display(),
-        write_secs
     );
     println!(
-        "Splits: train={}, val={}, test={} | egg improved {:.1}% ({}/{})",
+        "Splits: train={}, val={}, test={} | improved {:.1}% ({}/{}) | boosted beyond egg: {}",
         stats.train_count,
         stats.val_count,
         stats.test_count,
         pct_improved,
         stats.improved_by_egg,
-        stats.generated
+        stats.generated,
+        stats.boosted_beyond_egg,
     );
     Ok(())
 }

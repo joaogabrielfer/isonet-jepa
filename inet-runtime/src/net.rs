@@ -175,6 +175,7 @@ pub struct Net {
     free_list: Vec<NodeId>,
     pub(crate) active_pairs: VecDeque<(NodeId, NodeId)>,
     live_nodes: usize,
+    peak_live_nodes: usize,
 }
 
 impl Default for Net {
@@ -199,6 +200,7 @@ impl Net {
             free_list: Vec::new(),
             active_pairs: VecDeque::new(),
             live_nodes: 0,
+            peak_live_nodes: 0,
         }
     }
 
@@ -207,10 +209,18 @@ impl Net {
         self.live_nodes
     }
 
+    /// Peak number of simultaneously live non-root agents observed (exact space cost).
+    pub fn peak_live_node_count(&self) -> usize {
+        self.peak_live_nodes
+    }
+
     /// Allocate a fresh node with the given agent.
     pub fn alloc(&mut self, agent: Agent) -> NodeId {
         let sentinel = Port::new(usize::MAX, 0);
         self.live_nodes += 1;
+        if self.live_nodes > self.peak_live_nodes {
+            self.peak_live_nodes = self.live_nodes;
+        }
         if let Some(id) = self.free_list.pop() {
             self.nodes[id] = Node {
                 agent,

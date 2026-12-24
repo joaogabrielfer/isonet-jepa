@@ -1,4 +1,4 @@
-"""Fast in-memory Parquet dataset loader for isonet-jepa training & evaluation."""
+"""Memory-efficient uint8 Parquet dataset loader supporting 1M+ tuples in ~450 MB RAM."""
 
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ from torch.utils.data import Dataset
 from model.vocab import ID_BOS, ID_EOS, ID_PAD
 
 
-def _pad_sequences(seqs: List[List[int]], max_len: int, add_bos_eos: bool = True) -> np.ndarray:
-    arr = np.full((len(seqs), max_len), ID_PAD, dtype=np.int64)
+def _pad_sequences_u8(seqs: List[List[int]], max_len: int, add_bos_eos: bool = True) -> np.ndarray:
+    arr = np.full((len(seqs), max_len), ID_PAD, dtype=np.uint8)
     for i, s in enumerate(seqs):
         if add_bos_eos:
             n = min(len(s), max_len - 2)
@@ -30,7 +30,11 @@ def _pad_sequences(seqs: List[List[int]], max_len: int, add_bos_eos: bool = True
 
 
 class ASTJepaDataset(Dataset):
-    """Pre-collated PyTorch Dataset loaded from `data-gen`'s Parquet output."""
+    """Pre-collated uint8 PyTorch Dataset loaded from `data-gen`'s Parquet output.
+
+    Stores token sequences as `torch.uint8` (8x smaller than int64) so 1,000,000 tuples
+    fit comfortably in ~500 MB RAM while casting to `long()` on GPU per batch.
+    """
 
     def __init__(
         self,
@@ -41,15 +45,16 @@ class ASTJepaDataset(Dataset):
         max_input_len: int = 32,
         max_probes: int = 8,
         limit: Optional[int] = None,
+        keep_raw: bool = False,
     ):
         table = pq.read_table(str(parquet_path))
         splits = table["split"].to_pylist()
-
         indices = [i for i, s in enumerate(splits) if split is None or s == split]
         if limit is not None:
             indices = indices[:limit]
 
         sub = table.take(indices)
+        del table
         n = len(indices)
         self.n = n
         self.max_ast_len = max_ast_len
@@ -58,27 +63,31 @@ class ASTJepaDataset(Dataset):
         self.max_probes = max_probes
 
         self.ids = np.asarray(sub["id"].to_pylist(), dtype=np.int64)
-        self.type_tokens_raw: List[List[int]] = sub["type_tokens"].to_pylist()
-        self.anchor_tokens_raw: List[List[int]] = sub["anchor_tokens"].to_pylist()
-        self.equiv_tokens_raw: List[List[int]] = sub["equiv_tokens"].to_pylist()
-        self.best_tokens_raw: List[List[int]] = sub["best_tokens"].to_pylist()
-        self.neg_tokens_raw: List[List[int]] = sub["neg_tokens"].to_pylist()
+        type_raw: List[List[int]] = sub["type_tokens"].to_pylist()
+        anchor_raw: List[List[int]] = sub["anchor_tokens"].to_pylist()
+        equiv_raw: List[List[int]] = sub["equiv_tokens"].to_pylist()
+        best_raw: List[List[int]] = sub["best_tokens"].to_pylist()
+        neg_raw: List[List[int]] = sub["neg_tokens"].to_pylist()
 
-        self.type_tokens = torch.from_numpy(
-            _pad_sequences(self.type_tokens_raw, max_type_len, add_bos_eos=False)
-        )
-        self.anchor_tokens = torch.from_numpy(
-            _pad_sequences(self.anchor_tokens_raw, max_ast_len, add_bos_eos=True)
-        )
-        self.equiv_tokens = torch.from_numpy(
-            _pad_sequences(self.equiv_tokens_raw, max_ast_len, add_bos_eos=True)
-        )
-        self.best_tokens = torch.from_numpy(
-            _pad_sequences(self.best_tokens_raw, max_ast_len, add_bos_eos=True)
-        )
-        self.neg_tokens = torch.from_numpy(
-            _pad_sequences(self.neg_tokens_raw, max_ast_len, add_bos_eos=True)
-        )
+        # Keep raw Python lists only when requested (e.g., eval/test splits) to save RAM on 1M train
+        if keep_raw or n <= 50_000:
+            self.type_tokens_raw = type_raw
+            self.anchor_tokens_raw = anchor_raw
+            self.equiv_tokens_raw = equiv_raw
+            self.best_tokens_raw = best_raw
+            self.neg_tokens_raw = neg_raw
+        else:
+            self.type_tokens_raw = []
+            self.anchor_tokens_raw = []
+            self.equiv_tokens_raw = []
+            self.best_tokens_raw = []
+            self.neg_tokens_raw = []
+
+        self.type_tokens = torch.from_numpy(_pad_sequences_u8(type_raw, max_type_len, add_bos_eos=False))
+        self.anchor_tokens = torch.from_numpy(_pad_sequences_u8(anchor_raw, max_ast_len, add_bos_eos=True))
+        self.equiv_tokens = torch.from_numpy(_pad_sequences_u8(equiv_raw, max_ast_len, add_bos_eos=True))
+        self.best_tokens = torch.from_numpy(_pad_sequences_u8(best_raw, max_ast_len, add_bos_eos=True))
+        self.neg_tokens = torch.from_numpy(_pad_sequences_u8(neg_raw, max_ast_len, add_bos_eos=True))
 
         self.anchor_steps = torch.tensor(sub["anchor_trace_steps"].to_pylist(), dtype=torch.float32)
         self.equiv_steps = torch.tensor(sub["equiv_trace_steps"].to_pylist(), dtype=torch.float32)
@@ -88,15 +97,29 @@ class ASTJepaDataset(Dataset):
         self.anchor_size = torch.tensor(sub["anchor_size"].to_pylist(), dtype=torch.float32)
         self.equiv_size = torch.tensor(sub["equiv_size"].to_pylist(), dtype=torch.float32)
         self.best_size = torch.tensor(sub["best_size"].to_pylist(), dtype=torch.float32)
+        self.neg_size = torch.tensor(sub["neg_size"].to_pylist(), dtype=torch.float32)
 
-        # Execution traces: pad to [N, max_probes, max_input_len] and [N, max_probes]
+        # Space metrics (peak live Interaction Net nodes); fallback gracefully for v1 Parquet files
+        col_names = set(sub.column_names)
+        if "anchor_peak_nodes" in col_names:
+            self.anchor_peak_nodes = torch.tensor(sub["anchor_peak_nodes"].to_pylist(), dtype=torch.float32)
+            self.equiv_peak_nodes = torch.tensor(sub["equiv_peak_nodes"].to_pylist(), dtype=torch.float32)
+            self.best_peak_nodes = torch.tensor(sub["best_peak_nodes"].to_pylist(), dtype=torch.float32)
+            self.neg_peak_nodes = torch.tensor(sub["neg_peak_nodes"].to_pylist(), dtype=torch.float32)
+        else:
+            self.anchor_peak_nodes = self.anchor_size.clone()
+            self.equiv_peak_nodes = self.equiv_size.clone()
+            self.best_peak_nodes = self.best_size.clone()
+            self.neg_peak_nodes = self.neg_size.clone()
+
+        # Execution traces stored compactly as uint8 inputs + int32 outputs
         raw_inputs: List[List[List[int]]] = sub["trace_input_tokens"].to_pylist()
         raw_outputs: List[List[int]] = sub["trace_outputs"].to_pylist()
         out_is_bool: List[bool] = sub["trace_output_is_bool"].to_pylist()
 
-        trace_in = np.full((n, max_probes, max_input_len), ID_PAD, dtype=np.int64)
-        trace_out = np.zeros((n, max_probes), dtype=np.int64)
-        trace_len = np.zeros(n, dtype=np.int64)
+        trace_in = np.full((n, max_probes, max_input_len), ID_PAD, dtype=np.uint8)
+        trace_out = np.zeros((n, max_probes), dtype=np.int32)
+        trace_len = np.zeros(n, dtype=np.uint8)
 
         for i in range(n):
             probes = raw_inputs[i]
@@ -121,20 +144,23 @@ class ASTJepaDataset(Dataset):
         return self.n
 
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
-        # Sample one random probe per access for L_exec diversity across epochs
         k = int(self.trace_num_probes[idx].item())
         p = int(torch.randint(0, k, (1,)).item()) if k > 1 else 0
         return {
-            "type_tokens": self.type_tokens[idx],
-            "anchor": self.anchor_tokens[idx],
-            "equiv": self.equiv_tokens[idx],
-            "best": self.best_tokens[idx],
-            "neg": self.neg_tokens[idx],
+            "type_tokens": self.type_tokens[idx].long(),
+            "anchor": self.anchor_tokens[idx].long(),
+            "equiv": self.equiv_tokens[idx].long(),
+            "best": self.best_tokens[idx].long(),
+            "neg": self.neg_tokens[idx].long(),
             "anchor_steps": self.anchor_steps[idx],
             "equiv_steps": self.equiv_steps[idx],
             "best_steps": self.best_steps[idx],
             "neg_steps": self.neg_steps[idx],
-            "trace_in": self.trace_inputs[idx, p],
-            "trace_out": self.trace_outputs[idx, p],
+            "anchor_peak_nodes": self.anchor_peak_nodes[idx],
+            "equiv_peak_nodes": self.equiv_peak_nodes[idx],
+            "best_peak_nodes": self.best_peak_nodes[idx],
+            "neg_peak_nodes": self.neg_peak_nodes[idx],
+            "trace_in": self.trace_inputs[idx, p].long(),
+            "trace_out": self.trace_outputs[idx, p].long(),
             "trace_is_bool": self.trace_is_bool[idx],
         }

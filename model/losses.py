@@ -36,7 +36,8 @@ def isotropic_reg_loss(z: torch.Tensor, eps: float = 1e-4) -> torch.Tensor:
     zc = z - mean.unsqueeze(0)
     var = (zc ** 2).sum(dim=0) / max(B - 1, 1)
     std = torch.sqrt(var + eps)
-    var_loss = (F.relu(1.0 - std) ** 2).mean() + 0.5 * ((std - 1.0) ** 2).mean()
+    # Tight two-sided pinning to unit std prevents both collapse and v1's std=1.6 drift
+    var_loss = (F.relu(1.0 - std) ** 2).mean() + 2.0 * ((std - 1.0) ** 2).mean()
 
     cov = (zc.T @ zc) / max(B - 1, 1)
     off_diag = cov - torch.diag(torch.diag(cov))

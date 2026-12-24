@@ -25,10 +25,16 @@ pub enum ReduceError {
     NonValueRoot { agent: Agent },
 }
 
-/// Reduce `net` to normal form, counting exact interaction steps.
-///
-/// Each active-pair rewrite consumes 1 step and 1 unit of `fuel`.
-pub fn reduce(net: &mut Net, fuel: usize) -> Result<(NetValue, usize), ReduceError> {
+/// Full execution metrics from Interaction Net reduction (value, time steps, peak space).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ReduceMetrics {
+    pub value: NetValue,
+    pub steps: usize,
+    pub peak_live_nodes: usize,
+}
+
+/// Reduce `net` to normal form, counting exact interaction steps and peak live nodes.
+pub fn reduce_with_metrics(net: &mut Net, fuel: usize) -> Result<ReduceMetrics, ReduceError> {
     let mut steps = 0;
 
     while let Some((a, b)) = net.active_pairs.pop_front() {
@@ -44,14 +50,26 @@ pub fn reduce(net: &mut Net, fuel: usize) -> Result<(NetValue, usize), ReduceErr
 
     let root_port = net.root_target();
     let root_agent = net.agent(root_port.node);
-    let val = match root_agent {
+    let value = match root_agent {
         Agent::IntVal(n) => NetValue::Int(n),
         Agent::BoolVal(b) => NetValue::Bool(b),
         Agent::Lam { .. } => NetValue::Lam,
         other => return Err(ReduceError::NonValueRoot { agent: other }),
     };
 
-    Ok((val, steps))
+    Ok(ReduceMetrics {
+        value,
+        steps,
+        peak_live_nodes: net.peak_live_node_count(),
+    })
+}
+
+/// Reduce `net` to normal form, counting exact interaction steps.
+///
+/// Each active-pair rewrite consumes 1 step and 1 unit of `fuel`.
+pub fn reduce(net: &mut Net, fuel: usize) -> Result<(NetValue, usize), ReduceError> {
+    let m = reduce_with_metrics(net, fuel)?;
+    Ok((m.value, m.steps))
 }
 
 /// Lower and reduce a closed expression, returning `(value, interaction_steps)`.
@@ -60,17 +78,33 @@ pub fn eval_inet(expr: &Expr, fuel: usize) -> Result<(NetValue, usize), ReduceEr
     reduce(&mut net, fuel)
 }
 
+/// Lower and reduce a closed expression, returning full time + space metrics.
+pub fn eval_inet_metrics(expr: &Expr, fuel: usize) -> Result<ReduceMetrics, ReduceError> {
+    let mut net = lower_to_inet(expr);
+    reduce_with_metrics(&mut net, fuel)
+}
+
 /// Apply `expr` to `args`, lower to an Interaction Net, and reduce to normal form.
 pub fn eval_inet_applied(
     expr: &Expr,
     args: &[Expr],
     fuel: usize,
 ) -> Result<(NetValue, usize), ReduceError> {
+    let m = eval_inet_applied_metrics(expr, args, fuel)?;
+    Ok((m.value, m.steps))
+}
+
+/// Apply `expr` to `args`, lower to an Interaction Net, and return full time + space metrics.
+pub fn eval_inet_applied_metrics(
+    expr: &Expr,
+    args: &[Expr],
+    fuel: usize,
+) -> Result<ReduceMetrics, ReduceError> {
     let mut full = expr.clone();
     for arg in args {
         full = Expr::app(full, arg.clone());
     }
-    eval_inet(&full, fuel)
+    eval_inet_metrics(&full, fuel)
 }
 
 fn interact(net: &mut Net, a: NodeId, b: NodeId) -> Result<(), ReduceError> {

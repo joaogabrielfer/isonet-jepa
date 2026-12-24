@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 pub struct BaselineResult {
     pub orig_steps: usize,
     pub best_steps: usize,
+    pub orig_peak_nodes: usize,
+    pub best_peak_nodes: usize,
     pub best_expr_tokens: Vec<u8>,
     pub improved: bool,
     pub proposals_evaluated: usize,
@@ -34,14 +36,20 @@ pub fn egg_superoptimize(
 
     let mut best_expr = orig.clone();
     let mut best_steps = orig_prof.total_trace_steps;
+    let mut best_peak = orig_prof.max_peak_nodes;
 
     if res.best_expr != *orig {
         if let Ok(FuzzOutcome::Equivalent {
-            cand_total_steps, ..
+            cand_total_steps,
+            cand_peak_nodes,
+            ..
         }) = fuzz_equiv(orig, &res.best_expr, num_probes, fuel)
         {
-            if cand_total_steps < best_steps {
+            if cand_total_steps < best_steps
+                || (cand_total_steps == best_steps && cand_peak_nodes < best_peak)
+            {
                 best_steps = cand_total_steps;
+                best_peak = cand_peak_nodes;
                 best_expr = res.best_expr;
             }
         }
@@ -51,6 +59,8 @@ pub fn egg_superoptimize(
     Some(BaselineResult {
         orig_steps: orig_prof.total_trace_steps,
         best_steps,
+        orig_peak_nodes: orig_prof.max_peak_nodes,
+        best_peak_nodes: best_peak,
         best_expr_tokens,
         improved: best_steps < orig_prof.total_trace_steps,
         proposals_evaluated: res.egraph_nodes,
@@ -81,6 +91,7 @@ pub fn mcmc_superoptimize(
 
     let mut best_equiv = orig.clone();
     let mut best_steps = orig_prof.total_trace_steps;
+    let mut best_peak = orig_prof.max_peak_nodes;
 
     let beta = 0.25_f64;
     let mismatch_weight = 50.0_f64;
@@ -110,12 +121,16 @@ pub fn mcmc_superoptimize(
 
         let cand_energy = (mismatches as f64) * mismatch_weight + (prof.total_trace_steps as f64);
 
-        if mismatches == 0 && prof.total_trace_steps < best_steps {
+        if mismatches == 0
+            && (prof.total_trace_steps < best_steps
+                || (prof.total_trace_steps == best_steps && prof.max_peak_nodes < best_peak))
+        {
             // Double-check against a broader fuzz suite before accepting as best equivalent.
             if let Ok(FuzzOutcome::Equivalent { .. }) =
                 fuzz_equiv(orig, &cand, num_probes.max(24), fuel)
             {
                 best_steps = prof.total_trace_steps;
+                best_peak = prof.max_peak_nodes;
                 best_equiv = cand.clone();
             }
         }
@@ -137,6 +152,8 @@ pub fn mcmc_superoptimize(
     Some(BaselineResult {
         orig_steps: orig_prof.total_trace_steps,
         best_steps,
+        orig_peak_nodes: orig_prof.max_peak_nodes,
+        best_peak_nodes: best_peak,
         best_expr_tokens,
         improved: best_steps < orig_prof.total_trace_steps,
         proposals_evaluated: budget_proposals,

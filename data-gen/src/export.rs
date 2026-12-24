@@ -59,43 +59,67 @@ fn parquet_schema() -> Arc<Schema> {
         Field::new("anchor_depth", DataType::UInt32, false),
         Field::new("anchor_static_steps", DataType::UInt32, false),
         Field::new("anchor_trace_steps", DataType::UInt32, false),
+        Field::new("anchor_peak_nodes", DataType::UInt32, false),
         Field::new("equiv_tokens", u8_list_type.clone(), false),
         Field::new("equiv_size", DataType::UInt32, false),
         Field::new("equiv_trace_steps", DataType::UInt32, false),
+        Field::new("equiv_peak_nodes", DataType::UInt32, false),
         Field::new("best_tokens", u8_list_type.clone(), false),
         Field::new("best_size", DataType::UInt32, false),
         Field::new("best_trace_steps", DataType::UInt32, false),
+        Field::new("best_peak_nodes", DataType::UInt32, false),
         Field::new("neg_tokens", u8_list_type, false),
         Field::new("neg_size", DataType::UInt32, false),
         Field::new("neg_trace_steps", DataType::UInt32, false),
+        Field::new("neg_peak_nodes", DataType::UInt32, false),
         Field::new("trace_input_tokens", u8_list_list_type, false),
         Field::new("trace_output_is_bool", DataType::Boolean, false),
         Field::new("trace_outputs", DataType::List(i32_item), false),
     ]))
 }
 
+/// Streaming Snappy Parquet writer so 1M+ records never exceed ~150 MB RAM.
+pub struct ParquetStreamWriter {
+    schema: Arc<Schema>,
+    writer: ArrowWriter<File>,
+}
+
+impl ParquetStreamWriter {
+    pub fn try_new(path: &Path) -> Result<Self, ExportError> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let schema = parquet_schema();
+        let file = File::create(path)?;
+        let props = WriterProperties::builder()
+            .set_compression(Compression::SNAPPY)
+            .build();
+        let writer = ArrowWriter::try_new(file, schema.clone(), Some(props))?;
+        Ok(Self { schema, writer })
+    }
+
+    pub fn write_records(&mut self, records: &[DataRecord]) -> Result<(), ExportError> {
+        const BATCH_SIZE: usize = 16_384;
+        for chunk in records.chunks(BATCH_SIZE) {
+            let batch = build_record_batch(self.schema.clone(), chunk)?;
+            self.writer.write(&batch)?;
+        }
+        Ok(())
+    }
+
+    pub fn close(self) -> Result<(), ExportError> {
+        self.writer.close()?;
+        Ok(())
+    }
+}
+
 /// Export records as Snappy-compressed Apache Parquet (`.parquet`).
 pub fn write_parquet(path: &Path, records: &[DataRecord]) -> Result<(), ExportError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)?;
-        }
-    }
-    let schema = parquet_schema();
-    let file = File::create(path)?;
-    let props = WriterProperties::builder()
-        .set_compression(Compression::SNAPPY)
-        .build();
-    let mut writer = ArrowWriter::try_new(file, schema.clone(), Some(props))?;
-
-    const BATCH_SIZE: usize = 16_384;
-    for chunk in records.chunks(BATCH_SIZE) {
-        let batch = build_record_batch(schema.clone(), chunk)?;
-        writer.write(&batch)?;
-    }
-
-    writer.close()?;
-    Ok(())
+    let mut writer = ParquetStreamWriter::try_new(path)?;
+    writer.write_records(records)?;
+    writer.close()
 }
 
 fn build_record_batch(
@@ -112,15 +136,19 @@ fn build_record_batch(
     let mut anchor_depth = UInt32Builder::with_capacity(n);
     let mut anchor_static_steps = UInt32Builder::with_capacity(n);
     let mut anchor_trace_steps = UInt32Builder::with_capacity(n);
+    let mut anchor_peak_nodes = UInt32Builder::with_capacity(n);
     let mut equiv_tokens = ListBuilder::new(UInt8Builder::new());
     let mut equiv_size = UInt32Builder::with_capacity(n);
     let mut equiv_trace_steps = UInt32Builder::with_capacity(n);
+    let mut equiv_peak_nodes = UInt32Builder::with_capacity(n);
     let mut best_tokens = ListBuilder::new(UInt8Builder::new());
     let mut best_size = UInt32Builder::with_capacity(n);
     let mut best_trace_steps = UInt32Builder::with_capacity(n);
+    let mut best_peak_nodes = UInt32Builder::with_capacity(n);
     let mut neg_tokens = ListBuilder::new(UInt8Builder::new());
     let mut neg_size = UInt32Builder::with_capacity(n);
     let mut neg_trace_steps = UInt32Builder::with_capacity(n);
+    let mut neg_peak_nodes = UInt32Builder::with_capacity(n);
     let mut trace_input_tokens = ListBuilder::new(ListBuilder::new(UInt8Builder::new()));
     let mut trace_output_is_bool = BooleanBuilder::with_capacity(n);
     let mut trace_outputs = ListBuilder::new(Int32Builder::new());
@@ -136,18 +164,22 @@ fn build_record_batch(
         anchor_depth.append_value(r.anchor_depth);
         anchor_static_steps.append_value(r.anchor_static_steps);
         anchor_trace_steps.append_value(r.anchor_trace_steps);
+        anchor_peak_nodes.append_value(r.anchor_peak_nodes);
 
         append_u8_slice(&mut equiv_tokens, &r.equiv_tokens);
         equiv_size.append_value(r.equiv_size);
         equiv_trace_steps.append_value(r.equiv_trace_steps);
+        equiv_peak_nodes.append_value(r.equiv_peak_nodes);
 
         append_u8_slice(&mut best_tokens, &r.best_tokens);
         best_size.append_value(r.best_size);
         best_trace_steps.append_value(r.best_trace_steps);
+        best_peak_nodes.append_value(r.best_peak_nodes);
 
         append_u8_slice(&mut neg_tokens, &r.neg_tokens);
         neg_size.append_value(r.neg_size);
         neg_trace_steps.append_value(r.neg_trace_steps);
+        neg_peak_nodes.append_value(r.neg_peak_nodes);
 
         for probe_toks in &r.trace_input_tokens {
             append_u8_slice(trace_input_tokens.values(), probe_toks);
@@ -172,15 +204,19 @@ fn build_record_batch(
         Arc::new(anchor_depth.finish()),
         Arc::new(anchor_static_steps.finish()),
         Arc::new(anchor_trace_steps.finish()),
+        Arc::new(anchor_peak_nodes.finish()),
         Arc::new(equiv_tokens.finish()),
         Arc::new(equiv_size.finish()),
         Arc::new(equiv_trace_steps.finish()),
+        Arc::new(equiv_peak_nodes.finish()),
         Arc::new(best_tokens.finish()),
         Arc::new(best_size.finish()),
         Arc::new(best_trace_steps.finish()),
+        Arc::new(best_peak_nodes.finish()),
         Arc::new(neg_tokens.finish()),
         Arc::new(neg_size.finish()),
         Arc::new(neg_trace_steps.finish()),
+        Arc::new(neg_peak_nodes.finish()),
         Arc::new(trace_input_tokens.finish()),
         Arc::new(trace_output_is_bool.finish()),
         Arc::new(trace_outputs.finish()),

@@ -86,6 +86,8 @@ class VerifierClient:
             "smt_status": smt_status,
             "orig_steps": resp.get("orig_steps"),
             "cand_steps": resp.get("cand_steps"),
+            "orig_peak_nodes": resp.get("orig_peak_nodes"),
+            "cand_peak_nodes": resp.get("cand_peak_nodes"),
             "orig_pretty": resp.get("orig_pretty", ""),
             "cand_pretty": resp.get("cand_pretty", ""),
         }

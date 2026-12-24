@@ -82,6 +82,8 @@ enum Response {
         fuzz_equiv: bool,
         orig_steps: Option<usize>,
         cand_steps: Option<usize>,
+        orig_peak_nodes: Option<usize>,
+        cand_peak_nodes: Option<usize>,
         smt2: Option<String>,
         smt_outcome: Option<SmtOutcome>,
         orig_pretty: String,
@@ -90,6 +92,7 @@ enum Response {
     CostOk {
         static_steps: usize,
         total_trace_steps: usize,
+        peak_nodes: usize,
         size: usize,
         depth: usize,
         pretty: String,
@@ -131,6 +134,8 @@ fn handle_request(req: Request) -> Response {
                     fuzz_equiv: false,
                     orig_steps: None,
                     cand_steps: None,
+                    orig_peak_nodes: None,
+                    cand_peak_nodes: None,
                     smt2: None,
                     smt_outcome: None,
                     orig_pretty: orig.to_string(),
@@ -139,6 +144,8 @@ fn handle_request(req: Request) -> Response {
                 FuzzOutcome::Equivalent {
                     orig_total_steps,
                     cand_total_steps,
+                    orig_peak_nodes,
+                    cand_peak_nodes,
                     ..
                 } => {
                     let smt2 = if emit_smt2 {
@@ -155,6 +162,8 @@ fn handle_request(req: Request) -> Response {
                         fuzz_equiv: true,
                         orig_steps: Some(orig_total_steps),
                         cand_steps: Some(cand_total_steps),
+                        orig_peak_nodes: Some(orig_peak_nodes),
+                        cand_peak_nodes: Some(cand_peak_nodes),
                         smt2,
                         smt_outcome,
                         orig_pretty: orig.to_string(),
@@ -181,6 +190,7 @@ fn handle_request(req: Request) -> Response {
                 Ok(prof) => Response::CostOk {
                     static_steps: prof.static_steps,
                     total_trace_steps: prof.total_trace_steps,
+                    peak_nodes: prof.max_peak_nodes,
                     size: expr.size(),
                     depth: expr.depth(),
                     pretty: expr.to_string(),

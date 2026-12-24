@@ -21,6 +21,8 @@ pub enum FuzzOutcome {
         num_probes: usize,
         orig_total_steps: usize,
         cand_total_steps: usize,
+        orig_peak_nodes: usize,
+        cand_peak_nodes: usize,
     },
     Counterexample {
         probe_index: usize,
@@ -137,5 +139,7 @@ pub fn fuzz_equiv(
         num_probes: probes.len(),
         orig_total_steps: p_orig.total_trace_steps,
         cand_total_steps: p_cand.total_trace_steps,
+        orig_peak_nodes: p_orig.max_peak_nodes,
+        cand_peak_nodes: p_cand.max_peak_nodes,
     })
 }
