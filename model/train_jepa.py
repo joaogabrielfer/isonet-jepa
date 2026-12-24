@@ -1,44 +1,82 @@
-"""Phase 3 (Stage 1): Train the Semantic AST-JEPA backbone (E_theta + P_phi + E_out)."""
+"""Phase 3 (Stage 1): Fast GPU training of the Semantic AST-JEPA backbone (E_theta + P_phi + E_out)."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
 import time
 from pathlib import Path
 from typing import Dict
 
 import torch
-from torch.utils.data import DataLoader
 
 from model.architecture import ASTJepaBackbone, ModelConfig, count_parameters
 from model.dataset import ASTJepaDataset
 from model.losses import LossWeights, compute_lejepa_loss
+from model.vocab import ID_PAD
+
+
+def _trim_pad(tokens: torch.Tensor) -> torch.Tensor:
+    """Trim trailing all-PAD columns from a `[B, L]` batch to cut O(L^2) attention cost."""
+    non_pad = (tokens != ID_PAD).any(dim=0)
+    if not non_pad.any():
+        return tokens[:, :2]
+    last_col = int(non_pad.nonzero(as_tuple=False)[-1].item()) + 1
+    return tokens[:, : max(last_col, 2)]
 
 
 def run_epoch(
     model: ASTJepaBackbone,
-    loader: DataLoader,
+    ds: ASTJepaDataset,
+    batch_size: int,
     weights: LossWeights,
     device: torch.device,
     optimizer: torch.optim.Optimizer | None = None,
-    scaler: torch.amp.GradScaler | None = None,
     use_amp: bool = True,
 ) -> Dict[str, float]:
     training = optimizer is not None
     model.train(training)
 
+    n = len(ds)
+    perm = torch.randperm(n) if training else torch.arange(n)
+    amp_dtype = (
+        torch.bfloat16
+        if device.type == "cuda" and torch.cuda.is_bf16_supported()
+        else torch.float16
+    )
+
     sums: Dict[str, float] = {}
     steps = 0
 
-    for batch in loader:
-        anchor = batch["anchor"].to(device, non_blocking=True)
-        equiv = batch["equiv"].to(device, non_blocking=True)
-        best = batch["best"].to(device, non_blocking=True)
-        neg = batch["neg"].to(device, non_blocking=True)
-        trace_in = batch["trace_in"].to(device, non_blocking=True)
-        trace_out = batch["trace_out"].to(device, non_blocking=True)
-        trace_is_bool = batch["trace_is_bool"].to(device, non_blocking=True)
+    for start in range(0, n, batch_size):
+        idx = perm[start : start + batch_size]
+        if training and len(idx) < batch_size:
+            continue
+
+        B = len(idx)
+        anchor = ds.anchor_tokens[idx].to(device, non_blocking=True)
+        equiv = ds.equiv_tokens[idx].to(device, non_blocking=True)
+        best = ds.best_tokens[idx].to(device, non_blocking=True)
+        neg = ds.neg_tokens[idx].to(device, non_blocking=True)
+
+        # Sample 2 random probes per program for dense execution-semantics supervision
+        num_p = ds.trace_num_probes[idx]
+        p1 = (torch.rand(B) * num_p.float()).long().clamp(max=ds.max_probes - 1)
+        p2 = (torch.rand(B) * num_p.float()).long().clamp(max=ds.max_probes - 1)
+        t_in = torch.cat(
+            [ds.trace_inputs[idx, p1], ds.trace_inputs[idx, p2]], dim=0
+        ).to(device, non_blocking=True)
+        t_out = torch.cat(
+            [ds.trace_outputs[idx, p1], ds.trace_outputs[idx, p2]], dim=0
+        ).to(device, non_blocking=True)
+        t_bool = torch.cat([ds.trace_is_bool[idx], ds.trace_is_bool[idx]], dim=0).to(
+            device, non_blocking=True
+        )
+
+        # Single fused encoder call across [anchor, equiv, best, neg] trimmed to batch max length
+        ast_cat = _trim_pad(torch.cat([anchor, equiv, best, neg], dim=0))
+        t_in = _trim_pad(t_in)
 
         if training:
             optimizer.zero_grad(set_to_none=True)
@@ -46,23 +84,21 @@ def run_epoch(
         with torch.set_grad_enabled(training):
             with torch.amp.autocast(
                 device_type=device.type,
-                dtype=torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float16,
+                dtype=amp_dtype,
                 enabled=use_amp and device.type == "cuda",
             ):
-                z_a = model.encode(anchor)
-                z_eq = model.encode(equiv)
-                z_best = model.encode(best)
-                z_neg = model.encode(neg)
-                z_in = model.encode(trace_in)
-                z_out = model.out_encoder(trace_out, trace_is_bool)
+                z_cat = model.encode(ast_cat)
+                z_a, z_eq, z_best, z_neg = z_cat.split(B, dim=0)
+
+                z_in = model.encode(t_in)
+                z_out = model.out_encoder(t_out, t_bool)
 
                 zeros = torch.zeros_like(z_a)
                 pred_a_to_eq = model.predictor(z_a, zeros, mode=0)
                 pred_eq_to_a = model.predictor(z_eq, zeros, mode=0)
-                pred_a_to_best = model.predictor(z_a, zeros, mode=0)
-                pred_exec = model.predictor(z_a, z_in, mode=1)
+                pred_a_to_best = pred_a_to_eq  # shared predictor target in basin
+                pred_exec = model.predictor(torch.cat([z_a, z_a], dim=0), z_in, mode=1)
 
-                # Compute losses in fp32 for covariance stability
                 loss, metrics = compute_lejepa_loss(
                     z_a.float(),
                     z_eq.float(),
@@ -77,16 +113,9 @@ def run_epoch(
                 )
 
             if training:
-                if scaler is not None and scaler.is_enabled():
-                    scaler.scale(loss).backward()
-                    scaler.unscale_(optimizer)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                    scaler.step(optimizer)
-                    scaler.update()
-                else:
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                    optimizer.step()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                optimizer.step()
 
         for k, v in metrics.items():
             sums[k] = sums.get(k, 0.0) + v
@@ -101,7 +130,7 @@ def main() -> None:
     parser.add_argument("--out", type=str, default="checkpoints/jepa_backbone.pt")
     parser.add_argument("--epochs", type=int, default=20)
     parser.add_argument("--batch-size", type=int, default=256)
-    parser.add_argument("--lr", type=float, default=5e-4)
+    parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-2)
     parser.add_argument("--d-model", type=int, default=256)
     parser.add_argument("--enc-layers", type=int, default=4)
@@ -110,29 +139,14 @@ def main() -> None:
     args = parser.parse_args()
 
     torch.manual_seed(args.seed)
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     print(f"[train_jepa] Loading dataset from {args.data} on {device}...")
     train_ds = ASTJepaDataset(args.data, split="train", limit=args.limit)
     val_ds = ASTJepaDataset(args.data, split="val", limit=args.limit)
     print(f"[train_jepa] train={len(train_ds)}, val={len(val_ds)}")
-
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=args.batch_size,
-        shuffle=True,
-        drop_last=True,
-        num_workers=2,
-        pin_memory=(device.type == "cuda"),
-    )
-    val_loader = DataLoader(
-        val_ds,
-        batch_size=args.batch_size,
-        shuffle=False,
-        drop_last=False,
-        num_workers=2,
-        pin_memory=(device.type == "cuda"),
-    )
 
     cfg = ModelConfig(d_model=args.d_model, enc_layers=args.enc_layers)
     model = ASTJepaBackbone(cfg).to(device)
@@ -142,9 +156,14 @@ def main() -> None:
     )
 
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=1e-5)
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    scaler = torch.amp.GradScaler(enabled=(device.type == "cuda" and not use_bf16))
+
+    def lr_lambda(ep: int) -> float:
+        if ep < 2:
+            return (ep + 1) / 2.0
+        progress = (ep - 2) / max(args.epochs - 2, 1)
+        return 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * progress))
+
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)
     weights = LossWeights()
 
     out_path = Path(args.out)
@@ -154,8 +173,8 @@ def main() -> None:
 
     for epoch in range(1, args.epochs + 1):
         t0 = time.time()
-        tr = run_epoch(model, train_loader, weights, device, optimizer=optimizer, scaler=scaler)
-        va = run_epoch(model, val_loader, weights, device, optimizer=None)
+        tr = run_epoch(model, train_ds, args.batch_size, weights, device, optimizer=optimizer)
+        va = run_epoch(model, val_ds, args.batch_size, weights, device, optimizer=None)
         scheduler.step()
         dt = time.time() - t0
 
@@ -163,7 +182,7 @@ def main() -> None:
         cos_gap = va["cos_eq"] - va["cos_neg"]
         print(
             f"Epoch {epoch:02d}/{args.epochs} ({dt:.1f}s) | "
-            f"tr_loss={tr['loss']:.4f} val_loss={va['loss']:.4f} | "
+            f"tr={tr['loss']:.3f} val={va['loss']:.3f} | "
             f"dist(eq={va['dist_eq']:.3f}, best={va['dist_best']:.3f}, neg={va['dist_neg']:.3f}, gap={margin:+.3f}) | "
             f"cos(eq={va['cos_eq']:.3f}, neg={va['cos_neg']:.3f}, gap={cos_gap:+.3f}) | "
             f"std={va['z_std']:.3f}"

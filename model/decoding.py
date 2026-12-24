@@ -79,21 +79,12 @@ def type_masked_beam_search(
 
         # Batch forward pass over all active beams
         B = len(active)
-        L = len(active[0].seq)
         dec_in = torch.tensor([b.seq for b in active], dtype=torch.long, device=device)
         mem = memory_1.expand(B, -1, -1)
-        mem_pad = mem_pad_1.expand(B, -1)
+        mem_keep = mem_pad_1.expand(B, -1, -1, -1)
 
-        pos = torch.arange(L, device=device).unsqueeze(0)
-        tgt = decoder.tok_emb(dec_in) + decoder.pos_emb(pos)
-        causal_mask = torch.nn.Transformer.generate_square_subsequent_mask(L, device=device)
-        h = decoder.decoder(
-            tgt,
-            mem,
-            tgt_mask=causal_mask,
-            memory_key_padding_mask=mem_pad,
-        )
-        logits = decoder.lm_head(decoder.out_norm(h[:, -1, :]))  # [B, VOCAB_SIZE]
+        logits_seq = decoder.decode_from_memory(mem, mem_keep, dec_in)
+        logits = logits_seq[:, -1, :]  # [B, VOCAB_SIZE]
 
         next_candidates: List[BeamState] = []
         for idx, b in enumerate(active):

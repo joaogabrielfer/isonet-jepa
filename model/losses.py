@@ -1,4 +1,4 @@
-"""LeJEPA multi-objective loss functions with two-sided isotropic anti-collapse."""
+"""LeJEPA multi-objective loss functions with strong two-sided isotropic anti-collapse."""
 
 from __future__ import annotations
 
@@ -13,9 +13,9 @@ import torch.nn.functional as F
 class LossWeights:
     lam_equiv: float = 1.0
     lam_exec: float = 1.0
-    lam_cliff: float = 1.5
+    lam_cliff: float = 2.0
     lam_reg: float = 1.0
-    cliff_margin: float = 1.2
+    cliff_margin: float = 1.1
 
 
 def rms_distance(a: torch.Tensor, b: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
@@ -24,10 +24,10 @@ def rms_distance(a: torch.Tensor, b: torch.Tensor, eps: float = 1e-6) -> torch.T
 
 
 def isotropic_reg_loss(z: torch.Tensor, eps: float = 1e-4) -> torch.Tensor:
-    """Two-sided isotropic Gaussian regularizer (zero mean, unit variance, zero off-diag cov).
+    """Strong two-sided isotropic Gaussian regularizer (VICReg / LeJEPA style).
 
-    Two-sided variance pinning prevents the encoder from inflating norms to trivially
-    satisfy the discrete-cliff margin loss.
+    High variance & covariance weights lock every dimension firmly near mean=0, std=1,
+    preventing both collapse (std -> 0) and norm inflation (std -> inf).
     """
     B, D = z.shape
     mean = z.mean(dim=0)
@@ -36,14 +36,13 @@ def isotropic_reg_loss(z: torch.Tensor, eps: float = 1e-4) -> torch.Tensor:
     zc = z - mean.unsqueeze(0)
     var = (zc ** 2).sum(dim=0) / max(B - 1, 1)
     std = torch.sqrt(var + eps)
-    # Two-sided pinning to unit std (stronger below 1 to guarantee anti-collapse)
-    var_loss = (F.relu(1.0 - std) ** 2).mean() + 0.25 * ((std - 1.0) ** 2).mean()
+    var_loss = (F.relu(1.0 - std) ** 2).mean() + 0.5 * ((std - 1.0) ** 2).mean()
 
     cov = (zc.T @ zc) / max(B - 1, 1)
     off_diag = cov - torch.diag(torch.diag(cov))
     cov_loss = (off_diag ** 2).sum() / (D * (D - 1))
 
-    return mean_loss + var_loss + cov_loss
+    return 5.0 * mean_loss + 15.0 * var_loss + 10.0 * cov_loss
 
 
 def compute_lejepa_loss(
@@ -58,28 +57,28 @@ def compute_lejepa_loss(
     z_out: torch.Tensor,
     weights: LossWeights,
 ) -> tuple[torch.Tensor, Dict[str, float]]:
-    # 1. Static equivalence (symmetric + optimal basin pull)
-    l_equiv = (
+    # 1. Static equivalence (predictor + direct basin attraction)
+    l_pred_eq = (
         F.mse_loss(pred_a_to_eq, z_equiv)
         + F.mse_loss(pred_eq_to_a, z_anchor)
         + 0.5 * F.mse_loss(pred_a_to_best, z_best)
     ) / 2.5
-
-    # Also add a gentle direct attraction inside the basin so z_anchor and z_equiv
-    # live in the same Euclidean neighborhood (needed for Phase 4 basin search ||z - z_0||^2)
-    l_basin = 0.25 * (
+    l_basin = 0.5 * (
         F.mse_loss(z_anchor, z_equiv) + 0.5 * F.mse_loss(z_anchor, z_best)
     )
-    l_equiv_total = l_equiv + l_basin
+    l_equiv_total = l_pred_eq + l_basin
 
-    # 2. Execution semantics prediction
+    # 2. Execution semantics prediction (aligns behaviorally equivalent programs)
     l_exec = F.mse_loss(pred_exec, z_out)
 
-    # 3. Discrete cliff margin on 1-node divergent mutations
-    dist_neg = rms_distance(z_anchor, z_neg)
-    l_cliff = (F.relu(weights.cliff_margin - dist_neg) ** 2).mean()
+    # 3. Discrete cliff margin (absolute margin + relative triplet separation)
+    dist_eq_t = rms_distance(z_anchor, z_equiv)
+    dist_neg_t = rms_distance(z_anchor, z_neg)
+    l_cliff_abs = (F.relu(weights.cliff_margin - dist_neg_t) ** 2).mean()
+    l_cliff_rel = (F.relu(0.45 + dist_eq_t - dist_neg_t) ** 2).mean()
+    l_cliff = l_cliff_abs + l_cliff_rel
 
-    # 4. Isotropic anti-collapse across program embeddings and output embeddings
+    # 4. Strong isotropic anti-collapse on program and output latents
     z_all = torch.cat([z_anchor, z_equiv, z_neg], dim=0)
     l_reg = isotropic_reg_loss(z_all) + 0.5 * isotropic_reg_loss(z_out)
 
@@ -91,9 +90,9 @@ def compute_lejepa_loss(
     )
 
     with torch.no_grad():
-        dist_eq = rms_distance(z_anchor, z_equiv).mean().item()
+        dist_eq = dist_eq_t.mean().item()
         dist_best = rms_distance(z_anchor, z_best).mean().item()
-        dist_neg_mean = dist_neg.mean().item()
+        dist_neg = dist_neg_t.mean().item()
         cos_eq = F.cosine_similarity(z_anchor, z_equiv, dim=-1).mean().item()
         cos_neg = F.cosine_similarity(z_anchor, z_neg, dim=-1).mean().item()
         z_std = z_anchor.std(dim=0).mean().item()
@@ -106,7 +105,7 @@ def compute_lejepa_loss(
         "l_reg": l_reg.item(),
         "dist_eq": dist_eq,
         "dist_best": dist_best,
-        "dist_neg": dist_neg_mean,
+        "dist_neg": dist_neg,
         "cos_eq": cos_eq,
         "cos_neg": cos_neg,
         "z_std": z_std,
