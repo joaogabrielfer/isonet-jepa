@@ -14,7 +14,14 @@ from pathlib import Path
 
 import torch
 
-from model.architecture import ASTDecoder, ASTJepaBackbone, CostHead, ModelConfig
+from model.architecture import (
+    ASTDecoder,
+    ASTJepaBackbone,
+    CostHead,
+    EquivEnergyHead,
+    LatentFlowHead,
+    ModelConfig,
+)
 from model.superopt import superoptimize_program
 from model.verifier_client import VerifierClient
 
@@ -54,6 +61,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="End-to-end Milo IR superoptimization benchmark")
     parser.add_argument("--jepa-ckpt", type=str, default="checkpoints/v3/jepa_v3.pt")
     parser.add_argument("--dec-ckpt", type=str, default="checkpoints/v3/decoder_v3.pt")
+    parser.add_argument("--aux-ckpt", type=str, default=None)
     parser.add_argument("--target", type=str, default="cranelift", choices=["milo-vm", "cranelift"])
     parser.add_argument("--trap-overflow", action="store_true", default=True)
     parser.add_argument("--no-trap-overflow", dest="trap_overflow", action="store_false")
@@ -88,6 +96,24 @@ def main() -> None:
     cost_head = CostHead(dec_cfg.d_model, hidden=dec_cfg.d_model, cost_dims=dec_cfg.cost_dims).to(device)
     cost_head.load_state_dict(dec_ckpt["cost_head_state_dict"])
     cost_head.eval()
+
+    energy_head = None
+    flow_head = None
+    aux_src = (
+        torch.load(args.aux_ckpt, map_location=device, weights_only=False)
+        if args.aux_ckpt
+        else dec_ckpt
+    )
+    if "energy_head_state_dict" in aux_src:
+        energy_head = EquivEnergyHead(enc_cfg.d_model, hidden=enc_cfg.d_model).to(device)
+        energy_head.load_state_dict(aux_src["energy_head_state_dict"])
+        energy_head.eval()
+    if "flow_head_state_dict" in aux_src:
+        flow_head = LatentFlowHead(
+            enc_cfg.d_model, hidden=enc_cfg.d_model * 2, cost_dims=dec_cfg.cost_dims
+        ).to(device)
+        flow_head.load_state_dict(aux_src["flow_head_state_dict"])
+        flow_head.eval()
 
     rows = []
     print(
@@ -139,6 +165,8 @@ def main() -> None:
                 max_decode_steps=max(84, len(orig_toks) + 8),
                 smt_prove=True,
                 trap_overflow=args.trap_overflow,
+                energy_head=energy_head,
+                flow_head=flow_head,
             )
             jr2 = superoptimize_program(
                 backbone,
@@ -154,6 +182,8 @@ def main() -> None:
                 max_decode_steps=max(84, len(orig_toks) + 8),
                 smt_prove=True,
                 trap_overflow=args.trap_overflow,
+                energy_head=energy_head,
+                flow_head=flow_head,
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 

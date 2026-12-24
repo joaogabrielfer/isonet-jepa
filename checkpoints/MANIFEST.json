@@ -28,15 +28,24 @@
           "modal_volume_path": "isonet-jepa-v3-vol:/checkpoints/v3/decoder_v3.pt",
           "size_bytes": 12862000,
           "sha256": "2766bf1fc5361d92debd02476511753a7677325d7ec9242e68ca8595b9cf6299"
+        },
+        "aux_energy_and_flow_heads": {
+          "local_path": "checkpoints/v3/aux_heads_v3.pt",
+          "size_bytes": 11066225,
+          "sha256": "f80dfaaff989a95918b1696d2d60d970f84425699e39fc9bde232e2fde473494",
+          "note": "EquivEnergyHead (95.5% unseen hard-neg acc) + LatentFlowHead (6-step ODE) trained locally on frozen jepa_v3.pt"
         }
       },
       "benchmarks": {
-        "std_test_150_hybrid_time_saved_pct": 70.5,
-        "std_test_150_beats_egg_ext": "45/150 (30.0%)",
-        "ood_big_150_hybrid_time_saved_pct": 78.3,
-        "ood_big_150_hybrid_space_saved_pct": 76.2,
-        "ood_big_150_hybrid_dup_saved_pct": 81.9,
-        "ood_big_150_beats_egg_ext": "73/150 (48.7%)",
+        "std_test_150_standalone_time_saved_pct": 60.7,
+        "std_test_150_hybrid_time_saved_pct": 70.8,
+        "std_test_150_beats_egg_ext": "46/150 (30.7%)",
+        "ood_big_150_standalone_time_saved_pct": 53.0,
+        "ood_big_150_standalone_dup_saved_pct": 57.7,
+        "ood_big_150_hybrid_time_saved_pct": 79.0,
+        "ood_big_150_hybrid_space_saved_pct": 77.0,
+        "ood_big_150_hybrid_dup_saved_pct": 84.1,
+        "ood_big_150_beats_egg_ext": "74/150 (49.3%)",
         "milo_trap_60_hybrid_time_saved_pct": 71.7,
         "milo_trap_60_beats_egg_ext": "16/60 (26.7%)",
         "real_milo_10_kernels_vm_ops_saved_pct": 35.9

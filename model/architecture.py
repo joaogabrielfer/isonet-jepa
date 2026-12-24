@@ -256,6 +256,15 @@ class ASTEncoder(nn.Module):
         self.last_loops_run: int = cfg.enc_loops
         self.last_delta_rms: float = 0.0
         self.last_delta_sq: Optional[torch.Tensor] = None
+        self.last_shortcut_loss: Optional[torch.Tensor] = None
+
+    def _pool(self, x: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
+        h = self.norm(x)
+        cls_h = h[:, 0, :]
+        scores = self.pool_attn(h).squeeze(-1).masked_fill(pad_mask, -1e4)
+        weights = F.softmax(scores, dim=-1).unsqueeze(-1)
+        attn_h = (h * weights).sum(dim=1)
+        return self.proj(torch.cat([cls_h, attn_h], dim=-1))
 
     def _run_one_loop(
         self,
@@ -318,6 +327,7 @@ class ASTEncoder(nn.Module):
         attn_mask = torch.zeros((B, 1, 1, L), dtype=x0.dtype, device=tokens.device)
         attn_mask.masked_fill_(pad_mask.unsqueeze(1).unsqueeze(2), float("-inf"))
 
+        self.last_shortcut_loss = None
         if self.training and self.cfg.enc_dynamic_loops and num_loops is None:
             T = int(
                 torch.randint(
@@ -326,6 +336,7 @@ class ASTEncoder(nn.Module):
             )
             warmup_loops = max(0, T - self.cfg.enc_bptt_loops)
             x = x0
+            x_mid: Optional[torch.Tensor] = None
             if warmup_loops > 0:
                 with torch.no_grad():
                     for t in range(warmup_loops):
@@ -335,12 +346,20 @@ class ASTEncoder(nn.Module):
             for t in range(warmup_loops, T):
                 prev = x
                 x = self._run_one_loop(x, x0, attn_mask, first=(t == 0))
+                # LoopFormer elastic-depth shortcut anchor (zero extra forward passes!)
+                if T >= 5 and t == 2:
+                    x_mid = x
             valid_f = (~pad_mask).float().unsqueeze(-1)
             denom = valid_f.sum().clamp(min=1.0) * x.shape[-1]
             diff = (x.float() - prev.float()) * valid_f
             self.last_delta_sq = (diff * diff).sum() / denom
             self.last_delta_rms = float(torch.sqrt(self.last_delta_sq.detach() + 1e-8).item())
             self.last_loops_run = T
+            z_out = self._pool(x, pad_mask)
+            if x_mid is not None:
+                z_mid = self._pool(x_mid, pad_mask)
+                self.last_shortcut_loss = F.mse_loss(z_mid.float(), z_out.detach().float())
+            return z_out
         else:
             use_halt = (
                 (not self.training)
@@ -377,13 +396,7 @@ class ASTEncoder(nn.Module):
                     x = self._run_one_loop(x, x0, attn_mask, first=(t == 0))
                 self.last_loops_run = loops
 
-        h = self.norm(x)
-        cls_h = h[:, 0, :]
-        scores = self.pool_attn(h).squeeze(-1).masked_fill(pad_mask, -1e4)
-        weights = F.softmax(scores, dim=-1).unsqueeze(-1)
-        attn_h = (h * weights).sum(dim=1)
-
-        return self.proj(torch.cat([cls_h, attn_h], dim=-1))
+        return self._pool(x, pad_mask)
 
 
 class JEPAPredictor(nn.Module):
@@ -653,6 +666,114 @@ class CostHead(nn.Module):
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         return self.net(z)
+
+
+class EquivEnergyHead(nn.Module):
+    """Learned semantic-basin boundary discriminator E_equiv(z0, z_cand) -> divergence logit.
+
+    Trained on frozen JEPA latents with `(anchor, equiv/best)` positives (label 0) vs
+    `(anchor, 1-node hard_neg)` and cross-program negatives (label 1).
+    Provides a smooth curved manifold barrier `softplus(E_equiv(z0, z))` during latent GD/CEM
+    so search can travel further along the true equivalence basin without crossing a cliff.
+    """
+
+    def __init__(self, d_model: int = 384, hidden: int = 384):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(d_model * 4, hidden),
+            nn.LayerNorm(hidden),
+            nn.GELU(),
+            nn.Linear(hidden, hidden // 2),
+            nn.LayerNorm(hidden // 2),
+            nn.GELU(),
+            nn.Linear(hidden // 2, 1),
+        )
+
+    def forward(self, z0: torch.Tensor, z_cand: torch.Tensor) -> torch.Tensor:
+        """Returns divergence logit `[B]` (negative = same equivalence basin, positive = cliff)."""
+        feats = torch.cat([z0, z_cand, (z0 - z_cand).abs(), z0 * z_cand], dim=-1)
+        return self.net(feats).squeeze(-1)
+
+    def barrier(self, z0: torch.Tensor, z_cand: torch.Tensor) -> torch.Tensor:
+        """Smooth non-negative barrier penalty for gradient-based latent search."""
+        return F.softplus(self.forward(z0, z_cand))
+
+
+class LatentFlowHead(nn.Module):
+    """Conditional Flow Matching velocity field v_theta(z_t, t, z_src, target_cost) -> dz/dt.
+
+    Learns straight optimal-transport trajectories from `z_anchor (+ tiny noise)` to `z_best`
+    inside the frozen JEPA semantic space, capturing multi-modal optimization jumps (e.g.
+    SIMD vectorization vs algebraic cancellation) in 4-6 Euler ODE steps (< 2 ms).
+    """
+
+    def __init__(self, d_model: int = 384, hidden: int = 768, cost_dims: int = 3, t_dim: int = 32):
+        super().__init__()
+        self.d_model = d_model
+        self.cost_dims = cost_dims
+        self.t_dim = t_dim
+        half = t_dim // 2
+        freqs = torch.exp(torch.linspace(0.0, math.log(100.0), half))
+        self.register_buffer("t_freqs", freqs, persistent=False)
+
+        self.in_proj = nn.Linear(d_model * 2 + cost_dims + t_dim, hidden)
+        self.block1 = nn.Sequential(
+            nn.LayerNorm(hidden),
+            nn.GELU(),
+            nn.Linear(hidden, hidden),
+        )
+        self.block2 = nn.Sequential(
+            nn.LayerNorm(hidden),
+            nn.GELU(),
+            nn.Linear(hidden, hidden),
+        )
+        self.out_proj = nn.Sequential(
+            nn.LayerNorm(hidden),
+            nn.Linear(hidden, d_model),
+        )
+
+    def _embed_t(self, t: torch.Tensor) -> torch.Tensor:
+        # t: [B] in [0, 1]
+        angles = t.unsqueeze(-1) * self.t_freqs.unsqueeze(0) * (2.0 * math.pi)
+        return torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
+
+    def forward(
+        self,
+        z_t: torch.Tensor,
+        t: torch.Tensor,
+        z_src: torch.Tensor,
+        target_cost: torch.Tensor,
+    ) -> torch.Tensor:
+        t_emb = self._embed_t(t.to(z_t.dtype))
+        h = self.in_proj(torch.cat([z_t, z_src, target_cost.to(z_t.dtype), t_emb], dim=-1))
+        h = h + self.block1(h)
+        h = h + self.block2(h)
+        return self.out_proj(h)
+
+    @torch.no_grad()
+    def sample(
+        self,
+        z0: torch.Tensor,            # [d_model]
+        target_costs: torch.Tensor,  # [M, cost_dims]
+        steps: int = 6,
+        noise_std: float = 0.08,
+    ) -> torch.Tensor:
+        """Transport `z0` along `M` multi-modal flow trajectories -> `[M, d_model]`."""
+        M = target_costs.shape[0]
+        device = z0.device
+        z_src = z0.unsqueeze(0).expand(M, -1)
+        z = z_src.clone()
+        if M > 1 and noise_std > 0.0:
+            # Keep mode 0 deterministic; perturb modes 1..M-1 slightly to explore multi-modal optima
+            noise = torch.randn((M - 1, self.d_model), device=device, dtype=z.dtype) * noise_std
+            z[1:] = z[1:] + noise
+
+        dt = 1.0 / float(steps)
+        for s in range(steps):
+            t_val = torch.full((M,), (s + 0.5) * dt, device=device, dtype=z.dtype)
+            v = self.forward(z, t_val, z_src, target_costs)
+            z = z + dt * v
+        return z
 
 
 def count_parameters(module: nn.Module) -> int:

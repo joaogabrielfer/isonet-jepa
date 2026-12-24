@@ -167,6 +167,11 @@ def run_epoch(
                 )
                 if training and fp_delta_sq is not None:
                     metrics["fp_rms"] = model.encoder.last_delta_rms
+                if training and model.encoder.last_shortcut_loss is not None:
+                    # LoopFormer elastic-depth shortcut consistency (monotonic unrolling)
+                    sc_loss = model.encoder.last_shortcut_loss
+                    loss = loss + 0.15 * sc_loss
+                    metrics["l_shortcut"] = sc_loss.item()
 
             if training:
                 loss.backward()

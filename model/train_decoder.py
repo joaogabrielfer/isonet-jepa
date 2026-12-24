@@ -16,11 +16,14 @@ from model.architecture import (
     ASTDecoder,
     ASTJepaBackbone,
     CostHead,
+    EquivEnergyHead,
+    LatentFlowHead,
     ModelConfig,
     count_parameters,
 )
 from model.dataset import ASTJepaDataset
 from model.decoding import type_masked_beam_search
+from model.train_aux_heads import compute_aux_losses
 from model.verifier_client import VerifierClient
 from model.vocab import ID_PAD
 
@@ -81,11 +84,17 @@ def run_epoch(
     use_amp: bool = True,
     enc_loops: int | None = None,
     log_every: int = 500,
+    energy_head: EquivEnergyHead | None = None,
+    flow_head: LatentFlowHead | None = None,
 ) -> Dict[str, float]:
     training = optimizer is not None
     backbone.eval()
     decoder.train(training)
     cost_head.train(training)
+    if energy_head is not None:
+        energy_head.train(training)
+    if flow_head is not None:
+        flow_head.train(training)
 
     batches = _make_length_bucketed_batches(ds, batch_size, training)
     total_batches = len(batches)
@@ -153,7 +162,7 @@ def run_epoch(
                 device_type=device.type, dtype=amp_dtype, enabled=use_amp and device.type == "cuda"
             ):
                 z_all = backbone.encode(ast_cat, num_loops=enc_loops, dynamic_halt=(enc_loops is None)).float()
-        z_a, z_eq, z_best, _z_neg = z_all.split(B, dim=0)
+        z_a, z_eq, z_best, z_neg = z_all.split(B, dim=0)
 
         if training:
             optimizer.zero_grad(set_to_none=True)
@@ -193,12 +202,20 @@ def run_epoch(
                 dup_mae = (c_pred[:, 2] - c_tgt[:, 2]).abs().mean().item()
 
                 total = dec_loss + cost_loss
+                if energy_head is not None and flow_head is not None:
+                    aux_loss, _aux_m = compute_aux_losses(
+                        energy_head, flow_head, z_a, z_eq, z_best, z_neg, c_b
+                    )
+                    total = total + 0.5 * aux_loss
 
             if training:
                 total.backward()
-                torch.nn.utils.clip_grad_norm_(
-                    list(decoder.parameters()) + list(cost_head.parameters()), 1.0
-                )
+                all_params = list(decoder.parameters()) + list(cost_head.parameters())
+                if energy_head is not None:
+                    all_params += list(energy_head.parameters())
+                if flow_head is not None:
+                    all_params += list(flow_head.parameters())
+                torch.nn.utils.clip_grad_norm_(all_params, 1.0)
                 optimizer.step()
                 if scheduler is not None:
                     scheduler.step()
@@ -335,10 +352,14 @@ def main() -> None:
 
     decoder = ASTDecoder(dec_cfg).to(device)
     cost_head = CostHead(dec_cfg.d_model, hidden=dec_cfg.d_model, cost_dims=3).to(device)
+    energy_head = EquivEnergyHead(dec_cfg.d_model, hidden=dec_cfg.d_model).to(device)
+    flow_head = LatentFlowHead(dec_cfg.d_model, hidden=dec_cfg.d_model * 2, cost_dims=3).to(device)
     print(
         f"[train_decoder_v3] Frozen Dynamic E_theta | "
         f"D_psi={count_parameters(decoder):,} (3-axis cost_cond) | "
-        f"C_omega={count_parameters(cost_head):,} (time+space+dup)",
+        f"C_omega={count_parameters(cost_head):,} | "
+        f"E_equiv={count_parameters(energy_head):,} | "
+        f"Flow={count_parameters(flow_head):,}",
         flush=True,
     )
 
@@ -357,7 +378,10 @@ def main() -> None:
     warmup_steps = max(100, int(0.05 * total_steps))
 
     optimizer = torch.optim.AdamW(
-        list(decoder.parameters()) + list(cost_head.parameters()),
+        list(decoder.parameters())
+        + list(cost_head.parameters())
+        + list(energy_head.parameters())
+        + list(flow_head.parameters()),
         lr=args.lr,
         weight_decay=1e-2,
     )
@@ -380,10 +404,12 @@ def main() -> None:
         tr = run_epoch(
             backbone, decoder, cost_head, train_ds, args.batch_size, device,
             optimizer=optimizer, scheduler=scheduler, enc_loops=args.enc_loops,
+            energy_head=energy_head, flow_head=flow_head,
         )
         va = run_epoch(
             backbone, decoder, cost_head, val_ds, args.batch_size, device,
             optimizer=None, enc_loops=args.enc_loops,
+            energy_head=energy_head, flow_head=flow_head,
         )
         dt = time.time() - t0
 
@@ -404,6 +430,8 @@ def main() -> None:
                     "cfg": dec_cfg.__dict__,
                     "decoder_state_dict": decoder.state_dict(),
                     "cost_head_state_dict": cost_head.state_dict(),
+                    "energy_head_state_dict": energy_head.state_dict(),
+                    "flow_head_state_dict": flow_head.state_dict(),
                     "epoch": epoch,
                     "val_metrics": va,
                     "history": history,

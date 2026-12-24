@@ -20,7 +20,14 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 
-from model.architecture import ASTDecoder, ASTJepaBackbone, CostHead, ModelConfig
+from model.architecture import (
+    ASTDecoder,
+    ASTJepaBackbone,
+    CostHead,
+    EquivEnergyHead,
+    LatentFlowHead,
+    ModelConfig,
+)
 from model.dataset import ASTJepaDataset
 from model.decoding import type_masked_beam_search_batch
 from model.verifier_client import VerifierClient
@@ -81,8 +88,17 @@ def optimize_latents(
     use_cem: bool = True,
     space_weight: float = 0.25,
     dup_weight: float = 0.20,
+    energy_head: Optional[EquivEnergyHead] = None,
+    flow_head: Optional[LatentFlowHead] = None,
+    energy_weight: float = 0.60,
 ) -> torch.Tensor:
-    """Search the semantic equivalence basin around `z0` for lower 3-axis cost `[M, d_model]`."""
+    """Search the semantic equivalence basin around `z0` for lower 3-axis cost `[M, d_model]`.
+
+    When `energy_head` is supplied, adds the learned curved equivalence-basin barrier
+    `energy_weight * softplus(E_equiv(z0, z))` to both GD and CEM.
+    When `flow_head` is supplied, also rolls out 4 multi-modal Conditional Flow Matching
+    trajectories (`z0 -> z_best`) in 6 Euler ODE steps (< 2 ms) for zero-shot global jumps.
+    """
     device = z0.device
     latents: List[torch.Tensor] = [z0.detach().clone()]
 
@@ -91,7 +107,26 @@ def optimize_latents(
         z_pred = backbone.predictor(z0.unsqueeze(0), zeros, mode=0)[0]
         latents.append(z_pred.detach().clone())
 
+        # Conditional Flow Matching multi-modal trajectories (deterministic + 3 exploratory modes)
+        if flow_head is not None:
+            c0 = cost_head(z0.unsqueeze(0))[0].clamp(min=0.0)
+            c_targets = torch.stack(
+                [
+                    (c0 - torch.tensor([0.8, 0.5, 0.5], device=device)).clamp(min=0.0),
+                    (c0 - torch.tensor([1.4, 0.9, 0.9], device=device)).clamp(min=0.0),
+                    (c0 - torch.tensor([0.4, 0.3, 0.8], device=device)).clamp(min=0.0),
+                    torch.zeros_like(c0),
+                ],
+                dim=0,
+            )
+            z_flows = flow_head.sample(z0, c_targets, steps=6, noise_std=0.08)
+            for i in range(z_flows.shape[0]):
+                latents.append(z_flows[i].detach().clone())
+
     starts = [z0.detach(), z_pred.detach()]
+    if flow_head is not None:
+        # Also seed GD from the deterministic flow endpoint for hybrid Flow -> Energy-GD refinement!
+        starts.append(latents[2])
     batch_starts, batch_alphas = [], []
     for st in starts:
         for a in alphas:
@@ -107,7 +142,12 @@ def optimize_latents(
         opt.zero_grad(set_to_none=True)
         pred_cost = _scalar_cost(cost_head, z_opt, space_weight=space_weight, dup_weight=dup_weight)
         dist_sq = ((z_opt - z_anchor) ** 2).mean(dim=-1)
-        obj = (pred_cost + alpha_t * dist_sq).sum()
+        barrier = (
+            energy_weight * energy_head.barrier(z_anchor, z_opt)
+            if energy_head is not None
+            else 0.0
+        )
+        obj = (pred_cost + alpha_t * dist_sq + barrier).sum()
         obj.backward()
         opt.step()
 
@@ -116,19 +156,34 @@ def optimize_latents(
             latents.append(z_opt[i].detach().clone())
 
         if use_cem:
-            scores0 = _scalar_cost(
-                cost_head, z_opt, space_weight=space_weight, dup_weight=dup_weight
-            ) + 0.5 * ((z_opt - z_anchor) ** 2).mean(dim=-1)
+            b0 = (
+                energy_weight * energy_head.barrier(z_anchor, z_opt)
+                if energy_head is not None
+                else 0.0
+            )
+            scores0 = (
+                _scalar_cost(cost_head, z_opt, space_weight=space_weight, dup_weight=dup_weight)
+                + 0.5 * ((z_opt - z_anchor) ** 2).mean(dim=-1)
+                + b0
+            )
             best_idx = int(scores0.argmin().item())
             mu = z_opt[best_idx].detach().clone()
             sigma = torch.full_like(mu, 0.25)
+            z0_pop = z0.unsqueeze(0).expand(64, -1)
             for _ in range(4):
                 pop = mu.unsqueeze(0) + sigma.unsqueeze(0) * torch.randn(
                     (64, mu.shape[0]), device=device
                 )
-                scores = _scalar_cost(
-                    cost_head, pop, space_weight=space_weight, dup_weight=dup_weight
-                ) + 0.5 * ((pop - z0.unsqueeze(0)) ** 2).mean(dim=-1)
+                bp = (
+                    energy_weight * energy_head.barrier(z0_pop, pop)
+                    if energy_head is not None
+                    else 0.0
+                )
+                scores = (
+                    _scalar_cost(cost_head, pop, space_weight=space_weight, dup_weight=dup_weight)
+                    + 0.5 * ((pop - z0_pop) ** 2).mean(dim=-1)
+                    + bp
+                )
                 elite_idx = torch.topk(scores, k=12, largest=False).indices
                 elites = pop[elite_idx]
                 mu = elites.mean(dim=0)
@@ -156,6 +211,8 @@ def superoptimize_program(
     halt_eps: Optional[float] = None,
     space_weight: float = 0.25,
     dup_weight: float = 0.20,
+    energy_head: Optional[EquivEnergyHead] = None,
+    flow_head: Optional[LatentFlowHead] = None,
 ) -> SuperoptResult:
     """Run batched KV-cached latent-space superoptimization + 64-bit Z3 verification."""
     t0 = time.perf_counter()
@@ -179,7 +236,13 @@ def superoptimize_program(
         loops_run = backbone.encoder.last_loops_run
 
     search_latents = optimize_latents(
-        backbone, cost_head, z0, space_weight=space_weight, dup_weight=dup_weight
+        backbone,
+        cost_head,
+        z0,
+        space_weight=space_weight,
+        dup_weight=dup_weight,
+        energy_head=energy_head,
+        flow_head=flow_head,
     )  # [M, d_model]
 
     # Build batched (latent, target_cost) queries: all M latents at predicted feasible cost,
@@ -322,6 +385,7 @@ def main() -> None:
     parser.add_argument("--split", type=str, default="test")
     parser.add_argument("--jepa-ckpt", type=str, default="checkpoints/v3/jepa_v3.pt")
     parser.add_argument("--dec-ckpt", type=str, default="checkpoints/v3/decoder_v3.pt")
+    parser.add_argument("--aux-ckpt", type=str, default=None)
     parser.add_argument("--num-programs", type=int, default=150)
     parser.add_argument("--beam-size", type=int, default=6)
     parser.add_argument("--mcmc-budget", type=int, default=200)
@@ -355,6 +419,24 @@ def main() -> None:
     cost_head.load_state_dict(dec_ckpt["cost_head_state_dict"])
     cost_head.eval()
 
+    energy_head: Optional[EquivEnergyHead] = None
+    flow_head: Optional[LatentFlowHead] = None
+    aux_src = (
+        torch.load(args.aux_ckpt, map_location=device, weights_only=False)
+        if args.aux_ckpt
+        else dec_ckpt
+    )
+    if "energy_head_state_dict" in aux_src:
+        energy_head = EquivEnergyHead(enc_cfg.d_model, hidden=enc_cfg.d_model).to(device)
+        energy_head.load_state_dict(aux_src["energy_head_state_dict"])
+        energy_head.eval()
+    if "flow_head_state_dict" in aux_src:
+        flow_head = LatentFlowHead(
+            enc_cfg.d_model, hidden=enc_cfg.d_model * 2, cost_dims=dec_cfg.cost_dims
+        ).to(device)
+        flow_head.load_state_dict(aux_src["flow_head_state_dict"])
+        flow_head.eval()
+
     ds = ASTJepaDataset(
         args.data,
         split=args.split,
@@ -366,7 +448,8 @@ def main() -> None:
     loops_tag = f"fixed T={args.num_loops}" if args.num_loops else f"dynamic_halt(eps={args.halt_eps or enc_cfg.halt_eps})"
     print(
         f"[superopt_v3] Benchmarking on {n} unseen '{args.split}' programs from {args.data} "
-        f"({loops_tag}, trap_overflow={args.trap_overflow}, smt={not args.no_smt})...",
+        f"({loops_tag}, energy={energy_head is not None}, flow={flow_head is not None}, "
+        f"trap_overflow={args.trap_overflow}, smt={not args.no_smt})...",
         flush=True,
     )
 
@@ -404,6 +487,8 @@ def main() -> None:
                 trap_overflow=args.trap_overflow,
                 num_loops=args.num_loops,
                 halt_eps=args.halt_eps,
+                energy_head=energy_head,
+                flow_head=flow_head,
             )
             jepa_rows.append(jr.__dict__)
 
