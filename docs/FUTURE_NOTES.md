@@ -52,3 +52,9 @@ Every time `isonet-jepa` + `verifier` discovers a Z3-proven optimization `orig �
    - **Proof-Carrying Optimization (Witness Emission):** Beyond Z3's loop-free `QF_UFBV` horizon, have JEPA emit compact rewrite witnesses / pass schedules that Milo's compiler verifies in microseconds.
    - **Joint Cross-Abstraction Jumps:** Combine ADT deforestation + Perceus/FBIP in-place reuse (`dup_count → 0`) + branchless lowering + SIMD vectorization in a single latent search, overcoming traditional compiler phase-ordering limits.
    - **Paper / Benchmark Milestone:** Benchmark matched-parameter Seq2Seq vs. JEPA+latent search on real Milo → Cranelift native binaries and public Souper/LLVM bitvector corpora.
+
+### C. v4 Representation Quality Upgrades (Closing Train–Val `dist_eq` Gap)
+1. **Multi-Equivalent E-Class Sampling:** Sample 2–3 distinct mid-sized equivalents per e-class (avoiding 84% `equiv == best` overlap) and train symmetric basin attraction across all pairs (`anchor ↔ mid_1 ↔ mid_2 ↔ best`).
+2. **Tree-Aware AST Positional Encoding / Relative Tree Attention:** Replace flat 1D prefix positions with `(ast_depth, child_slot, subtree_span)` or relative tree-distance attention bias so associative/commuted subtrees align cleanly regardless of prefix offset.
+3. **Mixed-Depth Training Distribution (Depth 3–8):** Include harder depth 7–8 programs directly in training (alongside real Milo IR & verified self-play ledger entries) so deeper OOD generalization starts from a much stronger base.
+4. **Balanced Basin/Cliff Schedule:** Anneal `lam_equiv` vs `lam_cliff` so equivalence basins stay tight (`val dist_eq → < 0.30`) while preserving sharp hard-negative separation (`val dist_neg > 1.0`).
