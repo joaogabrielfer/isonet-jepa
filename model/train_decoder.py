@@ -84,8 +84,10 @@ def run_epoch(
     cost_head.train(training)
 
     batches = _make_length_bucketed_batches(ds, batch_size, training)
+    total_batches = len(batches)
     sums = {"dec_loss": 0.0, "dec_acc": 0.0, "best_acc": 0.0, "cost_loss": 0.0, "time_mae": 0.0, "space_mae": 0.0}
     steps = 0
+    t_start = time.time()
     amp_dtype = (
         torch.bfloat16
         if device.type == "cuda" and torch.cuda.is_bf16_supported()
@@ -190,6 +192,13 @@ def run_epoch(
         sums["time_mae"] += time_mae
         sums["space_mae"] += space_mae
         steps += 1
+        if training and steps % 1000 == 0:
+            dt = time.time() - t_start
+            print(
+                f"  step {steps:5d}/{total_batches} ({dt:.0f}s) | "
+                f"dec={sums['dec_loss']/steps:.4f} best_acc={sums['best_acc']/steps:.3f} | "
+                f"mae(time={sums['time_mae']/steps:.3f}, space={sums['space_mae']/steps:.3f})"
+            )
 
     return {k: v / max(steps, 1) for k, v in sums.items()}
 
