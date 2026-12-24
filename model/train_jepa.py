@@ -49,6 +49,7 @@ def run_epoch(
     optimizer: torch.optim.Optimizer | None = None,
     scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
     use_amp: bool = True,
+    eval_num_loops: int | None = None,
     log_every: int = 500,
 ) -> Dict[str, float]:
     training = optimizer is not None
@@ -102,9 +103,14 @@ def run_epoch(
                 dtype=amp_dtype,
                 enabled=use_amp and device.type == "cuda",
             ):
-                # During training, encode uses randomized T ~ Uniform(min_loops, max_loops) + T-BPTT.
-                # During eval, encode uses dynamic fixed-point halting!
-                z_cat = model.encode(ast_cat)
+                if training:
+                    z_cat = model.encode(ast_cat)
+                else:
+                    z_cat = model.encode(
+                        ast_cat,
+                        num_loops=eval_num_loops,
+                        dynamic_halt=(eval_num_loops is None),
+                    )
                 loop_sum += model.encoder.last_loops_run
                 fp_delta_sq = model.encoder.last_delta_sq
                 z_a, z_eq, z_best, z_neg = z_cat.split(B, dim=0)
@@ -131,8 +137,6 @@ def run_epoch(
                     weights,
                 )
                 if training and fp_delta_sq is not None:
-                    # Gentle fixed-point contraction nudge so autonomous loops converge cleanly
-                    loss = loss + 0.03 * fp_delta_sq
                     metrics["fp_rms"] = model.encoder.last_delta_rms
 
             if training:
@@ -247,7 +251,14 @@ def main() -> None:
             model, train_ds, args.batch_size, weights, device,
             optimizer=optimizer, scheduler=scheduler,
         )
-        va = run_epoch(model, val_ds, args.batch_size, weights, device, optimizer=None)
+        va = run_epoch(
+            model, val_ds, args.batch_size, weights, device,
+            optimizer=None, eval_num_loops=cfg.enc_loops,
+        )
+        va_halt = run_epoch(
+            model, val_ds, args.batch_size, weights, device,
+            optimizer=None, eval_num_loops=None,
+        )
         dt = time.time() - t0
 
         margin = va["dist_neg"] - va["dist_eq"]
@@ -255,14 +266,32 @@ def main() -> None:
         score = cos_gap + 0.5 * margin
         print(
             f"Epoch {epoch:02d}/{args.epochs} ({dt:.1f}s) | "
-            f"tr={tr['loss']:.3f} val={va['loss']:.3f} halt_T={va['avg_loops']:.1f} | "
+            f"tr={tr['loss']:.3f} val(T={cfg.enc_loops})={va['loss']:.3f} "
+            f"val(halt={va_halt['avg_loops']:.1f})={va_halt['loss']:.3f} | "
             f"dist(eq={va['dist_eq']:.3f}, best={va['dist_best']:.3f}, neg={va['dist_neg']:.3f}, gap={margin:+.3f}) | "
             f"cos(eq={va['cos_eq']:.3f}, neg={va['cos_neg']:.3f}, gap={cos_gap:+.3f}) | "
-            f"std={va['z_std']:.3f}",
+            f"std={va['z_std']:.3f} (halt_std={va_halt['z_std']:.3f})",
             flush=True,
         )
 
-        rec = {"epoch": epoch, "train": tr, "val": va, "margin": margin, "cos_gap": cos_gap}
+        # Collapse kill-switch: never burn cloud GPU budget on a collapsed representation
+        if va["z_std"] < 0.30 or va_halt["z_std"] < 0.30:
+            raise RuntimeError(
+                f"Collapse detected at epoch {epoch}: std={va['z_std']:.3f}, halt_std={va_halt['z_std']:.3f}"
+            )
+        if epoch >= 2 and len(train_ds) >= 100_000 and cos_gap < 0.0:
+            raise RuntimeError(
+                f"Negative separation at epoch {epoch} on large dataset: cos_gap={cos_gap:+.3f}"
+            )
+
+        rec = {
+            "epoch": epoch,
+            "train": tr,
+            "val": va,
+            "val_halt": va_halt,
+            "margin": margin,
+            "cos_gap": cos_gap,
+        }
         history.append(rec)
 
         if score > best_val_score:
@@ -273,6 +302,7 @@ def main() -> None:
                     "state_dict": model.state_dict(),
                     "epoch": epoch,
                     "val_metrics": va,
+                    "val_halt_metrics": va_halt,
                     "history": history,
                 },
                 out_path,

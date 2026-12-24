@@ -31,14 +31,14 @@ class ModelConfig:
     vocab_size: int = VOCAB_SIZE
     d_model: int = 384
     enc_layers: int = 2
-    enc_loops: int = 6          # default eval loop count when dynamic halting is disabled
+    enc_loops: int = 4          # canonical eval loop count when dynamic halting is disabled
     enc_dynamic_loops: bool = True
     enc_min_loops: int = 2
-    enc_max_loops: int = 10
-    enc_bptt_loops: int = 3
+    enc_max_loops: int = 6
+    enc_bptt_loops: int = 4
     halt_min_loops: int = 3
-    halt_max_loops: int = 16
-    halt_eps: float = 0.03
+    halt_max_loops: int = 12
+    halt_eps: float = 0.08
     enc_heads: int = 8
     enc_ff: int = 1536
     enc_dropout: float = 0.05
@@ -235,10 +235,12 @@ class ASTEncoder(nn.Module):
             ]
         )
 
-        # Autonomous input-injected recurrence (no finite step embedding -> unlimited unrolling!)
-        self.loop_inj_norm = nn.LayerNorm(cfg.d_model)
-        self.loop_inj_gate = nn.Parameter(torch.tensor(0.35))
-        self.loop_update_alpha = nn.Parameter(torch.tensor(0.75))
+        # Autonomous Huginn-style input-injected recurrence (no finite step embedding -> unlimited unrolling!)
+        self.state_norm = nn.LayerNorm(cfg.d_model)
+        self.input_norm = nn.LayerNorm(cfg.d_model)
+        self.inj_proj = nn.Linear(cfg.d_model * 2, cfg.d_model)
+        # Learnable per-channel residual gate initialized near 0.5 for smooth convergence
+        self.loop_gate = nn.Parameter(torch.zeros(cfg.d_model))
 
         self.norm = nn.LayerNorm(cfg.d_model)
         self.pool_attn = nn.Linear(cfg.d_model, 1)
@@ -261,14 +263,14 @@ class ASTEncoder(nn.Module):
         if first:
             h = x
         else:
-            # Input-anchored autonomous state transition prevents drift across arbitrary unroll depth
-            h = self.loop_inj_norm(x + self.loop_inj_gate * x0)
+            # Always re-inject unit-normalized x0 alongside unit-normalized state x
+            # so x can never drown out x0 or collapse to a program-independent constant!
+            h = self.inj_proj(torch.cat([self.state_norm(x), self.input_norm(x0)], dim=-1))
         for layer in self.layers:
             h = layer(h, attn_mask)
         if first:
             return h
-        # Damped residual state update encourages clean fixed-point convergence
-        alpha = torch.sigmoid(self.loop_update_alpha)
+        alpha = torch.sigmoid(self.loop_gate).view(1, 1, -1)
         return (1.0 - alpha) * x + alpha * h
 
     def forward(
@@ -335,15 +337,17 @@ class ASTEncoder(nn.Module):
                 x = x0
                 loops_done = 0
                 delta_rms = 1.0
+                prev_normed = self.norm(x0)
                 for t in range(max_l):
-                    prev = x
                     x = self._run_one_loop(x, x0, attn_mask, first=(t == 0))
                     loops_done = t + 1
+                    cur_normed = self.norm(x)
                     if loops_done >= min_l:
-                        diff = (x.float() - prev.float()) * valid_f
+                        diff = (cur_normed.float() - prev_normed.float()) * valid_f
                         delta_rms = float(torch.sqrt((diff * diff).sum() / denom + 1e-8).item())
                         if delta_rms < eps:
                             break
+                    prev_normed = cur_normed
                 self.last_loops_run = loops_done
                 self.last_delta_rms = delta_rms
             else:
