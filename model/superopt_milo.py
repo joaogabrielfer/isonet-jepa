@@ -62,6 +62,7 @@ def main() -> None:
     parser.add_argument("--jepa-ckpt", type=str, default="checkpoints/v3/jepa_v3.pt")
     parser.add_argument("--dec-ckpt", type=str, default="checkpoints/v3/decoder_v3.pt")
     parser.add_argument("--aux-ckpt", type=str, default=None)
+    parser.add_argument("--max-perf", action="store_true", default=True)
     parser.add_argument("--target", type=str, default="cranelift", choices=["milo-vm", "cranelift"])
     parser.add_argument("--trap-overflow", action="store_true", default=True)
     parser.add_argument("--no-trap-overflow", dest="trap_overflow", action="store_false")
@@ -99,9 +100,11 @@ def main() -> None:
 
     energy_head = None
     flow_head = None
+    default_aux = Path(args.dec_ckpt).parent / "aux_heads_v3.pt"
+    aux_path = args.aux_ckpt if args.aux_ckpt else (str(default_aux) if default_aux.exists() else None)
     aux_src = (
-        torch.load(args.aux_ckpt, map_location=device, weights_only=False)
-        if args.aux_ckpt
+        torch.load(aux_path, map_location=device, weights_only=False)
+        if aux_path
         else dec_ckpt
     )
     if "energy_head_state_dict" in aux_src:
@@ -167,6 +170,7 @@ def main() -> None:
                 trap_overflow=args.trap_overflow,
                 energy_head=energy_head,
                 flow_head=flow_head,
+                max_perf=args.max_perf,
             )
             jr2 = superoptimize_program(
                 backbone,
@@ -176,7 +180,7 @@ def main() -> None:
                 ec["best_expr_tokens"],
                 ty_toks,
                 device,
-                beam_size=4,
+                beam_size=6,
                 probes=16,
                 max_expr_depth=7,
                 max_decode_steps=max(84, len(orig_toks) + 8),
@@ -184,6 +188,7 @@ def main() -> None:
                 trap_overflow=args.trap_overflow,
                 energy_head=energy_head,
                 flow_head=flow_head,
+                max_perf=args.max_perf,
             )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 

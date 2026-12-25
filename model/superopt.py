@@ -55,6 +55,7 @@ class SuperoptResult:
     elapsed_ms: float
     orig_pretty: str = ""
     best_pretty: str = ""
+    proven_candidates: Optional[List[Tuple[List[int], int, int, int]]] = None
 
 
 def _pad_single(
@@ -91,23 +92,33 @@ def optimize_latents(
     energy_head: Optional[EquivEnergyHead] = None,
     flow_head: Optional[LatentFlowHead] = None,
     energy_weight: float = 0.60,
+    extra_seeds: Optional[List[torch.Tensor]] = None,
+    max_perf: bool = False,
 ) -> torch.Tensor:
     """Search the semantic equivalence basin around `z0` for lower 3-axis cost `[M, d_model]`.
 
     When `energy_head` is supplied, adds the learned curved equivalence-basin barrier
     `energy_weight * softplus(E_equiv(z0, z))` to both GD and CEM.
-    When `flow_head` is supplied, also rolls out 4 multi-modal Conditional Flow Matching
-    trajectories (`z0 -> z_best`) in 6 Euler ODE steps (< 2 ms) for zero-shot global jumps.
+    When `flow_head` is supplied, also rolls out multi-modal Conditional Flow Matching
+    trajectories (`z0 -> z_best`) in Euler ODE steps (< 2 ms) for zero-shot global jumps.
+    When `max_perf=True`, uses wider Flow/GD/CEM search budgets for maximum pre-retraining quality.
     """
     device = z0.device
+    if max_perf:
+        alphas = (0.05, 0.15, 0.45, 1.2)
+        gd_steps = max(gd_steps, 48)
     latents: List[torch.Tensor] = [z0.detach().clone()]
+    if extra_seeds:
+        for zs in extra_seeds:
+            latents.append(zs.detach().clone())
 
     with torch.no_grad():
         zeros = torch.zeros_like(z0).unsqueeze(0)
         z_pred = backbone.predictor(z0.unsqueeze(0), zeros, mode=0)[0]
         latents.append(z_pred.detach().clone())
 
-        # Conditional Flow Matching multi-modal trajectories (deterministic + 3 exploratory modes)
+        # Conditional Flow Matching multi-modal trajectories (deterministic + exploratory modes)
+        flow_starts: List[torch.Tensor] = []
         if flow_head is not None:
             c0 = cost_head(z0.unsqueeze(0))[0].clamp(min=0.0)
             c_targets = torch.stack(
@@ -119,14 +130,26 @@ def optimize_latents(
                 ],
                 dim=0,
             )
-            z_flows = flow_head.sample(z0, c_targets, steps=6, noise_std=0.08)
+            ode_steps = 8 if max_perf else 6
+            z_flows = flow_head.sample(z0, c_targets, steps=ode_steps, noise_std=0.08)
             for i in range(z_flows.shape[0]):
                 latents.append(z_flows[i].detach().clone())
+            flow_starts.append(z_flows[0].detach().clone())
+            if max_perf:
+                # Extra wider-exploration flow batch + flow from deepest loop seed
+                z_flows_wide = flow_head.sample(z0, c_targets, steps=ode_steps, noise_std=0.16)
+                for i in range(z_flows_wide.shape[0]):
+                    latents.append(z_flows_wide[i].detach().clone())
+                flow_starts.append(z_flows[1].detach().clone())
+                if extra_seeds:
+                    z_deep = extra_seeds[-1]
+                    z_deep_flow = flow_head.sample(z_deep, c_targets[:2], steps=ode_steps, noise_std=0.06)
+                    for i in range(z_deep_flow.shape[0]):
+                        latents.append(z_deep_flow[i].detach().clone())
 
-    starts = [z0.detach(), z_pred.detach()]
-    if flow_head is not None:
-        # Also seed GD from the deterministic flow endpoint for hybrid Flow -> Energy-GD refinement!
-        starts.append(latents[2])
+    starts = [z0.detach(), z_pred.detach()] + flow_starts
+    if extra_seeds and max_perf:
+        starts.append(extra_seeds[-1].detach())
     batch_starts, batch_alphas = [], []
     for st in starts:
         for a in alphas:
@@ -169,10 +192,12 @@ def optimize_latents(
             best_idx = int(scores0.argmin().item())
             mu = z_opt[best_idx].detach().clone()
             sigma = torch.full_like(mu, 0.25)
-            z0_pop = z0.unsqueeze(0).expand(64, -1)
-            for _ in range(4):
+            pop_sz = 96 if max_perf else 64
+            cem_iters = 5 if max_perf else 4
+            z0_pop = z0.unsqueeze(0).expand(pop_sz, -1)
+            for _ in range(cem_iters):
                 pop = mu.unsqueeze(0) + sigma.unsqueeze(0) * torch.randn(
-                    (64, mu.shape[0]), device=device
+                    (pop_sz, mu.shape[0]), device=device
                 )
                 bp = (
                     energy_weight * energy_head.barrier(z0_pop, pop)
@@ -184,7 +209,7 @@ def optimize_latents(
                     + 0.5 * ((pop - z0_pop) ** 2).mean(dim=-1)
                     + bp
                 )
-                elite_idx = torch.topk(scores, k=12, largest=False).indices
+                elite_idx = torch.topk(scores, k=16 if max_perf else 12, largest=False).indices
                 elites = pop[elite_idx]
                 mu = elites.mean(dim=0)
                 sigma = elites.std(dim=0).clamp(min=0.05)
@@ -213,9 +238,19 @@ def superoptimize_program(
     dup_weight: float = 0.20,
     energy_head: Optional[EquivEnergyHead] = None,
     flow_head: Optional[LatentFlowHead] = None,
+    max_perf: bool = False,
+    rounds: int = 1,
 ) -> SuperoptResult:
-    """Run batched KV-cached latent-space superoptimization + 64-bit Z3 verification."""
+    """Run batched KV-cached latent-space superoptimization + 64-bit Z3 verification.
+
+    When `max_perf=True`, enables test-time compute scaling (multi-loop encoder ensemble
+    at T=8 and T=12), wider Flow+Energy-GD+CEM search, cost-annealed decoder queries,
+    and multi-round iterative refinement (default `rounds=2` when `max_perf=True` and
+    `rounds` is left at 1).
+    """
     t0 = time.perf_counter()
+    eff_rounds = max(rounds, 2) if max_perf else rounds
+    eff_beam = max(beam_size, 10) if max_perf else beam_size
 
     orig_info = verifier.cost(orig_tokens, probes=probes)
     orig_steps = int(orig_info["total_trace_steps"])
@@ -224,51 +259,6 @@ def superoptimize_program(
     orig_simd = bool(orig_info.get("uses_simd", tokens_use_simd(orig_tokens)))
     orig_pretty = orig_info.get("pretty", "")
 
-    with torch.no_grad():
-        max_enc_len = min(backbone.cfg.max_seq_len, max(84, len(orig_tokens) + 4))
-        tok_t = _pad_single(orig_tokens, max_len=max_enc_len, device=device)
-        z0 = backbone.encode(
-            tok_t,
-            num_loops=num_loops,
-            dynamic_halt=(num_loops is None),
-            halt_eps=halt_eps,
-        )[0].float()
-        loops_run = backbone.encoder.last_loops_run
-
-    search_latents = optimize_latents(
-        backbone,
-        cost_head,
-        z0,
-        space_weight=space_weight,
-        dup_weight=dup_weight,
-        energy_head=energy_head,
-        flow_head=flow_head,
-    )  # [M, d_model]
-
-    # Build batched (latent, target_cost) queries: all M latents at predicted feasible cost,
-    # plus 2 ambitious low-cost queries on z0 and z_pred — decoded in ONE batched KV-cached pass!
-    with torch.no_grad():
-        c_preds = cost_head(search_latents).clamp(min=0.0)  # [M, 3]
-        ambitious_delta = torch.tensor([0.6, 0.4, 0.4], device=device)
-        extra_latents = search_latents[:2]
-        extra_costs = (c_preds[:2] - ambitious_delta).clamp(min=0.0)
-
-        all_latents = torch.cat([search_latents, extra_latents], dim=0)
-        all_costs = torch.cat([c_preds, extra_costs], dim=0)
-
-    decoded = type_masked_beam_search_batch(
-        decoder,
-        all_latents,
-        type_tokens_raw,
-        target_costs=all_costs,
-        beam_size=beam_size,
-        max_steps=max_decode_steps,
-        max_expr_depth=max_expr_depth,
-        length_penalty=0.08,
-    )
-
-    ordered_cands = sorted(decoded, key=lambda kv: (len(kv[0]), -kv[1]))
-
     best_tokens = orig_tokens
     best_steps = orig_steps
     best_peak = orig_peak
@@ -276,35 +266,109 @@ def superoptimize_program(
     best_simd = orig_simd
     best_pretty = orig_pretty
     best_smt = True
+    loops_run = 0
     checked = 0
+    seen_cands = {tuple(orig_tokens)}
+    proven_cands: List[Tuple[List[int], int, int, int]] = []
 
-    for cand_toks, _sc in ordered_cands:
-        if cand_toks == orig_tokens:
-            continue
-        checked += 1
-        res = verifier.verify(
-            orig_tokens,
-            cand_toks,
-            probes=probes,
-            smt_prove=smt_prove,
-            smt_timeout_ms=1000,
-            trap_overflow=trap_overflow,
+    current_seed = orig_tokens
+    for r_idx in range(eff_rounds):
+        with torch.no_grad():
+            max_enc_len = min(backbone.cfg.max_seq_len, max(84, len(current_seed) + 4))
+            tok_t = _pad_single(current_seed, max_len=max_enc_len, device=device)
+            z0 = backbone.encode(
+                tok_t,
+                num_loops=num_loops,
+                dynamic_halt=(num_loops is None),
+                halt_eps=halt_eps,
+            )[0].float()
+            if r_idx == 0:
+                loops_run = backbone.encoder.last_loops_run
+            extra_seeds: List[torch.Tensor] = []
+            if max_perf and num_loops is None:
+                # Test-time compute scaling: deeper fixed loop passes (T=8, T=12)
+                for extra_t in (8, 12):
+                    if extra_t != backbone.encoder.last_loops_run:
+                        z_t = backbone.encode(tok_t, num_loops=extra_t, dynamic_halt=False)[0].float()
+                        extra_seeds.append(z_t)
+
+        search_latents = optimize_latents(
+            backbone,
+            cost_head,
+            z0,
+            space_weight=space_weight,
+            dup_weight=dup_weight,
+            energy_head=energy_head,
+            flow_head=flow_head,
+            extra_seeds=extra_seeds,
+            max_perf=max_perf,
+        )  # [M, d_model]
+
+        # Build batched (latent, target_cost) queries: all M latents at predicted feasible cost,
+        # plus ambitious low-cost queries — decoded in ONE batched KV-cached pass!
+        with torch.no_grad():
+            c_preds = cost_head(search_latents).clamp(min=0.0)  # [M, 3]
+            ambitious_delta = torch.tensor([0.6, 0.4, 0.4], device=device)
+            extra_latents_list = [search_latents[:2]]
+            extra_costs_list = [(c_preds[:2] - ambitious_delta).clamp(min=0.0)]
+            if max_perf:
+                # Zero-cost ambitious target on top Flow / GD latents
+                top_idx = torch.topk(_scalar_cost(cost_head, search_latents, space_weight, dup_weight), k=min(4, search_latents.shape[0]), largest=False).indices
+                extra_latents_list.append(search_latents[top_idx])
+                extra_costs_list.append(torch.zeros((top_idx.shape[0], c_preds.shape[1]), device=device))
+
+            all_latents = torch.cat([search_latents] + extra_latents_list, dim=0)
+            all_costs = torch.cat([c_preds] + extra_costs_list, dim=0)
+
+        decoded = type_masked_beam_search_batch(
+            decoder,
+            all_latents,
+            type_tokens_raw,
+            target_costs=all_costs,
+            beam_size=eff_beam if r_idx == 0 else max(6, eff_beam - 2),
+            max_steps=max_decode_steps,
+            max_expr_depth=max_expr_depth,
+            length_penalty=0.08,
         )
-        if not res.get("ok") or not res.get("fuzz_equiv"):
-            continue
-        if smt_prove and not res.get("smt_proven"):
-            continue
-        cand_steps = int(res["cand_steps"])
-        cand_peak = int(res["cand_peak_nodes"])
-        cand_dup = int(res.get("cand_dup_count", 0))
-        if (cand_steps, cand_peak, cand_dup) < (best_steps, best_peak, best_dup):
-            best_steps = cand_steps
-            best_peak = cand_peak
-            best_dup = cand_dup
-            best_simd = bool(res.get("cand_uses_simd", tokens_use_simd(cand_toks)))
-            best_tokens = cand_toks
-            best_pretty = res.get("cand_pretty", "")
-            best_smt = bool(res.get("smt_proven")) if smt_prove else True
+
+        ordered_cands = sorted(decoded, key=lambda kv: (len(kv[0]), -kv[1]))
+        improved_this_round = False
+
+        for cand_toks, _sc in ordered_cands:
+            key = tuple(cand_toks)
+            if key in seen_cands:
+                continue
+            seen_cands.add(key)
+            checked += 1
+            res = verifier.verify(
+                orig_tokens,
+                cand_toks,
+                probes=probes,
+                smt_prove=smt_prove,
+                smt_timeout_ms=1200 if max_perf else 1000,
+                trap_overflow=trap_overflow,
+            )
+            if not res.get("ok") or not res.get("fuzz_equiv"):
+                continue
+            if smt_prove and not res.get("smt_proven"):
+                continue
+            cand_steps = int(res["cand_steps"])
+            cand_peak = int(res["cand_peak_nodes"])
+            cand_dup = int(res.get("cand_dup_count", 0))
+            proven_cands.append((cand_toks, cand_steps, cand_peak, cand_dup))
+            if (cand_steps, cand_peak, cand_dup) < (best_steps, best_peak, best_dup):
+                best_steps = cand_steps
+                best_peak = cand_peak
+                best_dup = cand_dup
+                best_simd = bool(res.get("cand_uses_simd", tokens_use_simd(cand_toks)))
+                best_tokens = cand_toks
+                best_pretty = res.get("cand_pretty", "")
+                best_smt = bool(res.get("smt_proven")) if smt_prove else True
+                improved_this_round = True
+
+        if not improved_this_round or best_tokens == current_seed:
+            break
+        current_seed = best_tokens
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     return SuperoptResult(
@@ -327,6 +391,7 @@ def superoptimize_program(
         elapsed_ms=elapsed_ms,
         orig_pretty=orig_pretty,
         best_pretty=best_pretty,
+        proven_candidates=proven_cands,
     )
 
 
@@ -396,6 +461,7 @@ def main() -> None:
     parser.add_argument("--halt-eps", type=float, default=None)
     parser.add_argument("--trap-overflow", action="store_true")
     parser.add_argument("--no-smt", action="store_true")
+    parser.add_argument("--max-perf", action="store_true")
     parser.add_argument("--ledger", type=str, default="data/selfplay_ledger.jsonl")
     parser.add_argument("--out", type=str, default="runs/superopt_v3.json")
     args = parser.parse_args()
@@ -421,9 +487,11 @@ def main() -> None:
 
     energy_head: Optional[EquivEnergyHead] = None
     flow_head: Optional[LatentFlowHead] = None
+    default_aux = Path(args.dec_ckpt).parent / "aux_heads_v3.pt"
+    aux_path = args.aux_ckpt if args.aux_ckpt else (str(default_aux) if default_aux.exists() else None)
     aux_src = (
-        torch.load(args.aux_ckpt, map_location=device, weights_only=False)
-        if args.aux_ckpt
+        torch.load(aux_path, map_location=device, weights_only=False)
+        if aux_path
         else dec_ckpt
     )
     if "energy_head_state_dict" in aux_src:
@@ -489,6 +557,7 @@ def main() -> None:
                 halt_eps=args.halt_eps,
                 energy_head=energy_head,
                 flow_head=flow_head,
+                max_perf=args.max_perf,
             )
             jepa_rows.append(jr.__dict__)
 
@@ -565,6 +634,9 @@ def main() -> None:
                     trap_overflow=args.trap_overflow,
                     num_loops=args.num_loops,
                     halt_eps=args.halt_eps,
+                    energy_head=energy_head,
+                    flow_head=flow_head,
+                    max_perf=args.max_perf,
                 )
                 e2j_ms += jr2.elapsed_ms
                 if (jr2.best_steps, jr2.best_peak_nodes, jr2.best_dup_count) < (
