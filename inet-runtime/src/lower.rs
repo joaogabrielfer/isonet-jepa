@@ -95,6 +95,7 @@ fn lower_into(
             lower_into(net, arg, level + 1, Port::new(app, 1), env);
         }
         Expr::Neg(a) => lower_unop(net, UnOpKind::Neg, a, level, target, env),
+        Expr::Abs(a) => lower_unop(net, UnOpKind::Abs, a, level, target, env),
         Expr::Not(a) => lower_unop(net, UnOpKind::Not, a, level, target, env),
         Expr::VSplat(a) => lower_unop(net, UnOpKind::VSplat, a, level, target, env),
         Expr::VExt0(a) => lower_unop(net, UnOpKind::VExt0, a, level, target, env),
@@ -102,6 +103,8 @@ fn lower_into(
         Expr::Add(a, b) => lower_binop(net, BinOpKind::Add, a, b, level, target, env),
         Expr::Sub(a, b) => lower_binop(net, BinOpKind::Sub, a, b, level, target, env),
         Expr::Mul(a, b) => lower_binop(net, BinOpKind::Mul, a, b, level, target, env),
+        Expr::Div(a, b) => lower_binop(net, BinOpKind::Div, a, b, level, target, env),
+        Expr::Rem(a, b) => lower_binop(net, BinOpKind::Rem, a, b, level, target, env),
         Expr::BitAnd(a, b) => lower_binop(net, BinOpKind::BitAnd, a, b, level, target, env),
         Expr::BitOr(a, b) => lower_binop(net, BinOpKind::BitOr, a, b, level, target, env),
         Expr::BitXor(a, b) => lower_binop(net, BinOpKind::BitXor, a, b, level, target, env),
@@ -110,6 +113,7 @@ fn lower_into(
         Expr::Min(a, b) => lower_binop(net, BinOpKind::Min, a, b, level, target, env),
         Expr::Max(a, b) => lower_binop(net, BinOpKind::Max, a, b, level, target, env),
         Expr::Eq(a, b) => lower_binop(net, BinOpKind::Eq, a, b, level, target, env),
+        Expr::Ne(a, b) => lower_binop(net, BinOpKind::Ne, a, b, level, target, env),
         Expr::Lt(a, b) => lower_binop(net, BinOpKind::Lt, a, b, level, target, env),
         Expr::Le(a, b) => lower_binop(net, BinOpKind::Le, a, b, level, target, env),
         Expr::VPack(a, b) => lower_binop(net, BinOpKind::VPack, a, b, level, target, env),

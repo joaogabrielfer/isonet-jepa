@@ -15,12 +15,19 @@ from model.architecture import ASTDecoder, ASTJepaBackbone, ModelConfig
 from model.dataset import ASTJepaDataset
 from model.verifier_client import VerifierClient
 from model.vocab import (
+    ID_ABS,
     ID_ADD,
     ID_BOS,
+    ID_DIV,
     ID_EOS,
+    ID_IF,
     ID_INT_BASE,
+    ID_INT_V4_BASE,
     ID_LAM,
+    ID_LT,
+    ID_NEG,
     ID_PAD,
+    ID_REM,
     ID_T_INT,
     ID_VAR_BASE,
     TypeMaskDecoder,
@@ -127,10 +134,48 @@ def test_python_mask_kv_cache_and_z3_v3() -> None:
         c_trap = client.verify(comm_l, comm_r, probes=8, smt_prove=True, trap_overflow=True)
         assert c_trap["smt_proven"] is True, f"Expected commutativity proven in trap_overflow mode: {c_trap}"
 
+        # 5. Milo-Core v4 range-conditioned Z3 proof test:
+        #    (a + b) + c == a + (b + c) under trap_overflow=True with bounds [-1000, 1000] -> PROVEN!
+        r_bounded_assoc = client.verify(
+            assoc_l,
+            assoc_r,
+            probes=8,
+            smt_prove=True,
+            trap_overflow=True,
+            param_bounds=[(-1000, 1000), (-1000, 1000), (-1000, 1000)],
+        )
+        assert r_bounded_assoc["smt_proven"] is True, (
+            f"Expected bounded assoc proven under trap_overflow: {r_bounded_assoc}"
+        )
+
+        # 6. Real bzip2 u32 wrap elimination under range precondition:
+        #    `(x + 8) % 4294967296` vs `x + 8` (ID_INT_V4_BASE + 15 == 4294967296, ID_INT_BASE + 24 == 8)
+        wrap_u32 = [ID_LAM, ID_T_INT, ID_REM, ID_ADD, ID_VAR_BASE, ID_INT_BASE + 24, ID_INT_V4_BASE + 15]
+        no_wrap = [ID_LAM, ID_T_INT, ID_ADD, ID_VAR_BASE, ID_INT_BASE + 24]
+        r_u32_unbounded = client.verify(wrap_u32, no_wrap, probes=8, smt_prove=True, trap_overflow=True)
+        assert not r_u32_unbounded["smt_proven"], f"Unbounded u32 wrap removal must be rejected: {r_u32_unbounded}"
+        r_u32_bounded = client.verify(
+            wrap_u32,
+            no_wrap,
+            probes=8,
+            smt_prove=True,
+            trap_overflow=True,
+            param_bounds=[(0, 1_000_000)],
+        )
+        assert r_u32_bounded["smt_proven"] is True, (
+            f"Bounded u32 wrap removal must be proven by Z3: {r_u32_bounded}"
+        )
+
+        # 7. Native `abs(x)` == `if x < 0 then -x else x` under trap_overflow=True (both trap at i64::MIN!)
+        if_abs = [ID_LAM, ID_T_INT, ID_IF, ID_LT, ID_VAR_BASE, ID_INT_BASE + 16, ID_NEG, ID_VAR_BASE, ID_VAR_BASE]
+        op_abs = [ID_LAM, ID_T_INT, ID_ABS, ID_VAR_BASE]
+        r_abs = client.verify(if_abs, op_abs, probes=8, smt_prove=True, trap_overflow=True)
+        assert r_abs["smt_proven"] is True, f"Expected Abs == if-abs under trap_overflow: {r_abs}"
+
     print(
-        f"[OK] Milo-Core v3 Python stack verified: 400 dataset ASTs + 60 random rollouts matched Rust 100%, "
+        f"[OK] Milo-Core v4 Python stack verified: 400 dataset ASTs + 60 random v4 rollouts matched Rust 100%, "
         f"KV-cache max_diff={max_diff:.2e}, Z3 proved {z3_proven}/60 equiv + caught 10/10 hard negs, "
-        f"and trap_overflow cleanly rejected (a+b)+c -> a+(b+c) while proving a+b == b+a!"
+        f"trap_overflow + param_bounds proved bounded assoc, u32 wrap elimination, and native Abs!"
     )
 
 

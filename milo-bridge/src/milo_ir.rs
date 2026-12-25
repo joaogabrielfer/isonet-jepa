@@ -14,6 +14,8 @@ pub const CTOR_NONE: u32 = 3;
 pub enum MiloUnaryOp {
     Neg,
     Not,
+    /// Native branchless `iabs` (Cranelift `iabs`; desugared to `If` on `MiloVm`).
+    Abs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +23,8 @@ pub enum MiloBinOp {
     Add,
     Sub,
     Mul,
+    Div,
+    Rem,
     Eq,
     Ne,
     Lt,
@@ -33,6 +37,8 @@ pub enum MiloBinOp {
     BitXor,
     Shl,
     Shr,
+    Min,
+    Max,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -214,6 +220,15 @@ fn eval_milo_expr(
                     }
                 }
                 (MiloUnaryOp::Not, MiloValue::Bool(b)) => Ok(MiloValue::Bool(!b)),
+                (MiloUnaryOp::Abs, MiloValue::Int(n)) => {
+                    if trap {
+                        n.checked_abs()
+                            .map(MiloValue::Int)
+                            .ok_or(MiloEvalError::OverflowTrap)
+                    } else {
+                        Ok(MiloValue::Int(n.wrapping_abs()))
+                    }
+                }
                 _ => Err(MiloEvalError::TypeMismatch("unary op")),
             }
         }
@@ -245,6 +260,20 @@ fn eval_milo_expr(
                         MiloValue::Int(a.wrapping_mul(b))
                     }
                 }
+                MiloBinOp::Div => {
+                    if trap {
+                        MiloValue::Int(a.checked_div(b).ok_or(MiloEvalError::OverflowTrap)?)
+                    } else {
+                        MiloValue::Int(a.checked_div(b).unwrap_or(0))
+                    }
+                }
+                MiloBinOp::Rem => {
+                    if trap {
+                        MiloValue::Int(a.checked_rem(b).ok_or(MiloEvalError::OverflowTrap)?)
+                    } else {
+                        MiloValue::Int(a.checked_rem(b).unwrap_or(0))
+                    }
+                }
                 MiloBinOp::Eq => MiloValue::Bool(a == b),
                 MiloBinOp::Ne => MiloValue::Bool(a != b),
                 MiloBinOp::Lt => MiloValue::Bool(a < b),
@@ -256,6 +285,8 @@ fn eval_milo_expr(
                 MiloBinOp::BitXor => MiloValue::Int(a ^ b),
                 MiloBinOp::Shl => MiloValue::Int(a.wrapping_shl((b & 63) as u32)),
                 MiloBinOp::Shr => MiloValue::Int(a.wrapping_shr((b & 63) as u32)),
+                MiloBinOp::Min => MiloValue::Int(a.min(b)),
+                MiloBinOp::Max => MiloValue::Int(a.max(b)),
             };
             Ok(out)
         }

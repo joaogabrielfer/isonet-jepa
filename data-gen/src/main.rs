@@ -86,6 +86,10 @@ struct Args {
     /// Optional lowered Milo IR JSON dump (`milo-bridge dump-kernels` / `milo --dump-pure-ir`).
     #[arg(long)]
     milo_kernels: Option<PathBuf>,
+
+    /// Optional Z3-proven optimization pairs JSON (`llvm.pairs.json` / `pairs_v4.json`).
+    #[arg(long)]
+    pairs_json: Option<PathBuf>,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -103,6 +107,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         mixed_depth: args.mixed_depth,
         replay_ledger: args.replay_ledger,
         milo_kernels: args.milo_kernels,
+        pairs_json: args.pairs_json,
         synth: GenConfig {
             min_depth: args.min_depth,
             max_depth: args.max_depth,

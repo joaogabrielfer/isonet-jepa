@@ -62,8 +62,12 @@ def type_masked_beam_search_batch(
     base_mem, base_mem_mask = decoder.build_memory(latents, type_tensor, target_cost=cost_t)
     base_cross_kv = decoder.precompute_cross_kv(base_mem)  # list of (ck [M,H,S,Dh], cv [M,H,S,Dh])
 
+    allow_v4 = getattr(decoder.cfg, "vocab_version", 3) >= 4
     init_masker = TypeMaskDecoder(
-        target_type, max_expr_depth=max_expr_depth, max_type_depth=max_type_depth
+        target_type,
+        max_expr_depth=max_expr_depth,
+        max_type_depth=max_type_depth,
+        allow_v4=allow_v4,
     )
     active: List[_BeamSlot] = [
         _BeamSlot(group_id=g, score=0.0, last_tok=ID_BOS, masker=init_masker.clone())

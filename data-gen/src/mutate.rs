@@ -68,9 +68,25 @@ fn collect_mutations(expr: &Expr, env: &mut Vec<Type>, out: &mut Vec<Expr>) {
             out.push(Expr::shl((**a).clone(), (**b).clone()));
             mutate_bin_children(a, b, env, Expr::mul, out);
         }
+        Expr::Div(a, b) => {
+            out.push(Expr::rem((**a).clone(), (**b).clone()));
+            out.push(Expr::shr((**a).clone(), (**b).clone()));
+            mutate_bin_children(a, b, env, Expr::div, out);
+        }
+        Expr::Rem(a, b) => {
+            out.push(Expr::div((**a).clone(), (**b).clone()));
+            out.push(Expr::bit_and((**a).clone(), (**b).clone()));
+            mutate_bin_children(a, b, env, Expr::rem, out);
+        }
         Expr::Neg(a) => {
             out.push((**a).clone());
+            out.push(Expr::abs((**a).clone()));
             mutate_un_child(a, env, Expr::neg, out);
+        }
+        Expr::Abs(a) => {
+            out.push((**a).clone());
+            out.push(Expr::neg((**a).clone()));
+            mutate_un_child(a, env, Expr::abs, out);
         }
         Expr::BitAnd(a, b) => {
             out.push(Expr::bit_or((**a).clone(), (**b).clone()));
@@ -105,9 +121,15 @@ fn collect_mutations(expr: &Expr, env: &mut Vec<Type>, out: &mut Vec<Expr>) {
             mutate_bin_children(a, b, env, Expr::max_expr, out);
         }
         Expr::Eq(a, b) => {
+            out.push(Expr::ne((**a).clone(), (**b).clone()));
             out.push(Expr::lt((**a).clone(), (**b).clone()));
             out.push(Expr::le((**a).clone(), (**b).clone()));
             mutate_bin_children(a, b, env, Expr::eq, out);
+        }
+        Expr::Ne(a, b) => {
+            out.push(Expr::eq((**a).clone(), (**b).clone()));
+            out.push(Expr::lt((**a).clone(), (**b).clone()));
+            mutate_bin_children(a, b, env, Expr::ne, out);
         }
         Expr::Lt(a, b) => {
             out.push(Expr::le((**a).clone(), (**b).clone()));

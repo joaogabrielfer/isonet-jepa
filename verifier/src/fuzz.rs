@@ -137,12 +137,39 @@ fn default_val(ty: &Type) -> Expr {
     }
 }
 
-/// Fast bounded equivalence check via `inet-runtime` execution over `num_probes` inputs.
-pub fn fuzz_equiv(
+/// Clamp any `Type::Int` probe arguments into `param_bounds[i] = Some((lo, hi))` so bounded
+/// fuzzing only tests valid in-range inputs while preserving exact step/node profiling.
+fn clamp_probes_to_bounds(
+    probes: &mut [Vec<Expr>],
+    param_bounds: &[Option<(i64, i64)>],
+) {
+    for (p_idx, tuple) in probes.iter_mut().enumerate() {
+        for (i, expr) in tuple.iter_mut().enumerate() {
+            if let (Expr::Int(n), Some(Some((lo, hi)))) = (expr, param_bounds.get(i)) {
+                if lo <= hi {
+                    if p_idx == 0 {
+                        *n = *lo;
+                    } else if p_idx == 1 {
+                        *n = *hi;
+                    } else if p_idx == 2 {
+                        *n = lo.saturating_add(hi.saturating_sub(*lo) / 2);
+                    } else {
+                        *n = (*n).clamp(*lo, *hi);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Fast bounded equivalence check via `inet-runtime` execution over `num_probes` inputs,
+/// optionally restricting integer probe arguments to `param_bounds`.
+pub fn fuzz_equiv_with_bounds(
     orig: &Expr,
     cand: &Expr,
     num_probes: usize,
     fuel: usize,
+    param_bounds: Option<&[Option<(i64, i64)>]>,
 ) -> Result<FuzzOutcome, FuzzError> {
     let ty_orig = check_closed(orig)?;
     let ty_cand = check_closed(cand)?;
@@ -153,7 +180,12 @@ pub fn fuzz_equiv(
         });
     }
 
-    let probes = build_fuzz_probes(&ty_orig, num_probes, 0xF022_E01F);
+    let mut probes = build_fuzz_probes(&ty_orig, num_probes, 0xF022_E01F);
+    if let Some(bounds) = param_bounds {
+        if bounds.iter().any(Option::is_some) {
+            clamp_probes_to_bounds(&mut probes, bounds);
+        }
+    }
     let p_orig = run_execution_profile(orig, &probes, fuel)?;
     let p_cand = run_execution_profile(cand, &probes, fuel)?;
 
@@ -176,4 +208,14 @@ pub fn fuzz_equiv(
         orig_dup_count: p_orig.total_dup_count,
         cand_dup_count: p_cand.total_dup_count,
     })
+}
+
+/// Fast bounded equivalence check via `inet-runtime` execution over `num_probes` inputs.
+pub fn fuzz_equiv(
+    orig: &Expr,
+    cand: &Expr,
+    num_probes: usize,
+    fuel: usize,
+) -> Result<FuzzOutcome, FuzzError> {
+    fuzz_equiv_with_bounds(orig, cand, num_probes, fuel, None)
 }

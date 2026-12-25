@@ -43,7 +43,10 @@ define_language! {
         "add" = Add([Id; 2]),
         "sub" = Sub([Id; 2]),
         "mul" = Mul([Id; 2]),
+        "div" = Div([Id; 2]),
+        "rem" = Rem([Id; 2]),
         "neg" = Neg([Id; 1]),
+        "abs" = Abs([Id; 1]),
         "band" = BitAnd([Id; 2]),
         "bor" = BitOr([Id; 2]),
         "bxor" = BitXor([Id; 2]),
@@ -52,6 +55,7 @@ define_language! {
         "min" = Min([Id; 2]),
         "max" = Max([Id; 2]),
         "eq" = Eq([Id; 2]),
+        "ne" = Ne([Id; 2]),
         "lt" = Lt([Id; 2]),
         "le" = Le([Id; 2]),
         "not" = Not([Id; 1]),
@@ -96,6 +100,10 @@ impl Analysis<CoreLang> for CoreAnalysis {
                 Some(ConstVal::Int(v)) => Some(ConstVal::Int(v.wrapping_neg())),
                 _ => None,
             },
+            CoreLang::Abs([a]) => match x(a) {
+                Some(ConstVal::Int(v)) => Some(ConstVal::Int(v.wrapping_abs())),
+                _ => None,
+            },
             CoreLang::Not([a]) => match x(a) {
                 Some(ConstVal::Bool(b)) => Some(ConstVal::Bool(!b)),
                 _ => None,
@@ -110,6 +118,18 @@ impl Analysis<CoreLang> for CoreAnalysis {
             },
             CoreLang::Mul([a, b]) => match (x(a), x(b)) {
                 (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => Some(ConstVal::Int(va.wrapping_mul(vb))),
+                _ => None,
+            },
+            CoreLang::Div([a, b]) => match (x(a), x(b)) {
+                (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => {
+                    va.checked_div(vb).map(ConstVal::Int)
+                }
+                _ => None,
+            },
+            CoreLang::Rem([a, b]) => match (x(a), x(b)) {
+                (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => {
+                    va.checked_rem(vb).map(ConstVal::Int)
+                }
                 _ => None,
             },
             CoreLang::BitAnd([a, b]) => match (x(a), x(b)) {
@@ -146,6 +166,10 @@ impl Analysis<CoreLang> for CoreAnalysis {
             },
             CoreLang::Eq([a, b]) => match (x(a), x(b)) {
                 (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => Some(ConstVal::Bool(va == vb)),
+                _ => None,
+            },
+            CoreLang::Ne([a, b]) => match (x(a), x(b)) {
+                (Some(ConstVal::Int(va)), Some(ConstVal::Int(vb))) => Some(ConstVal::Bool(va != vb)),
                 _ => None,
             },
             CoreLang::Lt([a, b]) => match (x(a), x(b)) {
@@ -294,7 +318,10 @@ pub fn add_expr(egraph: &mut EGraph<CoreLang, CoreAnalysis>, expr: &Expr) -> Id 
         Expr::Add(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Add([ra, rb])) }
         Expr::Sub(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Sub([ra, rb])) }
         Expr::Mul(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Mul([ra, rb])) }
+        Expr::Div(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Div([ra, rb])) }
+        Expr::Rem(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Rem([ra, rb])) }
         Expr::Neg(a) => { let ra = add_expr(egraph, a); egraph.add(CoreLang::Neg([ra])) }
+        Expr::Abs(a) => { let ra = add_expr(egraph, a); egraph.add(CoreLang::Abs([ra])) }
         Expr::BitAnd(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::BitAnd([ra, rb])) }
         Expr::BitOr(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::BitOr([ra, rb])) }
         Expr::BitXor(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::BitXor([ra, rb])) }
@@ -303,6 +330,7 @@ pub fn add_expr(egraph: &mut EGraph<CoreLang, CoreAnalysis>, expr: &Expr) -> Id 
         Expr::Min(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Min([ra, rb])) }
         Expr::Max(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Max([ra, rb])) }
         Expr::Eq(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Eq([ra, rb])) }
+        Expr::Ne(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Ne([ra, rb])) }
         Expr::Lt(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Lt([ra, rb])) }
         Expr::Le(a, b) => { let (ra, rb) = (add_expr(egraph, a), add_expr(egraph, b)); egraph.add(CoreLang::Le([ra, rb])) }
         Expr::Not(a) => { let ra = add_expr(egraph, a); egraph.add(CoreLang::Not([ra])) }
@@ -363,7 +391,10 @@ fn push_expr(rec: &mut RecExpr<CoreLang>, expr: &Expr) -> Id {
         Expr::Add(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Add([ra, rb])) }
         Expr::Sub(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Sub([ra, rb])) }
         Expr::Mul(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Mul([ra, rb])) }
+        Expr::Div(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Div([ra, rb])) }
+        Expr::Rem(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Rem([ra, rb])) }
         Expr::Neg(a) => { let ra = push_expr(rec, a); rec.add(CoreLang::Neg([ra])) }
+        Expr::Abs(a) => { let ra = push_expr(rec, a); rec.add(CoreLang::Abs([ra])) }
         Expr::BitAnd(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::BitAnd([ra, rb])) }
         Expr::BitOr(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::BitOr([ra, rb])) }
         Expr::BitXor(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::BitXor([ra, rb])) }
@@ -372,6 +403,7 @@ fn push_expr(rec: &mut RecExpr<CoreLang>, expr: &Expr) -> Id {
         Expr::Min(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Min([ra, rb])) }
         Expr::Max(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Max([ra, rb])) }
         Expr::Eq(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Eq([ra, rb])) }
+        Expr::Ne(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Ne([ra, rb])) }
         Expr::Lt(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Lt([ra, rb])) }
         Expr::Le(a, b) => { let (ra, rb) = (push_expr(rec, a), push_expr(rec, b)); rec.add(CoreLang::Le([ra, rb])) }
         Expr::Not(a) => { let ra = push_expr(rec, a); rec.add(CoreLang::Not([ra])) }
@@ -416,7 +448,10 @@ pub fn recexpr_to_expr(rec: &RecExpr<CoreLang>, id: Id) -> Option<Expr> {
         CoreLang::Add([a, b]) => Some(Expr::add(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
         CoreLang::Sub([a, b]) => Some(Expr::sub(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
         CoreLang::Mul([a, b]) => Some(Expr::mul(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::Div([a, b]) => Some(Expr::div(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::Rem([a, b]) => Some(Expr::rem(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
         CoreLang::Neg([a]) => Some(Expr::neg(recexpr_to_expr(rec, *a)?)),
+        CoreLang::Abs([a]) => Some(Expr::abs(recexpr_to_expr(rec, *a)?)),
         CoreLang::BitAnd([a, b]) => Some(Expr::bit_and(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
         CoreLang::BitOr([a, b]) => Some(Expr::bit_or(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
         CoreLang::BitXor([a, b]) => Some(Expr::bit_xor(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
@@ -425,6 +460,7 @@ pub fn recexpr_to_expr(rec: &RecExpr<CoreLang>, id: Id) -> Option<Expr> {
         CoreLang::Min([a, b]) => Some(Expr::min_expr(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
         CoreLang::Max([a, b]) => Some(Expr::max_expr(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
         CoreLang::Eq([a, b]) => Some(Expr::eq(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
+        CoreLang::Ne([a, b]) => Some(Expr::ne(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
         CoreLang::Lt([a, b]) => Some(Expr::lt(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
         CoreLang::Le([a, b]) => Some(Expr::le(recexpr_to_expr(rec, *a)?, recexpr_to_expr(rec, *b)?)),
         CoreLang::Not([a]) => Some(Expr::not_expr(recexpr_to_expr(rec, *a)?)),
@@ -479,7 +515,10 @@ fn extract_small_expr(
             CoreLang::Add([a, b]) => Some(Expr::add(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
             CoreLang::Sub([a, b]) => Some(Expr::sub(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
             CoreLang::Mul([a, b]) => Some(Expr::mul(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::Div([a, b]) => Some(Expr::div(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::Rem([a, b]) => Some(Expr::rem(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
             CoreLang::Neg([a]) => Some(Expr::neg(extract_small_expr(egraph, *a, max_depth - 1, visiting)?)),
+            CoreLang::Abs([a]) => Some(Expr::abs(extract_small_expr(egraph, *a, max_depth - 1, visiting)?)),
             CoreLang::BitAnd([a, b]) => Some(Expr::bit_and(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
             CoreLang::BitOr([a, b]) => Some(Expr::bit_or(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
             CoreLang::BitXor([a, b]) => Some(Expr::bit_xor(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
@@ -488,6 +527,7 @@ fn extract_small_expr(
             CoreLang::Min([a, b]) => Some(Expr::min_expr(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
             CoreLang::Max([a, b]) => Some(Expr::max_expr(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
             CoreLang::Eq([a, b]) => Some(Expr::eq(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
+            CoreLang::Ne([a, b]) => Some(Expr::ne(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
             CoreLang::Lt([a, b]) => Some(Expr::lt(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
             CoreLang::Le([a, b]) => Some(Expr::le(extract_small_expr(egraph, *a, max_depth - 1, visiting)?, extract_small_expr(egraph, *b, max_depth - 1, visiting)?)),
             CoreLang::Not([a]) => Some(Expr::not_expr(extract_small_expr(egraph, *a, max_depth - 1, visiting)?)),
@@ -572,6 +612,7 @@ fn has_free_var(expr: &Expr, target: usize) -> bool {
         Expr::Int(_) | Expr::Bool(_) | Expr::None(_) => false,
         Expr::Lam(_, body) => has_free_var(body, target + 1),
         Expr::Neg(a)
+        | Expr::Abs(a)
         | Expr::Not(a)
         | Expr::Fst(a)
         | Expr::Snd(a)
@@ -583,6 +624,8 @@ fn has_free_var(expr: &Expr, target: usize) -> bool {
         | Expr::Add(a, b)
         | Expr::Sub(a, b)
         | Expr::Mul(a, b)
+        | Expr::Div(a, b)
+        | Expr::Rem(a, b)
         | Expr::BitAnd(a, b)
         | Expr::BitOr(a, b)
         | Expr::BitXor(a, b)
@@ -591,6 +634,7 @@ fn has_free_var(expr: &Expr, target: usize) -> bool {
         | Expr::Min(a, b)
         | Expr::Max(a, b)
         | Expr::Eq(a, b)
+        | Expr::Ne(a, b)
         | Expr::Lt(a, b)
         | Expr::Le(a, b)
         | Expr::Pair(a, b)
@@ -723,6 +767,18 @@ pub fn rules(rule_set: RuleSet) -> Vec<Rewrite<CoreLang, CoreAnalysis>> {
         rewrite!("if-le-max"; "(if (le ?a ?b) ?b ?a)" => "(max ?a ?b)"),
         rewrite!("eq-comm"; "(eq ?a ?b)" => "(eq ?b ?a)"),
         rewrite!("eq-self"; "(eq ?a ?a)" => "true"),
+        rewrite!("ne-comm"; "(ne ?a ?b)" => "(ne ?b ?a)"),
+        rewrite!("ne-self"; "(ne ?a ?a)" => "false"),
+        rewrite!("not-eq-ne"; "(not (eq ?a ?b))" => "(ne ?a ?b)"),
+        rewrite!("not-ne-eq"; "(not (ne ?a ?b))" => "(eq ?a ?b)"),
+        rewrite!("if-ne-swap"; "(if (ne ?a ?b) ?t ?e)" => "(if (eq ?a ?b) ?e ?t)"),
+        rewrite!("abs-if-lt"; "(if (lt ?a 0) (neg ?a) ?a)" => "(abs ?a)"),
+        rewrite!("abs-if-le"; "(if (le 0 ?a) ?a (neg ?a))" => "(abs ?a)"),
+        rewrite!("abs-abs"; "(abs (abs ?a))" => "(abs ?a)"),
+        rewrite!("abs-neg"; "(abs (neg ?a))" => "(abs ?a)"),
+        rewrite!("div-one"; "(div ?a 1)" => "?a"),
+        rewrite!("rem-one"; "(rem ?a 1)" => "0"),
+        rewrite!("rem-idemp"; "(rem (rem ?a ?k) ?k)" => "(rem ?a ?k)"),
         rewrite!("lt-self"; "(lt ?a ?a)" => "false"),
         rewrite!("le-self"; "(le ?a ?a)" => "true"),
         rewrite!("not-not"; "(not (not ?a))" => "?a"),
@@ -819,6 +875,7 @@ impl CostFunction<CoreLang> for CraneliftApproxCost {
             | CoreLang::TArrow(_) => 0,
             CoreLang::Int(_) | CoreLang::Bool(_) | CoreLang::Var(_) | CoreLang::None(_) => 1,
             CoreLang::Neg(_)
+            | CoreLang::Abs(_)
             | CoreLang::Not(_)
             | CoreLang::BitAnd(_)
             | CoreLang::BitOr(_)
@@ -838,6 +895,7 @@ impl CostFunction<CoreLang> for CraneliftApproxCost {
             | CoreLang::Min(_)
             | CoreLang::Max(_)
             | CoreLang::Eq(_)
+            | CoreLang::Ne(_)
             | CoreLang::Lt(_)
             | CoreLang::Le(_)
             | CoreLang::VMul(_)
@@ -850,6 +908,7 @@ impl CostFunction<CoreLang> for CraneliftApproxCost {
             | CoreLang::Some(_)
             | CoreLang::MatchOpt(_) => 5,
             CoreLang::App(_) => 6,
+            CoreLang::Div(_) | CoreLang::Rem(_) => 16,
         };
         enode.fold(base, |acc, id| acc.saturating_add(costs(id)))
     }

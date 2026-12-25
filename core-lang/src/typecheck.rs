@@ -66,6 +66,8 @@ pub fn type_check(expr: &Expr, env: &[Type]) -> Result<Type, TypeError> {
         Expr::Add(a, b)
         | Expr::Sub(a, b)
         | Expr::Mul(a, b)
+        | Expr::Div(a, b)
+        | Expr::Rem(a, b)
         | Expr::BitAnd(a, b)
         | Expr::BitOr(a, b)
         | Expr::BitXor(a, b)
@@ -77,11 +79,11 @@ pub fn type_check(expr: &Expr, env: &[Type]) -> Result<Type, TypeError> {
             expect_type(b, env, &Type::Int, "int binop rhs")?;
             Ok(Type::Int)
         }
-        Expr::Neg(a) => {
-            expect_type(a, env, &Type::Int, "neg operand")?;
+        Expr::Neg(a) | Expr::Abs(a) => {
+            expect_type(a, env, &Type::Int, "int unop operand")?;
             Ok(Type::Int)
         }
-        Expr::Eq(a, b) | Expr::Lt(a, b) | Expr::Le(a, b) => {
+        Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Le(a, b) => {
             expect_type(a, env, &Type::Int, "comparison lhs")?;
             expect_type(b, env, &Type::Int, "comparison rhs")?;
             Ok(Type::Bool)

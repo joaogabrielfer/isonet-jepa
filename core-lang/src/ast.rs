@@ -4,21 +4,40 @@ use std::fmt;
 /// Maximum De Bruijn index supported in the Milo-Core v3 token vocabulary (`0..MAX_VAR`).
 pub const MAX_VAR: usize = 16;
 
-/// Curated 48-element 64-bit integer literal vocabulary:
-/// covers `-16..=16` plus common compiler/bit-mask/power-of-2 constants (`31, 32, 63, 64, 100, 127, 128, 255, 256, 512, 1000, 1024, 4096, 65535, 65536`).
+/// Curated 48-element v3 64-bit integer literal vocabulary (token IDs `60..=107`).
 pub const INT_LITERALS: [i64; 48] = [
     -16, -15, -14, -13, -12, -11, -10, -9, -8, -7, -6, -5, -4, -3, -2, -1,
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
     31, 32, 63, 64, 100, 127, 128, 255, 256, 512, 1000, 1024, 4096, 65535, 65536,
 ];
 
-/// Return the vocabulary index (`0..48`) of an `i64` literal if representable directly.
+/// Additional 16 real-Milo integer literals added in Milo-Core v4 (token IDs `112..=127`),
+/// covering >62% of out-of-vocab literals across the 200-program Milo corpus while keeping
+/// all v3 token IDs `0..=107` bit-for-bit identical and `VOCAB_SIZE = 128`.
+pub const INT_LITERALS_V4: [i64; 16] = [
+    24, 48, 57, 65, 90, 97, 122, 2048,
+    16384, 32767, 32768, 16_777_216, 2_147_483_647, 2_147_483_648, 4_294_967_295, 4_294_967_296,
+];
+
+/// Return the literal table index (`0..48` for v3 literals, `48..64` for v4 literals).
 #[inline]
 pub fn int_literal_index(n: i64) -> Option<usize> {
     if (-16..=16).contains(&n) {
         Some((n + 16) as usize)
+    } else if let Ok(i) = INT_LITERALS[33..].binary_search(&n) {
+        Some(i + 33)
     } else {
-        INT_LITERALS[33..].binary_search(&n).ok().map(|i| i + 33)
+        INT_LITERALS_V4.binary_search(&n).ok().map(|i| 48 + i)
+    }
+}
+
+/// Look up an integer literal by its combined table index (`0..64`).
+#[inline]
+pub fn int_literal_at(idx: usize) -> Option<i64> {
+    if idx < INT_LITERALS.len() {
+        Some(INT_LITERALS[idx])
+    } else {
+        INT_LITERALS_V4.get(idx - INT_LITERALS.len()).copied()
     }
 }
 
@@ -111,7 +130,10 @@ pub enum Expr {
     Add(Box<Expr>, Box<Expr>),
     Sub(Box<Expr>, Box<Expr>),
     Mul(Box<Expr>, Box<Expr>),
+    Div(Box<Expr>, Box<Expr>),
+    Rem(Box<Expr>, Box<Expr>),
     Neg(Box<Expr>),
+    Abs(Box<Expr>),
     BitAnd(Box<Expr>, Box<Expr>),
     BitOr(Box<Expr>, Box<Expr>),
     BitXor(Box<Expr>, Box<Expr>),
@@ -122,6 +144,7 @@ pub enum Expr {
 
     // Comparisons & control
     Eq(Box<Expr>, Box<Expr>),
+    Ne(Box<Expr>, Box<Expr>),
     Lt(Box<Expr>, Box<Expr>),
     Le(Box<Expr>, Box<Expr>),
     Not(Box<Expr>),
@@ -164,8 +187,17 @@ impl Expr {
     pub fn mul(a: Expr, b: Expr) -> Self {
         Expr::Mul(Box::new(a), Box::new(b))
     }
+    pub fn div(a: Expr, b: Expr) -> Self {
+        Expr::Div(Box::new(a), Box::new(b))
+    }
+    pub fn rem(a: Expr, b: Expr) -> Self {
+        Expr::Rem(Box::new(a), Box::new(b))
+    }
     pub fn neg(a: Expr) -> Self {
         Expr::Neg(Box::new(a))
+    }
+    pub fn abs(a: Expr) -> Self {
+        Expr::Abs(Box::new(a))
     }
     pub fn bit_and(a: Expr, b: Expr) -> Self {
         Expr::BitAnd(Box::new(a), Box::new(b))
@@ -190,6 +222,9 @@ impl Expr {
     }
     pub fn eq(a: Expr, b: Expr) -> Self {
         Expr::Eq(Box::new(a), Box::new(b))
+    }
+    pub fn ne(a: Expr, b: Expr) -> Self {
+        Expr::Ne(Box::new(a), Box::new(b))
     }
     pub fn lt(a: Expr, b: Expr) -> Self {
         Expr::Lt(Box::new(a), Box::new(b))
@@ -254,6 +289,7 @@ impl Expr {
             Expr::Var(_) | Expr::Int(_) | Expr::Bool(_) | Expr::None(_) => 1,
             Expr::Lam(_, a)
             | Expr::Neg(a)
+            | Expr::Abs(a)
             | Expr::Not(a)
             | Expr::Fst(a)
             | Expr::Snd(a)
@@ -265,6 +301,8 @@ impl Expr {
             | Expr::Add(a, b)
             | Expr::Sub(a, b)
             | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Rem(a, b)
             | Expr::BitAnd(a, b)
             | Expr::BitOr(a, b)
             | Expr::BitXor(a, b)
@@ -273,6 +311,7 @@ impl Expr {
             | Expr::Min(a, b)
             | Expr::Max(a, b)
             | Expr::Eq(a, b)
+            | Expr::Ne(a, b)
             | Expr::Lt(a, b)
             | Expr::Le(a, b)
             | Expr::Pair(a, b)
@@ -291,6 +330,7 @@ impl Expr {
             Expr::Var(_) | Expr::Int(_) | Expr::Bool(_) | Expr::None(_) => 0,
             Expr::Lam(_, a)
             | Expr::Neg(a)
+            | Expr::Abs(a)
             | Expr::Not(a)
             | Expr::Fst(a)
             | Expr::Snd(a)
@@ -302,6 +342,8 @@ impl Expr {
             | Expr::Add(a, b)
             | Expr::Sub(a, b)
             | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Rem(a, b)
             | Expr::BitAnd(a, b)
             | Expr::BitOr(a, b)
             | Expr::BitXor(a, b)
@@ -310,6 +352,7 @@ impl Expr {
             | Expr::Min(a, b)
             | Expr::Max(a, b)
             | Expr::Eq(a, b)
+            | Expr::Ne(a, b)
             | Expr::Lt(a, b)
             | Expr::Le(a, b)
             | Expr::Pair(a, b)
@@ -335,6 +378,7 @@ impl Expr {
             Expr::Int(_) | Expr::Bool(_) | Expr::None(_) => true,
             Expr::Lam(_, body) => body.is_closed_at(binders + 1),
             Expr::Neg(a)
+            | Expr::Abs(a)
             | Expr::Not(a)
             | Expr::Fst(a)
             | Expr::Snd(a)
@@ -346,6 +390,8 @@ impl Expr {
             | Expr::Add(a, b)
             | Expr::Sub(a, b)
             | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Rem(a, b)
             | Expr::BitAnd(a, b)
             | Expr::BitOr(a, b)
             | Expr::BitXor(a, b)
@@ -354,6 +400,7 @@ impl Expr {
             | Expr::Min(a, b)
             | Expr::Max(a, b)
             | Expr::Eq(a, b)
+            | Expr::Ne(a, b)
             | Expr::Lt(a, b)
             | Expr::Le(a, b)
             | Expr::Pair(a, b)
@@ -390,7 +437,10 @@ impl Expr {
             Expr::Add(a, b) => Expr::add(a.shift(delta, cutoff), b.shift(delta, cutoff)),
             Expr::Sub(a, b) => Expr::sub(a.shift(delta, cutoff), b.shift(delta, cutoff)),
             Expr::Mul(a, b) => Expr::mul(a.shift(delta, cutoff), b.shift(delta, cutoff)),
+            Expr::Div(a, b) => Expr::div(a.shift(delta, cutoff), b.shift(delta, cutoff)),
+            Expr::Rem(a, b) => Expr::rem(a.shift(delta, cutoff), b.shift(delta, cutoff)),
             Expr::Neg(a) => Expr::neg(a.shift(delta, cutoff)),
+            Expr::Abs(a) => Expr::abs(a.shift(delta, cutoff)),
             Expr::BitAnd(a, b) => Expr::bit_and(a.shift(delta, cutoff), b.shift(delta, cutoff)),
             Expr::BitOr(a, b) => Expr::bit_or(a.shift(delta, cutoff), b.shift(delta, cutoff)),
             Expr::BitXor(a, b) => Expr::bit_xor(a.shift(delta, cutoff), b.shift(delta, cutoff)),
@@ -399,6 +449,7 @@ impl Expr {
             Expr::Min(a, b) => Expr::min_expr(a.shift(delta, cutoff), b.shift(delta, cutoff)),
             Expr::Max(a, b) => Expr::max_expr(a.shift(delta, cutoff), b.shift(delta, cutoff)),
             Expr::Eq(a, b) => Expr::eq(a.shift(delta, cutoff), b.shift(delta, cutoff)),
+            Expr::Ne(a, b) => Expr::ne(a.shift(delta, cutoff), b.shift(delta, cutoff)),
             Expr::Lt(a, b) => Expr::lt(a.shift(delta, cutoff), b.shift(delta, cutoff)),
             Expr::Le(a, b) => Expr::le(a.shift(delta, cutoff), b.shift(delta, cutoff)),
             Expr::Not(a) => Expr::not_expr(a.shift(delta, cutoff)),
@@ -447,7 +498,10 @@ impl Expr {
             Expr::Add(a, b) => Expr::add(a.subst(target, replacement), b.subst(target, replacement)),
             Expr::Sub(a, b) => Expr::sub(a.subst(target, replacement), b.subst(target, replacement)),
             Expr::Mul(a, b) => Expr::mul(a.subst(target, replacement), b.subst(target, replacement)),
+            Expr::Div(a, b) => Expr::div(a.subst(target, replacement), b.subst(target, replacement)),
+            Expr::Rem(a, b) => Expr::rem(a.subst(target, replacement), b.subst(target, replacement)),
             Expr::Neg(a) => Expr::neg(a.subst(target, replacement)),
+            Expr::Abs(a) => Expr::abs(a.subst(target, replacement)),
             Expr::BitAnd(a, b) => Expr::bit_and(a.subst(target, replacement), b.subst(target, replacement)),
             Expr::BitOr(a, b) => Expr::bit_or(a.subst(target, replacement), b.subst(target, replacement)),
             Expr::BitXor(a, b) => Expr::bit_xor(a.subst(target, replacement), b.subst(target, replacement)),
@@ -456,6 +510,7 @@ impl Expr {
             Expr::Min(a, b) => Expr::min_expr(a.subst(target, replacement), b.subst(target, replacement)),
             Expr::Max(a, b) => Expr::max_expr(a.subst(target, replacement), b.subst(target, replacement)),
             Expr::Eq(a, b) => Expr::eq(a.subst(target, replacement), b.subst(target, replacement)),
+            Expr::Ne(a, b) => Expr::ne(a.subst(target, replacement), b.subst(target, replacement)),
             Expr::Lt(a, b) => Expr::lt(a.subst(target, replacement), b.subst(target, replacement)),
             Expr::Le(a, b) => Expr::le(a.subst(target, replacement), b.subst(target, replacement)),
             Expr::Not(a) => Expr::not_expr(a.subst(target, replacement)),
@@ -504,6 +559,7 @@ impl Expr {
             Expr::Var(_) | Expr::Int(_) | Expr::Bool(_) | Expr::None(_) => false,
             Expr::Lam(_, a)
             | Expr::Neg(a)
+            | Expr::Abs(a)
             | Expr::Not(a)
             | Expr::Fst(a)
             | Expr::Snd(a)
@@ -512,6 +568,8 @@ impl Expr {
             | Expr::Add(a, b)
             | Expr::Sub(a, b)
             | Expr::Mul(a, b)
+            | Expr::Div(a, b)
+            | Expr::Rem(a, b)
             | Expr::BitAnd(a, b)
             | Expr::BitOr(a, b)
             | Expr::BitXor(a, b)
@@ -520,6 +578,7 @@ impl Expr {
             | Expr::Min(a, b)
             | Expr::Max(a, b)
             | Expr::Eq(a, b)
+            | Expr::Ne(a, b)
             | Expr::Lt(a, b)
             | Expr::Le(a, b)
             | Expr::Pair(a, b) => a.uses_simd() || b.uses_simd(),
@@ -541,7 +600,10 @@ impl fmt::Display for Expr {
             Expr::Add(a, b) => write!(f, "({a} + {b})"),
             Expr::Sub(a, b) => write!(f, "({a} - {b})"),
             Expr::Mul(a, b) => write!(f, "({a} * {b})"),
+            Expr::Div(a, b) => write!(f, "({a} / {b})"),
+            Expr::Rem(a, b) => write!(f, "({a} % {b})"),
             Expr::Neg(a) => write!(f, "(-{a})"),
+            Expr::Abs(a) => write!(f, "abs({a})"),
             Expr::BitAnd(a, b) => write!(f, "({a} & {b})"),
             Expr::BitOr(a, b) => write!(f, "({a} | {b})"),
             Expr::BitXor(a, b) => write!(f, "({a} ^ {b})"),
@@ -550,6 +612,7 @@ impl fmt::Display for Expr {
             Expr::Min(a, b) => write!(f, "min({a}, {b})"),
             Expr::Max(a, b) => write!(f, "max({a}, {b})"),
             Expr::Eq(a, b) => write!(f, "({a} == {b})"),
+            Expr::Ne(a, b) => write!(f, "({a} != {b})"),
             Expr::Lt(a, b) => write!(f, "({a} < {b})"),
             Expr::Le(a, b) => write!(f, "({a} <= {b})"),
             Expr::Not(a) => write!(f, "(!{a})"),

@@ -4,7 +4,7 @@ pub mod mask;
 pub mod tokens;
 pub mod typecheck;
 
-pub use ast::{int_literal_index, Expr, Type, INT_LITERALS, MAX_VAR};
+pub use ast::{int_literal_at, int_literal_index, Expr, Type, INT_LITERALS, INT_LITERALS_V4, MAX_VAR};
 pub use eval::{eval, eval_applied, EvalError, Value};
 pub use mask::{MaskError, TypeMaskDecoder};
 pub use tokens::{detokenize, detokenize_ids, tokenize, tokenize_ids, Token, TokenizeError, VOCAB_SIZE};

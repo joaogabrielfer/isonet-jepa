@@ -14,7 +14,7 @@ fn vocab_roundtrip_all_defined_ids() {
             defined += 1;
         }
     }
-    assert_eq!(defined, 108);
+    assert_eq!(defined, 128);
     assert!(Token::from_id(VOCAB_SIZE as u8).is_none());
 }
 

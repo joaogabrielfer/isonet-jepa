@@ -63,11 +63,20 @@ ID_VEXT1 = 43
 
 # Variables (44..=59, 16 slots)
 ID_VAR_BASE = 44
-# Curated i64 literals (60..=107, 48 slots)
+# Curated v3 i64 literals (60..=107, 48 slots)
 ID_INT_BASE = 60
 ID_INT_END = 108
 
-_INT_BIN_OPS = (
+# Milo-Core v4 additive ops (108..=111) & real-Milo literals (112..=127)
+# Keeps all v3 token IDs 0..=107 bit-for-bit identical and VOCAB_SIZE = 128!
+ID_DIV = 108
+ID_REM = 109
+ID_NE = 110
+ID_ABS = 111
+ID_INT_V4_BASE = 112
+ID_INT_V4_END = 128
+
+_INT_BIN_OPS_V3 = (
     ID_ADD,
     ID_SUB,
     ID_MUL,
@@ -79,7 +88,9 @@ _INT_BIN_OPS = (
     ID_MIN,
     ID_MAX,
 )
-_INT_CMP_OPS = (ID_EQ, ID_LT, ID_LE)
+_INT_BIN_OPS = _INT_BIN_OPS_V3 + (ID_DIV, ID_REM)
+_INT_CMP_OPS_V3 = (ID_EQ, ID_LT, ID_LE)
+_INT_CMP_OPS = _INT_CMP_OPS_V3 + (ID_NE,)
 _VEC2_BIN_OPS = (ID_VADD, ID_VSUB, ID_VMUL, ID_VMIN, ID_VMAX)
 _SIMD_TOKEN_IDS = frozenset(
     (ID_VPACK, ID_VSPLAT, ID_VADD, ID_VSUB, ID_VMUL, ID_VMIN, ID_VMAX, ID_VEXT0, ID_VEXT1)
@@ -191,6 +202,7 @@ TOKEN_ARITY[ID_T_ARROW] = 2
 TOKEN_ARITY[ID_LAM] = 2          # (arg_type, body)
 TOKEN_ARITY[ID_APP] = 3          # (arg_type, func, arg)
 TOKEN_ARITY[ID_NEG] = 1
+TOKEN_ARITY[ID_ABS] = 1
 TOKEN_ARITY[ID_NOT] = 1
 TOKEN_ARITY[ID_IF] = 3           # (cond, then, else)
 TOKEN_ARITY[ID_PAIR] = 2
@@ -246,11 +258,12 @@ def compute_tree_positions_seq(seq: List[int]) -> Tuple[List[int], List[int]]:
 
 
 class TypeMaskDecoder:
-    """Exact state-machine mirror of Rust `core_lang::TypeMaskDecoder` (Milo-Core v3)."""
+    """Exact state-machine mirror of Rust `core_lang::TypeMaskDecoder` (Milo-Core v3/v4)."""
 
     __slots__ = (
         "target_type",
         "max_type_depth",
+        "allow_v4",
         "env",
         "tasks",
         "completed_types",
@@ -258,9 +271,16 @@ class TypeMaskDecoder:
         "finished_with_eos",
     )
 
-    def __init__(self, target_type: Type, max_expr_depth: int = 6, max_type_depth: int = 1):
+    def __init__(
+        self,
+        target_type: Type,
+        max_expr_depth: int = 6,
+        max_type_depth: int = 1,
+        allow_v4: bool = True,
+    ):
         self.target_type = target_type
         self.max_type_depth = max_type_depth
+        self.allow_v4 = allow_v4
         self.env: List[Type] = []
         self.tasks: List[Tuple] = [("expr", target_type, max_expr_depth)]
         self.completed_types: List[Type] = []
@@ -271,6 +291,7 @@ class TypeMaskDecoder:
         c = TypeMaskDecoder.__new__(TypeMaskDecoder)
         c.target_type = self.target_type
         c.max_type_depth = self.max_type_depth
+        c.allow_v4 = self.allow_v4
         c.env = self.env.copy()
         c.tasks = self.tasks.copy()
         c.completed_types = self.completed_types.copy()
@@ -315,17 +336,22 @@ class TypeMaskDecoder:
             if isinstance(expected, TInt):
                 for tok_id in range(ID_INT_BASE, ID_INT_END):
                     mask[tok_id] = True
+                if self.allow_v4:
+                    for tok_id in range(ID_INT_V4_BASE, ID_INT_V4_END):
+                        mask[tok_id] = True
                 if depth_left > 0:
-                    for op in _INT_BIN_OPS:
+                    for op in (_INT_BIN_OPS if self.allow_v4 else _INT_BIN_OPS_V3):
                         mask[op] = True
                     mask[ID_NEG] = True
+                    if self.allow_v4:
+                        mask[ID_ABS] = True
                     mask[ID_VEXT0] = True
                     mask[ID_VEXT1] = True
             elif isinstance(expected, TBool):
                 mask[ID_BOOL_FALSE] = True
                 mask[ID_BOOL_TRUE] = True
                 if depth_left > 0:
-                    for op in _INT_CMP_OPS:
+                    for op in (_INT_CMP_OPS if self.allow_v4 else _INT_CMP_OPS_V3):
                         mask[op] = True
                     mask[ID_NOT] = True
             elif isinstance(expected, TVec2):
@@ -399,7 +425,11 @@ class TypeMaskDecoder:
             expected: Type = top[1]
             depth_left: int = top[2]
 
-            if token_id >= ID_VAR_BASE or token_id in (ID_BOOL_FALSE, ID_BOOL_TRUE):
+            if (
+                (ID_VAR_BASE <= token_id < ID_INT_END)
+                or (ID_INT_V4_BASE <= token_id < ID_INT_V4_END)
+                or token_id in (ID_BOOL_FALSE, ID_BOOL_TRUE)
+            ):
                 pass
             elif token_id == ID_LAM:
                 assert isinstance(expected, TArrow)
@@ -417,7 +447,7 @@ class TypeMaskDecoder:
                 cd = depth_left - 1
                 self.tasks.append(("expr", TYPE_INT, cd))
                 self.tasks.append(("expr", TYPE_INT, cd))
-            elif token_id == ID_NEG:
+            elif token_id in (ID_NEG, ID_ABS):
                 self.tasks.append(("expr", TYPE_INT, depth_left - 1))
             elif token_id == ID_VSPLAT:
                 self.tasks.append(("expr", TYPE_INT, max(0, depth_left - 1)))

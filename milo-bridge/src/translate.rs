@@ -194,6 +194,7 @@ impl LowerCtx {
                 match op {
                     MiloUnaryOp::Neg => Ok((Expr::neg(e), Type::Int)),
                     MiloUnaryOp::Not => Ok((Expr::not_expr(e), Type::Bool)),
+                    MiloUnaryOp::Abs => Ok((Expr::abs(e), Type::Int)),
                 }
             }
             MiloExpr::Binary { op, lhs, rhs } => {
@@ -203,8 +204,10 @@ impl LowerCtx {
                     MiloBinOp::Add => (Expr::add(l, r), Type::Int),
                     MiloBinOp::Sub => (Expr::sub(l, r), Type::Int),
                     MiloBinOp::Mul => (Expr::mul(l, r), Type::Int),
+                    MiloBinOp::Div => (Expr::div(l, r), Type::Int),
+                    MiloBinOp::Rem => (Expr::rem(l, r), Type::Int),
                     MiloBinOp::Eq => (Expr::eq(l, r), Type::Bool),
-                    MiloBinOp::Ne => (Expr::not_expr(Expr::eq(l, r)), Type::Bool),
+                    MiloBinOp::Ne => (Expr::ne(l, r), Type::Bool),
                     MiloBinOp::Lt => (Expr::lt(l, r), Type::Bool),
                     MiloBinOp::Le => (Expr::le(l, r), Type::Bool),
                     MiloBinOp::Gt => (Expr::lt(r, l), Type::Bool),
@@ -214,6 +217,8 @@ impl LowerCtx {
                     MiloBinOp::BitXor => (Expr::bit_xor(l, r), Type::Int),
                     MiloBinOp::Shl => (Expr::shl(l, r), Type::Int),
                     MiloBinOp::Shr => (Expr::shr(l, r), Type::Int),
+                    MiloBinOp::Min => (Expr::min_expr(l, r), Type::Int),
+                    MiloBinOp::Max => (Expr::max_expr(l, r), Type::Int),
                 };
                 Ok((e, ty))
             }
@@ -228,22 +233,35 @@ impl LowerCtx {
                 Ok((Expr::if_expr(c, t, e), ty))
             }
             MiloExpr::Tuple(xs) => {
-                if xs.len() != 2 {
-                    return Err(TranslateError::Unsupported("only 2-tuples map to Pair"));
+                if xs.len() < 2 {
+                    return Err(TranslateError::Unsupported("tuple must have arity >= 2"));
                 }
-                let (a, ta) = self.lower_expr(&xs[0])?;
-                let (b, tb) = self.lower_expr(&xs[1])?;
-                Ok((Expr::pair(a, b), Type::pair(ta, tb)))
+                // Right-nested Pair representation supports arbitrary N-tuples & multi-field records!
+                let (mut acc_e, mut acc_t) = self.lower_expr(xs.last().unwrap())?;
+                for x in xs[..xs.len() - 1].iter().rev() {
+                    let (xe, xt) = self.lower_expr(x)?;
+                    acc_e = Expr::pair(xe, acc_e);
+                    acc_t = Type::pair(xt, acc_t);
+                }
+                Ok((acc_e, acc_t))
             }
             MiloExpr::TupleGet { tuple, index } => {
-                let (p, p_ty) = self.lower_expr(tuple)?;
-                let Type::Pair(ta, tb) = p_ty else {
-                    return Err(TranslateError::Unsupported("TupleGet on non-Pair"));
-                };
-                match index {
-                    0 => Ok((Expr::fst(p), *ta)),
-                    1 => Ok((Expr::snd(p), *tb)),
-                    _ => Err(TranslateError::Unsupported("TupleGet index > 1")),
+                let (mut cur_e, mut cur_ty) = self.lower_expr(tuple)?;
+                let mut rem = *index;
+                while rem > 0 {
+                    let Type::Pair(_, tb) = cur_ty else {
+                        return Err(TranslateError::Unsupported("TupleGet index out of bounds"));
+                    };
+                    if rem == 1 && !matches!(*tb, Type::Pair(_, _)) {
+                        return Ok((Expr::snd(cur_e), *tb));
+                    }
+                    cur_e = Expr::snd(cur_e);
+                    cur_ty = *tb;
+                    rem -= 1;
+                }
+                match cur_ty {
+                    Type::Pair(ta, _) => Ok((Expr::fst(cur_e), *ta)),
+                    other => Ok((cur_e, other)),
                 }
             }
             MiloExpr::MakeCtor {
@@ -414,6 +432,32 @@ impl LiftCtx {
                 op: MiloUnaryOp::Neg,
                 expr: Box::new(self.lift_expr(a)?),
             }),
+            Expr::Abs(a) => {
+                let la = self.lift_expr(a)?;
+                if self.target == MiloTarget::CraneliftNative {
+                    Ok(MiloExpr::Unary {
+                        op: MiloUnaryOp::Abs,
+                        expr: Box::new(la),
+                    })
+                } else {
+                    let s0 = self.alloc_slot();
+                    Ok(MiloExpr::Block {
+                        stmts: vec![MiloStmt::StoreLocal { slot: s0, value: la }],
+                        result: Box::new(MiloExpr::If {
+                            cond: Box::new(MiloExpr::Binary {
+                                op: MiloBinOp::Lt,
+                                lhs: Box::new(MiloExpr::Local(s0)),
+                                rhs: Box::new(MiloExpr::Int(0)),
+                            }),
+                            then_branch: Box::new(MiloExpr::Unary {
+                                op: MiloUnaryOp::Neg,
+                                expr: Box::new(MiloExpr::Local(s0)),
+                            }),
+                            else_branch: Box::new(MiloExpr::Local(s0)),
+                        }),
+                    })
+                }
+            }
             Expr::Not(a) => Ok(MiloExpr::Unary {
                 op: MiloUnaryOp::Not,
                 expr: Box::new(self.lift_expr(a)?),
@@ -421,7 +465,10 @@ impl LiftCtx {
             Expr::Add(a, b) => self.bin(MiloBinOp::Add, a, b),
             Expr::Sub(a, b) => self.bin(MiloBinOp::Sub, a, b),
             Expr::Mul(a, b) => self.bin(MiloBinOp::Mul, a, b),
+            Expr::Div(a, b) => self.bin(MiloBinOp::Div, a, b),
+            Expr::Rem(a, b) => self.bin(MiloBinOp::Rem, a, b),
             Expr::Eq(a, b) => self.bin(MiloBinOp::Eq, a, b),
+            Expr::Ne(a, b) => self.bin(MiloBinOp::Ne, a, b),
             Expr::Lt(a, b) => self.bin(MiloBinOp::Lt, a, b),
             Expr::Le(a, b) => self.bin(MiloBinOp::Le, a, b),
             Expr::BitAnd(a, b) => self.native_bin(MiloBinOp::BitAnd, a, b),
@@ -430,6 +477,14 @@ impl LiftCtx {
             Expr::Shl(a, b) => self.native_bin(MiloBinOp::Shl, a, b),
             Expr::Shr(a, b) => self.native_bin(MiloBinOp::Shr, a, b),
             Expr::Min(a, b) | Expr::Max(a, b) => {
+                if self.target == MiloTarget::CraneliftNative {
+                    let op = if matches!(expr, Expr::Min(_, _)) {
+                        MiloBinOp::Min
+                    } else {
+                        MiloBinOp::Max
+                    };
+                    return self.bin(op, a, b);
+                }
                 let la = self.lift_expr(a)?;
                 let lb = self.lift_expr(b)?;
                 let s0 = self.alloc_slot();

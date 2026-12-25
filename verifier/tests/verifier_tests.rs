@@ -139,3 +139,38 @@ fn baselines_improve_milo_core_program() {
     assert!(mcmc_res.improved);
     assert!(mcmc_res.best_steps < mcmc_res.orig_steps);
 }
+
+#[test]
+fn range_conditioned_z3_and_v4_div_rem_abs_trapping() {
+    use verifier::emit_equiv_smt2_with_bounds;
+
+    // 1. `(x + 8) % 4294967296` vs `x + 8` under trap_overflow
+    let wrap_u32 = Expr::lam(
+        Type::Int,
+        Expr::rem(Expr::add(Expr::Var(0), Expr::Int(8)), Expr::Int(4_294_967_296)),
+    );
+    let no_wrap = Expr::lam(Type::Int, Expr::add(Expr::Var(0), Expr::Int(8)));
+
+    let smt_unbounded = emit_equiv_smt2_with_bounds(&wrap_u32, &no_wrap, true, None).unwrap();
+    assert!(!smt_unbounded.contains("bvsge arg_0"));
+
+    let bounds = [Some((0i64, 1_000_000i64))];
+    let smt_bounded = emit_equiv_smt2_with_bounds(&wrap_u32, &no_wrap, true, Some(&bounds)).unwrap();
+    assert!(smt_bounded.contains("bvsge arg_0"));
+    assert!(smt_bounded.contains("bvsle arg_0"));
+
+    // 2. Native `abs(x)` vs `if x < 0 then -x else x` emits valid SMT2 with trap_overflow
+    let if_abs = Expr::lam(
+        Type::Int,
+        Expr::if_expr(Expr::lt(Expr::Var(0), Expr::Int(0)), Expr::neg(Expr::Var(0)), Expr::Var(0)),
+    );
+    let op_abs = Expr::lam(Type::Int, Expr::abs(Expr::Var(0)));
+    let smt_abs = emit_equiv_smt2_with_bounds(&if_abs, &op_abs, true, None).unwrap();
+    assert!(smt_abs.contains("#x8000000000000000"));
+
+    // 3. `div` trapping query emits bvsdiv + div-by-zero & INT64_MIN/-1 trap guard
+    let div_expr = Expr::lam(Type::Int, Expr::lam(Type::Int, Expr::div(Expr::Var(1), Expr::Var(0))));
+    let smt_div = emit_equiv_smt2_with_bounds(&div_expr, &div_expr, true, None).unwrap();
+    assert!(smt_div.contains("bvsdiv"));
+    assert!(smt_div.contains("#xffffffffffffffff"));
+}

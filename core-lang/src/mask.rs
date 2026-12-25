@@ -1,4 +1,4 @@
-use crate::ast::{Expr, Type, INT_LITERALS, MAX_VAR};
+use crate::ast::{Expr, Type, INT_LITERALS, INT_LITERALS_V4, MAX_VAR};
 use crate::tokens::{detokenize, tokenize_type, Token, TokenizeError, VOCAB_SIZE};
 use crate::typecheck::{check_closed, TypeError};
 use thiserror::Error;
@@ -114,12 +114,18 @@ impl TypeMaskDecoder {
                         for &n in &INT_LITERALS {
                             mask[Token::Int(n).to_id() as usize] = true;
                         }
+                        for &n in &INT_LITERALS_V4 {
+                            mask[Token::Int(n).to_id() as usize] = true;
+                        }
                         if *depth_left > 0 {
                             for tok in [
                                 Token::Add,
                                 Token::Sub,
                                 Token::Mul,
+                                Token::Div,
+                                Token::Rem,
                                 Token::Neg,
+                                Token::Abs,
                                 Token::BitAnd,
                                 Token::BitOr,
                                 Token::BitXor,
@@ -138,7 +144,7 @@ impl TypeMaskDecoder {
                         mask[Token::BoolFalse.to_id() as usize] = true;
                         mask[Token::BoolTrue.to_id() as usize] = true;
                         if *depth_left > 0 {
-                            for tok in [Token::Eq, Token::Lt, Token::Le, Token::Not] {
+                            for tok in [Token::Eq, Token::Ne, Token::Lt, Token::Le, Token::Not] {
                                 mask[tok.to_id() as usize] = true;
                             }
                         }
@@ -293,6 +299,8 @@ impl TypeMaskDecoder {
                 Token::Add
                 | Token::Sub
                 | Token::Mul
+                | Token::Div
+                | Token::Rem
                 | Token::BitAnd
                 | Token::BitOr
                 | Token::BitXor
@@ -301,6 +309,7 @@ impl TypeMaskDecoder {
                 | Token::Min
                 | Token::Max
                 | Token::Eq
+                | Token::Ne
                 | Token::Lt
                 | Token::Le
                 | Token::VPack => {
@@ -314,7 +323,7 @@ impl TypeMaskDecoder {
                         depth_left: cd,
                     });
                 }
-                Token::Neg => {
+                Token::Neg | Token::Abs => {
                     self.tasks.push(Task::ExpectExpr {
                         expected: Type::Int,
                         depth_left: depth_left - 1,

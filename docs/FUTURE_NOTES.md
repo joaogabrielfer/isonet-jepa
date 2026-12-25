@@ -83,3 +83,14 @@ Synthesized from recent literature on *Latent Program Networks (LPN)*, *LoopForm
 
 5. **Hierarchical / Subtree Patch-Level JEPA (H-JEPA for 500–4,000 Token Functions):**
    - Replace single-vector global pooling with per-subtree / per-basic-block latent patches $(z_1, \dots, z_K)$ so whole compiler passes and multi-block loops optimize without information-bottleneck compression loss.
+
+---
+
+## 5. Additional 2025–2026 Frontier Directions for v4+ / v5
+
+5. **AST-Anchored Discrete Flow Matching / Typed-Hole Shaped Generation (`ASTRAL`, `BiG-Flow`, 2025–2026):**
+   - Treat masked AST nodes as **typed holes** and apply discrete flow matching directly over AST token transitions shaped by our exact `TypeMaskDecoder` grammar constraints — enabling non-autoregressive bidirectional infilling, localized sub-tree repair inside large regions, and multi-hop structural edits without left-to-right exposure bias.
+6. **ML-Guided Equality Saturation (`Omelette` / EGRAPHS 2025–2026, `EqiForge` 2026):**
+   - Use our frozen JEPA `CostHead` + `EquivEnergyHead` (and Cranelift CLIF cost model) to **schedule e-graph rewrites and guide extraction** inside `egg`, combining high-level algebraic/ADT rules and low-level Cranelift/SIMD ops in one unified e-graph without combinatorial blowup.
+7. **Cross-Modal Execution-Trace Grounding (`AC-JEPA`, `H-JEPA`, 2025–2026):**
+   - Jointly anchor JEPA's symbolic AST latent against **real runtime `(input, output)` behavioral sample embeddings** harvested from Milo's `programs.json` (up to 32 real dynamic samples per region), plus hierarchical macro-region (allocation/control-flow) vs micro-expression (arithmetic/SIMD) latent scales.

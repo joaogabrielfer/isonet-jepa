@@ -4,8 +4,8 @@ use data_gen::traces::{canonical_probes, run_execution_profile};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufWriter, Write};
 use verifier::{
-    check_equiv_z3_with_opts, egg_superoptimize, emit_equiv_smt2_with_opts, fuzz_equiv,
-    mcmc_superoptimize, BaselineResult, FuzzOutcome, SmtOutcome,
+    check_equiv_z3_with_bounds, egg_superoptimize, emit_equiv_smt2_with_bounds,
+    fuzz_equiv_with_bounds, mcmc_superoptimize, BaselineResult, FuzzOutcome, SmtOutcome,
 };
 
 #[derive(Deserialize)]
@@ -22,6 +22,8 @@ enum Request {
         emit_smt2: bool,
         #[serde(default)]
         trap_overflow: bool,
+        #[serde(default)]
+        param_bounds: Option<Vec<Option<(i64, i64)>>>,
         #[serde(default)]
         z3_bin: Option<String>,
     },
@@ -121,6 +123,7 @@ fn handle_request(req: Request) -> Response {
             fuel,
             emit_smt2,
             trap_overflow,
+            param_bounds,
             z3_bin,
         } => {
             let orig = match detokenize_ids(&orig_tokens) {
@@ -132,8 +135,9 @@ fn handle_request(req: Request) -> Response {
                 Err(e) => return Response::Error { message: format!("cand detokenize: {e}") },
             };
             let cand_uses_simd = cand.uses_simd();
+            let bounds_slice = param_bounds.as_deref();
 
-            let fuzz = match fuzz_equiv(&orig, &cand, probes, fuel) {
+            let fuzz = match fuzz_equiv_with_bounds(&orig, &cand, probes, fuel, bounds_slice) {
                 Ok(f) => f,
                 Err(e) => return Response::Error { message: format!("fuzz_equiv: {e}") },
             };
@@ -163,12 +167,20 @@ fn handle_request(req: Request) -> Response {
                     ..
                 } => {
                     let smt2 = if emit_smt2 {
-                        emit_equiv_smt2_with_opts(&orig, &cand, trap_overflow).ok()
+                        emit_equiv_smt2_with_bounds(&orig, &cand, trap_overflow, bounds_slice).ok()
                     } else {
                         None
                     };
                     let smt_outcome = if let Some(bin) = z3_bin {
-                        check_equiv_z3_with_opts(&orig, &cand, &bin, 2000, trap_overflow).ok()
+                        check_equiv_z3_with_bounds(
+                            &orig,
+                            &cand,
+                            &bin,
+                            2000,
+                            trap_overflow,
+                            bounds_slice,
+                        )
+                        .ok()
                     } else {
                         None
                     };

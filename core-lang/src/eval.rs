@@ -102,9 +102,23 @@ fn eval_inner(expr: &Expr, env: &Rc<Vec<Value>>, fuel: &mut usize) -> Result<Val
             let vb = expect_int(eval_inner(b, env, fuel)?)?;
             Ok(Value::Int(va.wrapping_mul(vb)))
         }
+        Expr::Div(a, b) => {
+            let va = expect_int(eval_inner(a, env, fuel)?)?;
+            let vb = expect_int(eval_inner(b, env, fuel)?)?;
+            Ok(Value::Int(va.checked_div(vb).unwrap_or(0)))
+        }
+        Expr::Rem(a, b) => {
+            let va = expect_int(eval_inner(a, env, fuel)?)?;
+            let vb = expect_int(eval_inner(b, env, fuel)?)?;
+            Ok(Value::Int(va.checked_rem(vb).unwrap_or(0)))
+        }
         Expr::Neg(a) => {
             let va = expect_int(eval_inner(a, env, fuel)?)?;
             Ok(Value::Int(va.wrapping_neg()))
+        }
+        Expr::Abs(a) => {
+            let va = expect_int(eval_inner(a, env, fuel)?)?;
+            Ok(Value::Int(va.wrapping_abs()))
         }
         Expr::BitAnd(a, b) => {
             let va = expect_int(eval_inner(a, env, fuel)?)?;
@@ -145,6 +159,11 @@ fn eval_inner(expr: &Expr, env: &Rc<Vec<Value>>, fuel: &mut usize) -> Result<Val
             let va = expect_int(eval_inner(a, env, fuel)?)?;
             let vb = expect_int(eval_inner(b, env, fuel)?)?;
             Ok(Value::Bool(va == vb))
+        }
+        Expr::Ne(a, b) => {
+            let va = expect_int(eval_inner(a, env, fuel)?)?;
+            let vb = expect_int(eval_inner(b, env, fuel)?)?;
+            Ok(Value::Bool(va != vb))
         }
         Expr::Lt(a, b) => {
             let va = expect_int(eval_inner(a, env, fuel)?)?;

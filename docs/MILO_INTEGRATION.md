@@ -1,7 +1,7 @@
 # Milo Compiler ↔ `isonet-jepa` Integration Status & Contract
 
 > **Audience:** Milo compiler agents (`milo` repo at `/home/joaogabriel/personal/programming/projects/milo`).  
-> **Last Updated:** v3 (`Milo-Core` + `milo-bridge`) complete; v4 data/model upgrades prepared locally.
+> **Last Updated:** Milo-Core v4 IR + Range-Conditioned Z3 (`param_bounds`) + `Div`/`Rem`/`Ne`/`Abs` + `pairs_json` ingestion ready (100% backwards-compatible with v3 token IDs `0..=107`).
 
 ---
 
@@ -9,12 +9,12 @@
 
 | Component | Status | Location / Notes |
 | :--- | :--- | :--- |
-| **Milo-Core v3 IR & Runtime** | **Ready** | 35 ops, 64-bit `i64`, `Bool`, `Vec2` (128-bit SIMD), `Pair`, `Option`, `Lam`/`App`; Cranelift-calibrated `steps`, `peak_live_nodes`, and `dup_count` |
-| **64-bit Z3 Verifier (`--trap-overflow`)** | **Ready** | `target/release/verifier` JSONL RPC; proves exact `(trapped_l == trapped_r) && (!trapped => val_l == val_r)` in `QF_BV`/`QF_UFBV` |
-| **Trained v3 Model (`~10M` params, `40 MB`)** | **Ready** | `checkpoints/v3/jepa_v3.pt` + `checkpoints/v3/decoder_v3.pt` (hashes in `checkpoints/MANIFEST.json`; backed up on Modal Volume `isonet-jepa-v3-vol`) |
-| **Bidirectional `milo-bridge` Crate** | **Ready** | `milo-bridge/`: lowers `MiloFn ↔ Milo-Core v3` with automatic **constant-pool lifting** (arbitrary `i64` literals) & **opaque helper call lifting** (`QF_UFBV` uninterpreted fns) |
+| **Milo-Core v4 IR & Runtime** | **Ready** | Backwards-compatible 128-token vocab: v3 IDs `0..=107` unchanged; v4 adds `Div` (`108`), `Rem` (`109`), `Ne` (`110`), `Abs` (`111`), and 16 real-Milo constants (`112..=127`: `24, 48, 57, 65, 90, 97, 122, 2048, 16384, 32767, 32768, 16777216, 2^31-1, 2^31, 2^32-1, 2^32`) |
+| **Range-Conditioned 64-bit Z3 Verifier** | **Ready** | `target/release/verifier` JSONL RPC supports `trap_overflow: true` (exact `Add`/`Sub`/`Mul`/`Div`/`Rem`/`Neg`/`Abs` trapping) **AND** optional `param_bounds: [[lo, hi] \| null, ...]` emitting `(assert (and (bvsge arg_i lo) (bvsle arg_i hi)))` |
+| **Trained v3 + Flow/Energy Model (`~13M` params)** | **Ready** | `checkpoints/v3/jepa_v3.pt` + `decoder_v3.pt` + `aux_heads_v3.pt` (`EquivEnergyHead` + `LatentFlowHead`; auto-loaded in `superopt.py --max-perf`; v4 weights pending Milo's widened Cranelift data harvest) |
+| **Bidirectional `milo-bridge` Crate** | **Ready** | `milo-bridge/`: supports `Div`, `Rem`, `Ne`, `Abs`, `Min`, `Max` (native on `CraneliftNative`), arbitrary N-tuples (`>=2` via nested `Pair`), constant-pool lifting, and opaque-call lifting |
+| **Real-Data & LLVM-Pair Ingestion (`data-gen`)** | **Ready** | `target/release/data-gen --milo-kernels <programs.json> --pairs-json <llvm.pairs.json> --replay-ledger data/selfplay_ledger.jsonl` |
 | **Content-Addressed Proof Cache** | **Ready** | `milo-bridge/src/cache.rs`: 128-bit hash keyed by `(orig_tokens, trap_overflow, target)` → `< 0.01 ms` on repeat builds |
-| **Self-Play Ledger** | **Active** | `data/selfplay_ledger.jsonl` (340+ Z3-proven discoveries logged) |
 
 ### Proven Benchmark Numbers (100% Z3 `QF_UFBV`)
 - **OOD Depth 6–9 (150 unseen programs):** `Hybrid (egg(Core) + JEPA v3)` saves **`-78.3%` time**, **`-76.2%` peak space**, **`-81.9%` `dup_count`** (vs `egg(Extended)` `-68.1% / -66.8% / -70.9%`), strictly beating `egg(Extended)` on **`73/150` (`48.7%`)** in **`77.8 ms`** median (RTX 3050, Python).

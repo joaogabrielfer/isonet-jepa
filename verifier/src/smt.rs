@@ -357,12 +357,60 @@ impl SmtCtx {
                     trapped,
                 })
             }
+            Expr::Div(a, b) | Expr::Rem(a, b) => {
+                let ra = self.eval(a, env)?;
+                let rb = self.eval(b, env)?;
+                let (SymVal::Bv64(sa), SymVal::Bv64(sb)) = (ra.val, rb.val) else {
+                    return Err(SmtError::SymEvalInternal("expected Bv64"));
+                };
+                let div_trap = self.bind_bool(format!(
+                    "(or (= {sb} #x0000000000000000) (and (= {sa} #x8000000000000000) (= {sb} #xffffffffffffffff)))"
+                ));
+                let op = if matches!(expr, Expr::Div(_, _)) {
+                    "bvsdiv"
+                } else {
+                    "bvsrem"
+                };
+                let v = self.bind_bv64(format!(
+                    "(ite {div_trap} #x0000000000000000 ({op} {sa} {sb}))"
+                ));
+                let op_trap = if self.trap_overflow {
+                    div_trap
+                } else {
+                    "false".to_string()
+                };
+                let t1 = self.or_bool(&ra.trapped, &rb.trapped);
+                let trapped = self.or_bool(&t1, &op_trap);
+                Ok(SymEvalRes {
+                    val: SymVal::Bv64(v),
+                    trapped,
+                })
+            }
             Expr::Neg(a) => {
                 let ra = self.eval(a, env)?;
                 let SymVal::Bv64(sa) = ra.val else {
                     return Err(SmtError::SymEvalInternal("expected Bv64"));
                 };
                 let (v, op_trap) = self.bv64_neg(&sa);
+                let trapped = self.or_bool(&ra.trapped, &op_trap);
+                Ok(SymEvalRes {
+                    val: SymVal::Bv64(v),
+                    trapped,
+                })
+            }
+            Expr::Abs(a) => {
+                let ra = self.eval(a, env)?;
+                let SymVal::Bv64(sa) = ra.val else {
+                    return Err(SmtError::SymEvalInternal("expected Bv64"));
+                };
+                let v = self.bind_bv64(format!(
+                    "(ite (bvslt {sa} #x0000000000000000) (bvneg {sa}) {sa})"
+                ));
+                let op_trap = if self.trap_overflow {
+                    self.bind_bool(format!("(= {sa} #x8000000000000000)"))
+                } else {
+                    "false".to_string()
+                };
                 let trapped = self.or_bool(&ra.trapped, &op_trap);
                 Ok(SymEvalRes {
                     val: SymVal::Bv64(v),
@@ -423,18 +471,19 @@ impl SmtCtx {
                     trapped,
                 })
             }
-            Expr::Eq(a, b) | Expr::Lt(a, b) | Expr::Le(a, b) => {
+            Expr::Eq(a, b) | Expr::Ne(a, b) | Expr::Lt(a, b) | Expr::Le(a, b) => {
                 let ra = self.eval(a, env)?;
                 let rb = self.eval(b, env)?;
                 let (SymVal::Bv64(sa), SymVal::Bv64(sb)) = (ra.val, rb.val) else {
                     return Err(SmtError::SymEvalInternal("expected Bv64"));
                 };
-                let op = match expr {
-                    Expr::Eq(_, _) => "=",
-                    Expr::Lt(_, _) => "bvslt",
-                    _ => "bvsle",
+                let expr_str = match expr {
+                    Expr::Eq(_, _) => format!("(= {sa} {sb})"),
+                    Expr::Ne(_, _) => format!("(not (= {sa} {sb}))"),
+                    Expr::Lt(_, _) => format!("(bvslt {sa} {sb})"),
+                    _ => format!("(bvsle {sa} {sb})"),
                 };
-                let v = self.bind_bool(format!("({op} {sa} {sb})"));
+                let v = self.bind_bool(expr_str);
                 let trapped = self.or_bool(&ra.trapped, &rb.trapped);
                 Ok(SymEvalRes {
                     val: SymVal::Bool(v),
@@ -759,15 +808,18 @@ const OVERFLOW_HELPERS_SMT2: &str = "\
     (not (= p ((_ sign_extend 64) ((_ extract 63 0) p))))))
 ";
 
-/// Emit a complete 64-bit `QF_BV` / `QF_UFBV` SMT-LIB2 equivalence query.
+/// Emit a complete 64-bit `QF_BV` / `QF_UFBV` SMT-LIB2 equivalence query with optional
+/// signed 64-bit integer range preconditions (`param_bounds[i] = Some((lo, hi))`).
 ///
-/// When `trap_overflow` is `true`, signed overflow on `Add`/`Sub`/`Mul`/`Neg` (and `VAdd`/`VSub`/`VMul`)
-/// is modeled as trapping (matching Milo's runtime semantics): `orig` and `cand` are equivalent
-/// iff they trap on the exact same inputs AND produce identical outputs on all non-trapping inputs.
-pub fn emit_equiv_smt2_with_opts(
+/// When `trap_overflow` is `true`, signed overflow on `Add`/`Sub`/`Mul`/`Neg`/`Abs` and
+/// division/remainder by zero or `INT64_MIN / -1` on `Div`/`Rem` are modeled as trapping
+/// (matching Milo's runtime semantics): `orig` and `cand` are equivalent iff they trap on
+/// the exact same in-range inputs AND produce identical outputs on all non-trapping in-range inputs.
+pub fn emit_equiv_smt2_with_bounds(
     orig: &Expr,
     cand: &Expr,
     trap_overflow: bool,
+    param_bounds: Option<&[Option<(i64, i64)>]>,
 ) -> Result<String, SmtError> {
     let ty_orig = check_closed(orig)?;
     let ty_cand = check_closed(cand)?;
@@ -817,6 +869,17 @@ pub fn emit_equiv_smt2_with_opts(
         script.push_str(OVERFLOW_HELPERS_SMT2);
     }
     script.push_str(&decls);
+    if let Some(bounds) = param_bounds {
+        for (i, bound) in bounds.iter().enumerate() {
+            if let (Some((lo, hi)), Some(SymVal::Bv64(name))) = (bound, sym_args.get(i)) {
+                script.push_str(&format!(
+                    "(assert (and (bvsge {name} {}) (bvsle {name} {})))\n",
+                    bv64_lit(*lo),
+                    bv64_lit(*hi),
+                ));
+            }
+        }
+    }
     script.push_str(&ctx.defs);
 
     if trap_overflow {
@@ -832,20 +895,30 @@ pub fn emit_equiv_smt2_with_opts(
     Ok(script)
 }
 
-/// Emit a 64-bit wrapping `QF_UFBV` equivalence query.
-pub fn emit_equiv_smt2(orig: &Expr, cand: &Expr) -> Result<String, SmtError> {
-    emit_equiv_smt2_with_opts(orig, cand, false)
+/// Emit a complete 64-bit `QF_BV` / `QF_UFBV` SMT-LIB2 equivalence query.
+pub fn emit_equiv_smt2_with_opts(
+    orig: &Expr,
+    cand: &Expr,
+    trap_overflow: bool,
+) -> Result<String, SmtError> {
+    emit_equiv_smt2_with_bounds(orig, cand, trap_overflow, None)
 }
 
-/// Run an external Z3 binary on the generated 64-bit `QF_UFBV` query with configurable overflow semantics.
-pub fn check_equiv_z3_with_opts(
+/// Emit a 64-bit wrapping `QF_UFBV` equivalence query.
+pub fn emit_equiv_smt2(orig: &Expr, cand: &Expr) -> Result<String, SmtError> {
+    emit_equiv_smt2_with_bounds(orig, cand, false, None)
+}
+
+/// Run an external Z3 binary on the generated 64-bit `QF_UFBV` query with optional range preconditions.
+pub fn check_equiv_z3_with_bounds(
     orig: &Expr,
     cand: &Expr,
     z3_bin: &str,
     timeout_ms: u32,
     trap_overflow: bool,
+    param_bounds: Option<&[Option<(i64, i64)>]>,
 ) -> Result<SmtOutcome, SmtError> {
-    let smt2 = emit_equiv_smt2_with_opts(orig, cand, trap_overflow)?;
+    let smt2 = emit_equiv_smt2_with_bounds(orig, cand, trap_overflow, param_bounds)?;
     let timeout_arg = format!("-T:{}", (timeout_ms.div_ceil(1000)).max(1));
 
     let mut child = Command::new(z3_bin)
@@ -877,6 +950,17 @@ pub fn check_equiv_z3_with_opts(
             detail: if stderr.is_empty() { stdout } else { stderr },
         })
     }
+}
+
+/// Run an external Z3 binary on the generated 64-bit `QF_UFBV` query with configurable overflow semantics.
+pub fn check_equiv_z3_with_opts(
+    orig: &Expr,
+    cand: &Expr,
+    z3_bin: &str,
+    timeout_ms: u32,
+    trap_overflow: bool,
+) -> Result<SmtOutcome, SmtError> {
+    check_equiv_z3_with_bounds(orig, cand, z3_bin, timeout_ms, trap_overflow, None)
 }
 
 /// Run an external Z3 binary on the 64-bit wrapping `QF_UFBV` query.

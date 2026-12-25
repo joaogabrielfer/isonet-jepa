@@ -1,4 +1,4 @@
-use crate::ast::{int_literal_index, Expr, Type, INT_LITERALS, MAX_VAR};
+use crate::ast::{int_literal_index, Expr, Type, INT_LITERALS, INT_LITERALS_V4, MAX_VAR};
 use crate::typecheck::{type_check, TypeError};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -57,9 +57,18 @@ const ID_VEXT1: u8 = 43;
 
 // Variables (44..=59, 16 slots)
 const ID_VAR_BASE: u8 = 44;
-// Curated i64 literals (60..=107, 48 slots)
+// Curated v3 i64 literals (60..=107, 48 slots)
 const ID_INT_BASE: u8 = 60;
 const ID_INT_END: u8 = ID_INT_BASE + INT_LITERALS.len() as u8; // 108
+
+// Milo-Core v4 additive ops (108..=111) & real-Milo literals (112..=127)
+// Preserves 100% bit-for-bit token ID compatibility with v3 checkpoints (0..=107)!
+const ID_DIV: u8 = 108;
+const ID_REM: u8 = 109;
+const ID_NE: u8 = 110;
+const ID_ABS: u8 = 111;
+const ID_INT_V4_BASE: u8 = 112;
+const ID_INT_V4_END: u8 = ID_INT_V4_BASE + INT_LITERALS_V4.len() as u8; // 128
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Token {
@@ -79,7 +88,10 @@ pub enum Token {
     Add,
     Sub,
     Mul,
+    Div,
+    Rem,
     Neg,
+    Abs,
     BitAnd,
     BitOr,
     BitXor,
@@ -88,6 +100,7 @@ pub enum Token {
     Min,
     Max,
     Eq,
+    Ne,
     Lt,
     Le,
     Not,
@@ -130,7 +143,10 @@ impl Token {
             Token::Add => ID_ADD,
             Token::Sub => ID_SUB,
             Token::Mul => ID_MUL,
+            Token::Div => ID_DIV,
+            Token::Rem => ID_REM,
             Token::Neg => ID_NEG,
+            Token::Abs => ID_ABS,
             Token::BitAnd => ID_BIT_AND,
             Token::BitOr => ID_BIT_OR,
             Token::BitXor => ID_BIT_XOR,
@@ -139,6 +155,7 @@ impl Token {
             Token::Min => ID_MIN,
             Token::Max => ID_MAX,
             Token::Eq => ID_EQ,
+            Token::Ne => ID_NE,
             Token::Lt => ID_LT,
             Token::Le => ID_LE,
             Token::Not => ID_NOT,
@@ -165,7 +182,11 @@ impl Token {
             Token::Int(n) => {
                 let idx = int_literal_index(n)
                     .unwrap_or_else(|| panic!("Int literal {n} not in curated vocab"));
-                ID_INT_BASE + idx as u8
+                if idx < INT_LITERALS.len() {
+                    ID_INT_BASE + idx as u8
+                } else {
+                    ID_INT_V4_BASE + (idx - INT_LITERALS.len()) as u8
+                }
             }
         }
     }
@@ -188,7 +209,10 @@ impl Token {
             ID_ADD => Some(Token::Add),
             ID_SUB => Some(Token::Sub),
             ID_MUL => Some(Token::Mul),
+            ID_DIV => Some(Token::Div),
+            ID_REM => Some(Token::Rem),
             ID_NEG => Some(Token::Neg),
+            ID_ABS => Some(Token::Abs),
             ID_BIT_AND => Some(Token::BitAnd),
             ID_BIT_OR => Some(Token::BitOr),
             ID_BIT_XOR => Some(Token::BitXor),
@@ -197,6 +221,7 @@ impl Token {
             ID_MIN => Some(Token::Min),
             ID_MAX => Some(Token::Max),
             ID_EQ => Some(Token::Eq),
+            ID_NE => Some(Token::Ne),
             ID_LT => Some(Token::Lt),
             ID_LE => Some(Token::Le),
             ID_NOT => Some(Token::Not),
@@ -219,6 +244,9 @@ impl Token {
             i if (ID_VAR_BASE..ID_INT_BASE).contains(&i) => Some(Token::Var(i - ID_VAR_BASE)),
             i if (ID_INT_BASE..ID_INT_END).contains(&i) => {
                 Some(Token::Int(INT_LITERALS[(i - ID_INT_BASE) as usize]))
+            }
+            i if (ID_INT_V4_BASE..ID_INT_V4_END).contains(&i) => {
+                Some(Token::Int(INT_LITERALS_V4[(i - ID_INT_V4_BASE) as usize]))
             }
             _ => None,
         }
@@ -322,7 +350,10 @@ fn tokenize_into(
         Expr::Add(a, b) => tok_bin(Token::Add, a, b, env, out)?,
         Expr::Sub(a, b) => tok_bin(Token::Sub, a, b, env, out)?,
         Expr::Mul(a, b) => tok_bin(Token::Mul, a, b, env, out)?,
+        Expr::Div(a, b) => tok_bin(Token::Div, a, b, env, out)?,
+        Expr::Rem(a, b) => tok_bin(Token::Rem, a, b, env, out)?,
         Expr::Neg(a) => tok_un(Token::Neg, a, env, out)?,
+        Expr::Abs(a) => tok_un(Token::Abs, a, env, out)?,
         Expr::BitAnd(a, b) => tok_bin(Token::BitAnd, a, b, env, out)?,
         Expr::BitOr(a, b) => tok_bin(Token::BitOr, a, b, env, out)?,
         Expr::BitXor(a, b) => tok_bin(Token::BitXor, a, b, env, out)?,
@@ -331,6 +362,7 @@ fn tokenize_into(
         Expr::Min(a, b) => tok_bin(Token::Min, a, b, env, out)?,
         Expr::Max(a, b) => tok_bin(Token::Max, a, b, env, out)?,
         Expr::Eq(a, b) => tok_bin(Token::Eq, a, b, env, out)?,
+        Expr::Ne(a, b) => tok_bin(Token::Ne, a, b, env, out)?,
         Expr::Lt(a, b) => tok_bin(Token::Lt, a, b, env, out)?,
         Expr::Le(a, b) => tok_bin(Token::Le, a, b, env, out)?,
         Expr::Not(a) => tok_un(Token::Not, a, env, out)?,
@@ -489,7 +521,10 @@ fn parse_expr(tokens: &[Token], pos: &mut usize) -> Result<Expr, TokenizeError> 
         Token::Add => Ok(Expr::add(parse_expr(tokens, pos)?, parse_expr(tokens, pos)?)),
         Token::Sub => Ok(Expr::sub(parse_expr(tokens, pos)?, parse_expr(tokens, pos)?)),
         Token::Mul => Ok(Expr::mul(parse_expr(tokens, pos)?, parse_expr(tokens, pos)?)),
+        Token::Div => Ok(Expr::div(parse_expr(tokens, pos)?, parse_expr(tokens, pos)?)),
+        Token::Rem => Ok(Expr::rem(parse_expr(tokens, pos)?, parse_expr(tokens, pos)?)),
         Token::Neg => Ok(Expr::neg(parse_expr(tokens, pos)?)),
+        Token::Abs => Ok(Expr::abs(parse_expr(tokens, pos)?)),
         Token::BitAnd => Ok(Expr::bit_and(parse_expr(tokens, pos)?, parse_expr(tokens, pos)?)),
         Token::BitOr => Ok(Expr::bit_or(parse_expr(tokens, pos)?, parse_expr(tokens, pos)?)),
         Token::BitXor => Ok(Expr::bit_xor(parse_expr(tokens, pos)?, parse_expr(tokens, pos)?)),
@@ -498,6 +533,7 @@ fn parse_expr(tokens: &[Token], pos: &mut usize) -> Result<Expr, TokenizeError> 
         Token::Min => Ok(Expr::min_expr(parse_expr(tokens, pos)?, parse_expr(tokens, pos)?)),
         Token::Max => Ok(Expr::max_expr(parse_expr(tokens, pos)?, parse_expr(tokens, pos)?)),
         Token::Eq => Ok(Expr::eq(parse_expr(tokens, pos)?, parse_expr(tokens, pos)?)),
+        Token::Ne => Ok(Expr::ne(parse_expr(tokens, pos)?, parse_expr(tokens, pos)?)),
         Token::Lt => Ok(Expr::lt(parse_expr(tokens, pos)?, parse_expr(tokens, pos)?)),
         Token::Le => Ok(Expr::le(parse_expr(tokens, pos)?, parse_expr(tokens, pos)?)),
         Token::Not => Ok(Expr::not_expr(parse_expr(tokens, pos)?)),

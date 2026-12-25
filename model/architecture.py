@@ -44,6 +44,7 @@ class ModelConfig:
     enc_dropout: float = 0.05
     max_seq_len: int = 144      # supports OOD depth 6-9 ASTs up to 136+ tokens
     tree_pos: bool = False      # v4: add exact AST (depth, child_slot) structural embeddings
+    vocab_version: int = 3      # 3 = v3 IDs 0..=107 only; 4 = full v4 IDs 0..=127 (Div/Rem/Ne/Abs + 16 Milo consts)
 
     pred_loops: int = 2
 

@@ -29,6 +29,7 @@ impl Port {
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum UnOpKind {
     Neg,
+    Abs,
     Not,
     VSplat,
     VExt0,
@@ -39,6 +40,7 @@ impl UnOpKind {
     pub fn apply(self, arg: Agent) -> Option<Agent> {
         match (self, arg) {
             (UnOpKind::Neg, Agent::IntVal(n)) => Some(Agent::IntVal(n.wrapping_neg())),
+            (UnOpKind::Abs, Agent::IntVal(n)) => Some(Agent::IntVal(n.wrapping_abs())),
             (UnOpKind::Not, Agent::BoolVal(b)) => Some(Agent::BoolVal(!b)),
             (UnOpKind::VSplat, Agent::IntVal(n)) => Some(Agent::Vec2Val(n, n)),
             (UnOpKind::VExt0, Agent::Vec2Val(a, _)) => Some(Agent::IntVal(a)),
@@ -51,7 +53,12 @@ impl UnOpKind {
     #[inline]
     pub const fn cost_weight(self) -> usize {
         match self {
-            UnOpKind::Neg | UnOpKind::Not | UnOpKind::VSplat | UnOpKind::VExt0 | UnOpKind::VExt1 => 1,
+            UnOpKind::Neg
+            | UnOpKind::Abs
+            | UnOpKind::Not
+            | UnOpKind::VSplat
+            | UnOpKind::VExt0
+            | UnOpKind::VExt1 => 1,
         }
     }
 }
@@ -61,6 +68,8 @@ pub enum BinOpKind {
     Add,
     Sub,
     Mul,
+    Div,
+    Rem,
     BitAnd,
     BitOr,
     BitXor,
@@ -69,6 +78,7 @@ pub enum BinOpKind {
     Min,
     Max,
     Eq,
+    Ne,
     Lt,
     Le,
     VPack,
@@ -85,6 +95,9 @@ impl BinOpKind {
             BinOpKind::Add => Agent::IntVal(lhs.wrapping_add(rhs)),
             BinOpKind::Sub => Agent::IntVal(lhs.wrapping_sub(rhs)),
             BinOpKind::Mul => Agent::IntVal(lhs.wrapping_mul(rhs)),
+            // Total inet evaluation for safe fuzzing; Z3 `--trap-overflow` proves exact div-by-0 / INT64_MIN traps!
+            BinOpKind::Div => Agent::IntVal(lhs.checked_div(rhs).unwrap_or(0)),
+            BinOpKind::Rem => Agent::IntVal(lhs.checked_rem(rhs).unwrap_or(0)),
             BinOpKind::BitAnd => Agent::IntVal(lhs & rhs),
             BinOpKind::BitOr => Agent::IntVal(lhs | rhs),
             BinOpKind::BitXor => Agent::IntVal(lhs ^ rhs),
@@ -93,6 +106,7 @@ impl BinOpKind {
             BinOpKind::Min => Agent::IntVal(lhs.min(rhs)),
             BinOpKind::Max => Agent::IntVal(lhs.max(rhs)),
             BinOpKind::Eq => Agent::BoolVal(lhs == rhs),
+            BinOpKind::Ne => Agent::BoolVal(lhs != rhs),
             BinOpKind::Lt => Agent::BoolVal(lhs < rhs),
             BinOpKind::Le => Agent::BoolVal(lhs <= rhs),
             BinOpKind::VPack => Agent::Vec2Val(lhs, rhs),
@@ -121,8 +135,9 @@ impl BinOpKind {
             BinOpKind::VAdd | BinOpKind::VSub | BinOpKind::VMin | BinOpKind::VMax => 1,
             BinOpKind::VMul => 2,
             BinOpKind::BitAnd | BinOpKind::BitOr | BinOpKind::BitXor | BinOpKind::Shl | BinOpKind::Shr => 1,
-            BinOpKind::Add | BinOpKind::Sub | BinOpKind::Min | BinOpKind::Max | BinOpKind::Eq | BinOpKind::Lt | BinOpKind::Le => 2,
+            BinOpKind::Add | BinOpKind::Sub | BinOpKind::Min | BinOpKind::Max | BinOpKind::Eq | BinOpKind::Ne | BinOpKind::Lt | BinOpKind::Le => 2,
             BinOpKind::Mul => 4,
+            BinOpKind::Div | BinOpKind::Rem => 16,
         }
     }
 }

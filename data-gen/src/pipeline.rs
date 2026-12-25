@@ -89,6 +89,8 @@ pub struct PipelineConfig {
     pub replay_ledger: Option<PathBuf>,
     /// Optional lowered Milo IR JSON dump (`milo-bridge dump-kernels` / `milo --dump-pure-ir`).
     pub milo_kernels: Option<PathBuf>,
+    /// Optional Z3-proven optimization pairs JSON (`llvm.pairs.json` / `pairs_v4.json`).
+    pub pairs_json: Option<PathBuf>,
     pub synth: GenConfig,
 }
 
@@ -105,6 +107,7 @@ impl Default for PipelineConfig {
             mixed_depth: false,
             replay_ledger: None,
             milo_kernels: None,
+            pairs_json: None,
             synth: GenConfig::default(),
         }
     }
@@ -149,23 +152,42 @@ fn is_better_profile(
     )
 }
 
-/// Load external seed expressions from `--replay-ledger` (JSONL) and `--milo-kernels` (JSON).
-fn load_external_anchors(cfg: &PipelineConfig) -> Vec<Expr> {
+/// Load external seed `(anchor, optional_known_opt)` pairs from `--replay-ledger` (JSONL),
+/// `--milo-kernels` (JSON), and `--pairs-json` (`llvm.pairs.json` / `pairs_v4.json`, Z3-proven only).
+fn load_external_anchors(cfg: &PipelineConfig) -> Vec<(Expr, Option<Expr>)> {
     let mut out = Vec::new();
+    let parse_toks = |val: &serde_json::Value, key: &str| -> Option<Expr> {
+        let arr = val.get(key)?.as_array()?;
+        let ids: Vec<u8> = arr
+            .iter()
+            .filter_map(|n| n.as_u64().map(|u| u as u8))
+            .collect();
+        detokenize_ids(&ids).ok()
+    };
     if let Some(path) = &cfg.replay_ledger {
         if let Ok(file) = File::open(path) {
             for line in BufReader::new(file).lines().map_while(Result::ok) {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                    for key in ["orig_tokens", "opt_tokens"] {
-                        if let Some(arr) = v.get(key).and_then(|x| x.as_array()) {
-                            let ids: Vec<u8> = arr
-                                .iter()
-                                .filter_map(|n| n.as_u64().map(|u| u as u8))
-                                .collect();
-                            if let Ok(expr) = detokenize_ids(&ids) {
-                                out.push(expr);
-                            }
-                        }
+                    if let Some(orig) = parse_toks(&v, "orig_tokens") {
+                        let opt = parse_toks(&v, "opt_tokens");
+                        out.push((orig, opt));
+                    }
+                }
+            }
+        }
+    }
+    if let Some(path) = &cfg.pairs_json {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&text) {
+                for item in arr {
+                    // Only ingest Z3-proven pairs when a `proven` flag is present
+                    if item.get("proven").and_then(|x| x.as_bool()) == Some(false) {
+                        continue;
+                    }
+                    if let (Some(before), Some(after)) =
+                        (parse_toks(&item, "before"), parse_toks(&item, "after"))
+                    {
+                        out.push((before, Some(after)));
                     }
                 }
             }
@@ -175,14 +197,8 @@ fn load_external_anchors(cfg: &PipelineConfig) -> Vec<Expr> {
         if let Ok(text) = std::fs::read_to_string(path) {
             if let Ok(arr) = serde_json::from_str::<Vec<serde_json::Value>>(&text) {
                 for item in arr {
-                    if let Some(toks) = item.get("core_tokens").and_then(|x| x.as_array()) {
-                        let ids: Vec<u8> = toks
-                            .iter()
-                            .filter_map(|n| n.as_u64().map(|u| u as u8))
-                            .collect();
-                        if let Ok(expr) = detokenize_ids(&ids) {
-                            out.push(expr);
-                        }
+                    if let Some(expr) = parse_toks(&item, "core_tokens") {
+                        out.push((expr, None));
                     }
                 }
             }
@@ -200,12 +216,14 @@ pub fn generate_dataset(cfg: &PipelineConfig) -> (Vec<DataRecord>, PipelineStats
 
     if !ext_anchors.is_empty() {
         let mut rng = StdRng::seed_from_u64(cfg.seed ^ 0x5E1F_B1A5);
-        for anchor in &ext_anchors {
+        for (anchor, known_opt) in &ext_anchors {
             if records.len() >= cfg.count {
                 break;
             }
             if let Ok(ty) = check_closed(anchor) {
-                if let Some((mut rec, did_boost)) = build_record_from_anchor(cfg, anchor.clone(), ty, &mut rng) {
+                if let Some((mut rec, did_boost)) =
+                    build_record_from_anchor(cfg, anchor.clone(), ty, known_opt.clone(), &mut rng)
+                {
                     rec.id = next_id;
                     next_id += 1;
                     if did_boost {
@@ -280,12 +298,14 @@ pub fn generate_dataset_to_parquet(
     if !ext_anchors.is_empty() {
         let mut rng = StdRng::seed_from_u64(cfg.seed ^ 0x5E1F_B1A5);
         let mut ext_records = Vec::new();
-        for anchor in &ext_anchors {
+        for (anchor, known_opt) in &ext_anchors {
             if stats.generated + ext_records.len() >= cfg.count {
                 break;
             }
             if let Ok(ty) = check_closed(anchor) {
-                if let Some((mut rec, did_boost)) = build_record_from_anchor(cfg, anchor.clone(), ty, &mut rng) {
+                if let Some((mut rec, did_boost)) =
+                    build_record_from_anchor(cfg, anchor.clone(), ty, known_opt.clone(), &mut rng)
+                {
                     rec.id = next_id;
                     next_id += 1;
                     if did_boost {
@@ -404,13 +424,14 @@ fn generate_one(cfg: &PipelineConfig, rng: &mut StdRng) -> Option<(DataRecord, b
         cfg.synth.clone()
     };
     let anchor = generate_expr(rng, &ty, &synth_cfg)?;
-    build_record_from_anchor(cfg, anchor, ty, rng)
+    build_record_from_anchor(cfg, anchor, ty, None, rng)
 }
 
 fn build_record_from_anchor(
     cfg: &PipelineConfig,
     anchor: Expr,
     ty: Type,
+    known_opt: Option<Expr>,
     rng: &mut StdRng,
 ) -> Option<(DataRecord, bool)> {
     let max_toks = if cfg.mixed_depth {
@@ -426,8 +447,23 @@ fn build_record_from_anchor(
 
     // 2. Saturate with `egg` and sample two distinct equivalents `A_eq1`, `A_eq2`
     let eg = saturate_and_sample(&anchor, &ty, cfg.rule_set, max_toks, rng);
-    let equiv = eg.sampled_equiv?;
-    let equiv2 = eg.sampled_equiv2.unwrap_or_else(|| equiv.clone());
+    let mut equiv = eg.sampled_equiv?;
+    let mut equiv2 = eg.sampled_equiv2.unwrap_or_else(|| equiv.clone());
+
+    // If we have an external Z3-proven pair (e.g. LLVM -O0 -> -O2), verify on probes & fold it in
+    let verified_known = known_opt.and_then(|cand| {
+        if check_closed(&cand).ok().as_ref() != Some(&ty) {
+            return None;
+        }
+        let prof = run_execution_profile(&cand, &probes, cfg.fuel).ok()?;
+        (prof.outputs() == anchor_outputs).then_some((cand, prof))
+    });
+    if let Some((ref k_expr, _)) = verified_known {
+        if *k_expr != anchor {
+            equiv2 = equiv;
+            equiv = k_expr.clone();
+        }
+    }
 
     // Belt-and-suspenders verification: `equiv`, `equiv2`, and `best_expr` MUST agree on every probe.
     let equiv_prof = run_execution_profile(&equiv, &probes, cfg.fuel).ok()?;
@@ -452,6 +488,16 @@ fn build_record_from_anchor(
             Ok(p) if p.outputs() == anchor_outputs => (eg.best_expr, p),
             _ => (anchor.clone(), anchor_prof.clone()),
         }
+    };
+
+    let (best_expr, best_prof) = if let Some((k_expr, k_prof)) = verified_known {
+        if is_better_profile(&k_prof, &best_prof) {
+            (k_expr, k_prof)
+        } else {
+            (best_expr, best_prof)
+        }
+    } else {
+        (best_expr, best_prof)
     };
 
     let (best_expr, best_prof) = if is_better_profile(&equiv_prof, &best_prof) {
@@ -699,6 +745,8 @@ pub fn collect_fast_contractions(expr: &Expr, env: &mut Vec<Type>, out: &mut Vec
         Expr::Add(a, b)
         | Expr::Sub(a, b)
         | Expr::Mul(a, b)
+        | Expr::Div(a, b)
+        | Expr::Rem(a, b)
         | Expr::BitAnd(a, b)
         | Expr::BitOr(a, b)
         | Expr::BitXor(a, b)
@@ -727,6 +775,12 @@ pub fn collect_fast_contractions(expr: &Expr, env: &mut Vec<Type>, out: &mut Vec
         Expr::Neg(a) => {
             out.push((**a).clone());
             if let Expr::Neg(inner) = a.as_ref() {
+                out.push((**inner).clone());
+            }
+        }
+        Expr::Abs(a) => {
+            out.push((**a).clone());
+            if let Expr::Abs(inner) = a.as_ref() {
                 out.push((**inner).clone());
             }
         }
@@ -807,6 +861,8 @@ fn rebuild_bin(template: &Expr, a: Expr, b: Expr) -> Expr {
         Expr::Add(_, _) => Expr::add(a, b),
         Expr::Sub(_, _) => Expr::sub(a, b),
         Expr::Mul(_, _) => Expr::mul(a, b),
+        Expr::Div(_, _) => Expr::div(a, b),
+        Expr::Rem(_, _) => Expr::rem(a, b),
         Expr::BitAnd(_, _) => Expr::bit_and(a, b),
         Expr::BitOr(_, _) => Expr::bit_or(a, b),
         Expr::BitXor(_, _) => Expr::bit_xor(a, b),

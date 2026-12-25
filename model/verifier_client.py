@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 try:
     import z3
@@ -53,18 +53,22 @@ class VerifierClient:
         smt_prove: bool = True,
         smt_timeout_ms: int = 1000,
         trap_overflow: bool = False,
+        param_bounds: Optional[List[Optional[Tuple[int, int]]]] = None,
     ) -> Dict[str, Any]:
         """Verify behavioral equivalence via Rust inet fuzzing + optional 64-bit Z3 QF_UFBV proof."""
-        resp = self._rpc(
-            {
-                "op": "verify",
-                "orig_tokens": [int(t) for t in orig_tokens],
-                "cand_tokens": [int(t) for t in cand_tokens],
-                "probes": probes,
-                "emit_smt2": smt_prove,
-                "trap_overflow": trap_overflow,
-            }
-        )
+        payload: Dict[str, Any] = {
+            "op": "verify",
+            "orig_tokens": [int(t) for t in orig_tokens],
+            "cand_tokens": [int(t) for t in cand_tokens],
+            "probes": probes,
+            "emit_smt2": smt_prove,
+            "trap_overflow": trap_overflow,
+        }
+        if param_bounds is not None:
+            payload["param_bounds"] = [
+                [int(b[0]), int(b[1])] if b is not None else None for b in param_bounds
+            ]
+        resp = self._rpc(payload)
         if resp.get("status") != "verify_ok":
             return {
                 "ok": False,

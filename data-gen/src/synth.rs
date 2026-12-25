@@ -153,7 +153,10 @@ fn sample_weighted_token<R: Rng>(rng: &mut R, valid: &[Token]) -> Token {
             Token::Add
             | Token::Sub
             | Token::Mul
+            | Token::Div
+            | Token::Rem
             | Token::Neg
+            | Token::Abs
             | Token::BitAnd
             | Token::BitOr
             | Token::BitXor
@@ -162,6 +165,7 @@ fn sample_weighted_token<R: Rng>(rng: &mut R, valid: &[Token]) -> Token {
             | Token::Min
             | Token::Max
             | Token::Eq
+            | Token::Ne
             | Token::Lt
             | Token::Le
             | Token::Not => scalar_ops.push(t),
@@ -233,7 +237,10 @@ fn sample_weighted_token<R: Rng>(rng: &mut R, valid: &[Token]) -> Token {
                     .filter(|t| {
                         matches!(
                             t,
-                            Token::Int(-1 | 0 | 1 | 2 | 3 | 4 | 8 | 16 | 31 | 63 | 255)
+                            Token::Int(
+                                -1 | 0 | 1 | 2 | 3 | 4 | 8 | 16 | 31 | 48 | 57 | 63 | 97 | 122
+                                | 255 | 32767 | 32768 | 2_147_483_648 | 4_294_967_296
+                            )
                         )
                     })
                     .collect();
