@@ -174,3 +174,60 @@ fn range_conditioned_z3_and_v4_div_rem_abs_trapping() {
     assert!(smt_div.contains("bvsdiv"));
     assert!(smt_div.contains("#xffffffffffffffff"));
 }
+
+#[test]
+fn cranelift_cost_oracle_matches_real_x86_behavior() {
+    use verifier::compile_clif_cost;
+
+    // 1. Cranelift 0.139 lowers `x % 4 == 0` without srem/idiv; it must NOT look 14x worse than `x & 3 == 0`!
+    let rem4 = Expr::lam(
+        Type::Int,
+        Expr::eq(Expr::rem(Expr::Var(0), Expr::Int(4)), Expr::Int(0)),
+    );
+    let and3 = Expr::lam(
+        Type::Int,
+        Expr::eq(Expr::bit_and(Expr::Var(0), Expr::Int(3)), Expr::Int(0)),
+    );
+    let c_rem4 = compile_clif_cost(&rem4, true).unwrap();
+    let c_and3 = compile_clif_cost(&and3, true).unwrap();
+    assert!(
+        c_rem4.clif_cycles <= 8,
+        "Cranelift should optimize const rem4 without 14-cycle srem, got {c_rem4:?}"
+    );
+    assert!(c_and3.clif_cycles <= c_rem4.clif_cycles);
+
+    // 2. Real win: `word.ctz64` branchy floor-mod -> `x & 0xFFFFFFFF` MUST drop cycles & branches sharply!
+    let ctz_orig = Expr::lam(
+        Type::Int,
+        Expr::app(
+            Expr::lam(
+                Type::Int,
+                Expr::if_expr(
+                    Expr::lt(Expr::Var(0), Expr::Int(0)),
+                    Expr::add(Expr::Var(0), Expr::Int(4_294_967_296)),
+                    Expr::Var(0),
+                ),
+            ),
+            Expr::rem(Expr::Var(0), Expr::Int(4_294_967_296)),
+        ),
+    );
+    let ctz_opt = Expr::lam(Type::Int, Expr::bit_and(Expr::Var(0), Expr::Int(4_294_967_295)));
+    let c_ctz0 = compile_clif_cost(&ctz_orig, true).unwrap();
+    let c_ctz1 = compile_clif_cost(&ctz_opt, true).unwrap();
+    assert!(
+        c_ctz1.clif_cycles < c_ctz0.clif_cycles && c_ctz1.clif_branches < c_ctz0.clif_branches,
+        "ctz64 opt should strictly reduce Cranelift cycles and branches: {c_ctz0:?} -> {c_ctz1:?}"
+    );
+
+    // 3. Heap cell allocation (`Pair`) must cost >= 20 cycles + clif_cells == 1!
+    let pair_expr = Expr::lam(
+        Type::Int,
+        Expr::fst(Expr::pair(Expr::Var(0), Expr::Int(1))),
+    );
+    let id_expr = Expr::lam(Type::Int, Expr::Var(0));
+    let c_pair = compile_clif_cost(&pair_expr, true).unwrap();
+    let c_id = compile_clif_cost(&id_expr, true).unwrap();
+    assert_eq!(c_pair.clif_cells, 1);
+    assert_eq!(c_id.clif_cells, 0);
+    assert!(c_pair.clif_cycles >= 20 && c_id.clif_cycles == 0);
+}

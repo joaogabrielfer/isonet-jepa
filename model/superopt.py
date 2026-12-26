@@ -58,6 +58,32 @@ class SuperoptResult:
     orig_pretty: str = ""
     best_pretty: str = ""
     proven_candidates: Optional[List[Tuple[List[int], int, int, int]]] = None
+    orig_clif_cycles: int = 0
+    best_clif_cycles: int = 0
+    orig_native_bytes: int = 0
+    best_native_bytes: int = 0
+    orig_clif_cells: int = 0
+    best_clif_cells: int = 0
+    orig_clif_branches: int = 0
+    best_clif_branches: int = 0
+    clif_improved: bool = False
+    proven_clif_candidates: Optional[List[Dict]] = None
+
+
+def clif_cost_key(
+    clif: Optional[Dict[str, int]],
+    fallback_inet: Tuple[int, int, int] = (10**9, 10**9, 10**9),
+    branch_weight: int = 2,
+) -> Tuple[int, int, int, int, int]:
+    """Rank candidates by real Cranelift 0.139 compiled cost (cycles + branch penalty, cells, bytes)."""
+    if not clif:
+        return (10**9, 10**9, 10**9, 10**9, fallback_inet[0])
+    cyc = int(clif["clif_cycles"])
+    br = int(clif["clif_branches"])
+    cells = int(clif["clif_cells"])
+    nbytes = int(clif["native_bytes"])
+    ops = int(clif["clif_ops"])
+    return (cyc + branch_weight * br, cells, cyc, nbytes, ops)
 
 
 def _pad_single(
@@ -241,6 +267,10 @@ def superoptimize_program(
     energy_head: Optional[EquivEnergyHead] = None,
     flow_head: Optional[LatentFlowHead] = None,
     discrete_flow: Optional[DiscreteASTFlow] = None,
+    clif_cost_head: Optional[CostHead] = None,
+    clif_flow_head: Optional[LatentFlowHead] = None,
+    cost_metric: str = "inet",
+    branch_weight: int = 2,
     guided_egraph: bool = False,
     max_perf: bool = False,
     rounds: int = 1,
@@ -248,19 +278,22 @@ def superoptimize_program(
 ) -> SuperoptResult:
     """Run batched KV-cached latent-space superoptimization + 64-bit Z3 verification.
 
-    When `max_perf=True`, enables test-time compute scaling (multi-loop encoder ensemble
-    at T=8 and T=12), wider Flow+Energy-GD+CEM search, cost-annealed decoder queries,
-    and multi-round iterative refinement (default `rounds=2` when `max_perf=True` and
-    `rounds` is left at 1).
+    When `cost_metric="clif"`, candidate selection and (if `clif_cost_head`/`clif_flow_head`
+    are supplied) latent search optimize real Cranelift 0.139 compiled `clif_cycles` +
+    `clif_branches` + `clif_cells` + `native_bytes` instead of Interaction Net steps.
     """
     t0 = time.perf_counter()
     eff_rounds = max(rounds, 2) if max_perf else rounds
     eff_beam = max(beam_size, 10) if max_perf else beam_size
+    use_clif = cost_metric == "clif"
+    search_cost_head = clif_cost_head if (use_clif and clif_cost_head is not None) else cost_head
+    search_flow_head = clif_flow_head if (use_clif and clif_flow_head is not None) else flow_head
 
-    orig_info = verifier.cost(orig_tokens, probes=probes)
+    orig_info = verifier.cost(orig_tokens, probes=probes, trap_overflow=trap_overflow)
     orig_steps = int(orig_info["total_trace_steps"])
     orig_peak = int(orig_info["peak_nodes"])
     orig_dup = int(orig_info.get("dup_count", 0))
+    orig_clif = orig_info.get("clif")
     orig_simd = bool(orig_info.get("uses_simd", tokens_use_simd(orig_tokens)))
     orig_pretty = orig_info.get("pretty", "")
 
@@ -268,6 +301,7 @@ def superoptimize_program(
     best_steps = orig_steps
     best_peak = orig_peak
     best_dup = orig_dup
+    best_clif = orig_clif
     best_simd = orig_simd
     best_pretty = orig_pretty
     best_smt = True
@@ -275,6 +309,7 @@ def superoptimize_program(
     checked = 0
     seen_cands = {tuple(orig_tokens)}
     proven_cands: List[Tuple[List[int], int, int, int]] = []
+    proven_clif_cands: List[Dict] = []
 
     current_seed = orig_tokens
     for r_idx in range(eff_rounds):
@@ -317,26 +352,32 @@ def superoptimize_program(
 
         search_latents = optimize_latents(
             backbone,
-            cost_head,
+            search_cost_head,
             z0,
-            space_weight=space_weight,
-            dup_weight=dup_weight,
+            space_weight=0.50 if (use_clif and clif_cost_head is not None) else space_weight,
+            dup_weight=0.20 if (use_clif and clif_cost_head is not None) else dup_weight,
             energy_head=energy_head,
-            flow_head=flow_head,
+            flow_head=search_flow_head,
             extra_seeds=extra_seeds,
             max_perf=max_perf,
         )  # [M, d_model]
 
         # Build batched (latent, target_cost) queries: all M latents at predicted feasible cost,
         # plus ambitious low-cost queries — decoded in ONE batched KV-cached pass!
+        # Note: `decoder` and `discrete_flow` always condition on `cost_head` (their trained space),
+        # while `search_cost_head` ranks which latents are most promising for Cranelift!
         with torch.no_grad():
             c_preds = cost_head(search_latents).clamp(min=0.0)  # [M, 3]
             ambitious_delta = torch.tensor([0.6, 0.4, 0.4], device=device)
             extra_latents_list = [search_latents[:2]]
             extra_costs_list = [(c_preds[:2] - ambitious_delta).clamp(min=0.0)]
             if max_perf:
-                # Zero-cost ambitious target on top Flow / GD latents
-                top_idx = torch.topk(_scalar_cost(cost_head, search_latents, space_weight, dup_weight), k=min(4, search_latents.shape[0]), largest=False).indices
+                # Zero-cost ambitious target on top Flow / GD latents ranked by `search_cost_head`
+                top_idx = torch.topk(
+                    _scalar_cost(search_cost_head, search_latents, space_weight, dup_weight),
+                    k=min(4, search_latents.shape[0]),
+                    largest=False,
+                ).indices
                 extra_latents_list.append(search_latents[top_idx])
                 extra_costs_list.append(torch.zeros((top_idx.shape[0], c_preds.shape[1]), device=device))
 
@@ -398,11 +439,31 @@ def superoptimize_program(
             cand_steps = int(res["cand_steps"])
             cand_peak = int(res["cand_peak_nodes"])
             cand_dup = int(res.get("cand_dup_count", 0))
+            cand_clif = res.get("cand_clif")
             proven_cands.append((cand_toks, cand_steps, cand_peak, cand_dup))
-            if (cand_steps, cand_peak, cand_dup) < (best_steps, best_peak, best_dup):
+            proven_clif_cands.append(
+                {
+                    "tokens": cand_toks,
+                    "steps": cand_steps,
+                    "peak_nodes": cand_peak,
+                    "dup_count": cand_dup,
+                    "clif": cand_clif,
+                    "pretty": res.get("cand_pretty", ""),
+                }
+            )
+            if use_clif and orig_clif is not None and cand_clif is not None:
+                is_better = clif_cost_key(
+                    cand_clif, (cand_steps, cand_peak, cand_dup), branch_weight=branch_weight
+                ) < clif_cost_key(
+                    best_clif, (best_steps, best_peak, best_dup), branch_weight=branch_weight
+                )
+            else:
+                is_better = (cand_steps, cand_peak, cand_dup) < (best_steps, best_peak, best_dup)
+            if is_better:
                 best_steps = cand_steps
                 best_peak = cand_peak
                 best_dup = cand_dup
+                best_clif = cand_clif
                 best_simd = bool(res.get("cand_uses_simd", tokens_use_simd(cand_toks)))
                 best_tokens = cand_toks
                 best_pretty = res.get("cand_pretty", "")
@@ -414,6 +475,25 @@ def superoptimize_program(
         current_seed = best_tokens
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    proven_clif_cands.sort(
+        key=lambda x: clif_cost_key(
+            x.get("clif"), (x["steps"], x["peak_nodes"], x["dup_count"]), branch_weight=branch_weight
+        )
+    )
+    orig_cc = int(orig_clif["clif_cycles"]) if orig_clif else 0
+    best_cc = int(best_clif["clif_cycles"]) if best_clif else orig_cc
+    orig_nb = int(orig_clif["native_bytes"]) if orig_clif else 0
+    best_nb = int(best_clif["native_bytes"]) if best_clif else orig_nb
+    orig_cells = int(orig_clif["clif_cells"]) if orig_clif else 0
+    best_cells = int(best_clif["clif_cells"]) if best_clif else orig_cells
+    orig_br = int(orig_clif["clif_branches"]) if orig_clif else 0
+    best_br = int(best_clif["clif_branches"]) if best_clif else orig_br
+    clif_imp = (
+        clif_cost_key(best_clif, branch_weight=branch_weight)
+        < clif_cost_key(orig_clif, branch_weight=branch_weight)
+        if (orig_clif is not None and best_clif is not None)
+        else False
+    )
     return SuperoptResult(
         orig_tokens=orig_tokens,
         best_tokens=best_tokens,
@@ -425,7 +505,7 @@ def superoptimize_program(
         best_dup_count=best_dup,
         orig_uses_simd=orig_simd,
         best_uses_simd=best_simd,
-        improved=best_steps < orig_steps,
+        improved=clif_imp if use_clif else (best_steps < orig_steps),
         space_improved=best_peak < orig_peak,
         dup_improved=best_dup < orig_dup,
         smt_proven=best_smt,
@@ -435,6 +515,16 @@ def superoptimize_program(
         orig_pretty=orig_pretty,
         best_pretty=best_pretty,
         proven_candidates=proven_cands,
+        orig_clif_cycles=orig_cc,
+        best_clif_cycles=best_cc,
+        orig_native_bytes=orig_nb,
+        best_native_bytes=best_nb,
+        orig_clif_cells=orig_cells,
+        best_clif_cells=best_cells,
+        orig_clif_branches=orig_br,
+        best_clif_branches=best_br,
+        clif_improved=clif_imp,
+        proven_clif_candidates=proven_clif_cands,
     )
 
 
@@ -503,6 +593,8 @@ def main() -> None:
     parser.add_argument("--num-loops", type=int, default=None)
     parser.add_argument("--halt-eps", type=float, default=None)
     parser.add_argument("--trap-overflow", action="store_true")
+    parser.add_argument("--cost-metric", type=str, choices=["inet", "clif"], default="inet")
+    parser.add_argument("--clif-heads", type=str, default=None)
     parser.add_argument("--no-smt", action="store_true")
     parser.add_argument("--max-perf", action="store_true")
     parser.add_argument("--ledger", type=str, default="data/selfplay_ledger.jsonl")
@@ -563,6 +655,19 @@ def main() -> None:
         discrete_flow.load_state_dict(aux_src["discrete_flow_state_dict"])
         discrete_flow.eval()
 
+    clif_cost_head: Optional[CostHead] = None
+    clif_flow_head: Optional[LatentFlowHead] = None
+    default_clif = ckpt_dir / "clif_heads_v4.pt"
+    clif_path = args.clif_heads if args.clif_heads else (str(default_clif) if (args.cost_metric == "clif" and default_clif.exists()) else None)
+    if clif_path and Path(clif_path).exists():
+        clif_src = torch.load(clif_path, map_location=device, weights_only=False)
+        if "clif_cost_head_state_dict" in clif_src:
+            clif_cost_head = CostHead(enc_cfg.d_model, hidden=enc_cfg.d_model, cost_dims=3).to(device).eval()
+            clif_cost_head.load_state_dict(clif_src["clif_cost_head_state_dict"])
+        if "clif_flow_head_state_dict" in clif_src:
+            clif_flow_head = LatentFlowHead(enc_cfg.d_model, hidden=enc_cfg.d_model * 2, cost_dims=3).to(device).eval()
+            clif_flow_head.load_state_dict(clif_src["clif_flow_head_state_dict"])
+
     ds = ASTJepaDataset(
         args.data,
         split=args.split,
@@ -616,6 +721,9 @@ def main() -> None:
                 energy_head=energy_head,
                 flow_head=flow_head,
                 discrete_flow=discrete_flow,
+                clif_cost_head=clif_cost_head,
+                clif_flow_head=clif_flow_head,
+                cost_metric=args.cost_metric,
                 max_perf=args.max_perf,
             )
             jepa_rows.append(jr.__dict__)

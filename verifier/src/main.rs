@@ -4,9 +4,9 @@ use data_gen::traces::{canonical_probes, run_execution_profile};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufWriter, Write};
 use verifier::{
-    check_equiv_z3_with_bounds, egg_extract_candidates, egg_superoptimize,
+    check_equiv_z3_with_bounds, compile_clif_cost, egg_extract_candidates, egg_superoptimize,
     emit_equiv_smt2_with_bounds, fuzz_equiv_with_bounds, mcmc_superoptimize, BaselineResult,
-    FuzzOutcome, SmtOutcome,
+    ClifCost, FuzzOutcome, SmtOutcome,
 };
 
 #[derive(Deserialize)]
@@ -34,6 +34,13 @@ enum Request {
         probes: usize,
         #[serde(default = "default_fuel")]
         fuel: usize,
+        #[serde(default = "default_trap_true")]
+        trap_overflow: bool,
+    },
+    ClifCostBatch {
+        tokens_list: Vec<Vec<u8>>,
+        #[serde(default = "default_trap_true")]
+        trap_overflow: bool,
     },
     Egg {
         tokens: Vec<u8>,
@@ -91,6 +98,9 @@ fn default_budget() -> usize {
 fn default_seed() -> u64 {
     42
 }
+fn default_trap_true() -> bool {
+    true
+}
 
 #[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -103,6 +113,8 @@ enum Response {
         cand_peak_nodes: Option<usize>,
         orig_dup_count: Option<usize>,
         cand_dup_count: Option<usize>,
+        orig_clif: Option<ClifCost>,
+        cand_clif: Option<ClifCost>,
         cand_uses_simd: bool,
         smt2: Option<String>,
         smt_outcome: Option<SmtOutcome>,
@@ -114,10 +126,14 @@ enum Response {
         total_trace_steps: usize,
         peak_nodes: usize,
         dup_count: usize,
+        clif: Option<ClifCost>,
         uses_simd: bool,
         size: usize,
         depth: usize,
         pretty: String,
+    },
+    ClifCostBatchOk {
+        costs: Vec<Option<ClifCost>>,
     },
     BaselineOk {
         result: BaselineResult,
@@ -167,6 +183,8 @@ fn handle_request(req: Request) -> Response {
                     cand_peak_nodes: None,
                     orig_dup_count: None,
                     cand_dup_count: None,
+                    orig_clif: None,
+                    cand_clif: None,
                     cand_uses_simd,
                     smt2: None,
                     smt_outcome: None,
@@ -182,6 +200,8 @@ fn handle_request(req: Request) -> Response {
                     cand_dup_count,
                     ..
                 } => {
+                    let orig_clif = compile_clif_cost(&orig, trap_overflow).ok();
+                    let cand_clif = compile_clif_cost(&cand, trap_overflow).ok();
                     let smt2 = if emit_smt2 {
                         emit_equiv_smt2_with_bounds(&orig, &cand, trap_overflow, bounds_slice).ok()
                     } else {
@@ -208,6 +228,8 @@ fn handle_request(req: Request) -> Response {
                         cand_peak_nodes: Some(cand_peak_nodes),
                         orig_dup_count: Some(orig_dup_count),
                         cand_dup_count: Some(cand_dup_count),
+                        orig_clif,
+                        cand_clif,
                         cand_uses_simd,
                         smt2,
                         smt_outcome,
@@ -221,6 +243,7 @@ fn handle_request(req: Request) -> Response {
             tokens,
             probes,
             fuel,
+            trap_overflow,
         } => {
             let expr = match detokenize_ids(&tokens) {
                 Ok(e) => e,
@@ -230,6 +253,7 @@ fn handle_request(req: Request) -> Response {
                 Ok(t) => t,
                 Err(e) => return Response::Error { message: format!("type_check: {e}") },
             };
+            let clif = compile_clif_cost(&expr, trap_overflow).ok();
             let probe_list = canonical_probes(&ty, probes);
             match run_execution_profile(&expr, &probe_list, fuel) {
                 Ok(prof) => Response::CostOk {
@@ -237,6 +261,7 @@ fn handle_request(req: Request) -> Response {
                     total_trace_steps: prof.total_trace_steps,
                     peak_nodes: prof.max_peak_nodes,
                     dup_count: prof.total_dup_count,
+                    clif,
                     uses_simd: expr.uses_simd(),
                     size: expr.size(),
                     depth: expr.depth(),
@@ -244,6 +269,19 @@ fn handle_request(req: Request) -> Response {
                 },
                 Err(e) => Response::Error { message: format!("eval: {e}") },
             }
+        }
+        Request::ClifCostBatch {
+            tokens_list,
+            trap_overflow,
+        } => {
+            let costs = tokens_list
+                .iter()
+                .map(|toks| {
+                    let expr = detokenize_ids(toks).ok()?;
+                    compile_clif_cost(&expr, trap_overflow).ok()
+                })
+                .collect();
+            Response::ClifCostBatchOk { costs }
         }
         Request::Egg {
             tokens,

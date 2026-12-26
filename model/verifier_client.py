@@ -96,13 +96,34 @@ class VerifierClient:
             "cand_peak_nodes": resp.get("cand_peak_nodes"),
             "orig_dup_count": resp.get("orig_dup_count"),
             "cand_dup_count": resp.get("cand_dup_count"),
+            "orig_clif": resp.get("orig_clif"),
+            "cand_clif": resp.get("cand_clif"),
             "cand_uses_simd": bool(resp.get("cand_uses_simd", False)),
             "orig_pretty": resp.get("orig_pretty", ""),
             "cand_pretty": resp.get("cand_pretty", ""),
         }
 
-    def cost(self, tokens: List[int], probes: int = 8) -> Dict[str, Any]:
-        return self._rpc({"op": "cost", "tokens": [int(t) for t in tokens], "probes": probes})
+    def cost(self, tokens: List[int], probes: int = 8, trap_overflow: bool = True) -> Dict[str, Any]:
+        return self._rpc(
+            {
+                "op": "cost",
+                "tokens": [int(t) for t in tokens],
+                "probes": probes,
+                "trap_overflow": trap_overflow,
+            }
+        )
+
+    def clif_cost_batch(
+        self, tokens_list: List[List[int]], trap_overflow: bool = True
+    ) -> List[Optional[Dict[str, int]]]:
+        resp = self._rpc(
+            {
+                "op": "clif_cost_batch",
+                "tokens_list": [[int(t) for t in toks] for toks in tokens_list],
+                "trap_overflow": trap_overflow,
+            }
+        )
+        return resp.get("costs", [])
 
     def egg_baseline(
         self,
