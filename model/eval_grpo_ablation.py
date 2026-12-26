@@ -47,6 +47,7 @@ def main() -> None:
     parser.add_argument("--aux-ckpt", type=str, default="checkpoints/v4/aux_heads_v4.pt")
     parser.add_argument("--clif-heads-ckpt", type=str, default="checkpoints/v4/clif_heads_v4.pt")
     parser.add_argument("--label", type=str, default="v4 Phase1+GRPO")
+    parser.add_argument("--creative-search", action="store_true", help="Enable A5 trace seeds + A6 stepping-stone search")
     parser.add_argument("--limit", type=int, default=150)
     parser.add_argument("--out", type=str, required=True)
     args = parser.parse_args()
@@ -143,6 +144,7 @@ def main() -> None:
                     clif_cost_head=clif_cost_head,
                     clif_flow_head=clif_flow_head,
                     cost_metric="clif",
+                    creative_search=args.creative_search,
                     max_perf=True,
                     param_bounds=p_bounds,
                 )

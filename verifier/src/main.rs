@@ -36,6 +36,8 @@ enum Request {
         fuel: usize,
         #[serde(default = "default_trap_true")]
         trap_overflow: bool,
+        #[serde(default)]
+        include_traces: bool,
     },
     ClifCostBatch {
         tokens_list: Vec<Vec<u8>>,
@@ -103,6 +105,14 @@ fn default_trap_true() -> bool {
 }
 
 #[derive(Serialize)]
+struct TraceWire {
+    input_tokens: Vec<Vec<u8>>,
+    out_lo: i64,
+    out_hi: i64,
+    out_kind: u8,
+}
+
+#[derive(Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum Response {
     VerifyOk {
@@ -127,6 +137,8 @@ enum Response {
         peak_nodes: usize,
         dup_count: usize,
         clif: Option<ClifCost>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        traces: Option<Vec<TraceWire>>,
         uses_simd: bool,
         size: usize,
         depth: usize,
@@ -244,6 +256,7 @@ fn handle_request(req: Request) -> Response {
             probes,
             fuel,
             trap_overflow,
+            include_traces,
         } => {
             let expr = match detokenize_ids(&tokens) {
                 Ok(e) => e,
@@ -256,17 +269,38 @@ fn handle_request(req: Request) -> Response {
             let clif = compile_clif_cost(&expr, trap_overflow).ok();
             let probe_list = canonical_probes(&ty, probes);
             match run_execution_profile(&expr, &probe_list, fuel) {
-                Ok(prof) => Response::CostOk {
-                    static_steps: prof.static_steps,
-                    total_trace_steps: prof.total_trace_steps,
-                    peak_nodes: prof.max_peak_nodes,
-                    dup_count: prof.total_dup_count,
-                    clif,
-                    uses_simd: expr.uses_simd(),
-                    size: expr.size(),
-                    depth: expr.depth(),
-                    pretty: expr.to_string(),
-                },
+                Ok(prof) => {
+                    let traces = if include_traces {
+                        Some(
+                            prof.traces
+                                .iter()
+                                .map(|tr| {
+                                    let (lo, hi) = tr.output.lo_hi();
+                                    TraceWire {
+                                        input_tokens: tr.input_tokens.clone(),
+                                        out_lo: lo,
+                                        out_hi: hi,
+                                        out_kind: tr.output.kind_id(),
+                                    }
+                                })
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    };
+                    Response::CostOk {
+                        static_steps: prof.static_steps,
+                        total_trace_steps: prof.total_trace_steps,
+                        peak_nodes: prof.max_peak_nodes,
+                        dup_count: prof.total_dup_count,
+                        clif,
+                        traces,
+                        uses_simd: expr.uses_simd(),
+                        size: expr.size(),
+                        depth: expr.depth(),
+                        pretty: expr.to_string(),
+                    }
+                }
                 Err(e) => Response::Error { message: format!("eval: {e}") },
             }
         }

@@ -1,5 +1,6 @@
 use core_lang::{check_closed, Expr, Type};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::Write;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
@@ -71,6 +72,8 @@ struct SmtCtx {
     next_id: usize,
     defs: String,
     budget: usize,
+    bv_cache: HashMap<String, String>,
+    bool_cache: HashMap<String, String>,
 }
 
 impl SmtCtx {
@@ -80,14 +83,20 @@ impl SmtCtx {
             next_id: 0,
             defs: String::new(),
             budget,
+            bv_cache: HashMap::new(),
+            bool_cache: HashMap::new(),
         }
     }
 
     fn bind_bv64(&mut self, expr: String) -> String {
+        if let Some(existing) = self.bv_cache.get(&expr) {
+            return existing.clone();
+        }
         let name = format!("t_{}", self.next_id);
         self.next_id += 1;
         self.defs
             .push_str(&format!("(define-fun {name} () (_ BitVec 64) {expr})\n"));
+        self.bv_cache.insert(expr, name.clone());
         name
     }
 
@@ -95,10 +104,14 @@ impl SmtCtx {
         if expr == "false" || expr == "true" {
             return expr;
         }
+        if let Some(existing) = self.bool_cache.get(&expr) {
+            return existing.clone();
+        }
         let name = format!("b_{}", self.next_id);
         self.next_id += 1;
         self.defs
             .push_str(&format!("(define-fun {name} () Bool {expr})\n"));
+        self.bool_cache.insert(expr, name.clone());
         name
     }
 
@@ -115,7 +128,8 @@ impl SmtCtx {
         if a == b {
             return a.to_string();
         }
-        self.bind_bool(format!("(or {a} {b})"))
+        let (x, y) = if a <= b { (a, b) } else { (b, a) };
+        self.bind_bool(format!("(or {x} {y})"))
     }
 
     fn ite_bool(&mut self, c: &str, t: &str, e: &str) -> String {
@@ -321,6 +335,7 @@ impl SmtCtx {
                 let (SymVal::Bv64(sa), SymVal::Bv64(sb)) = (ra.val, rb.val) else {
                     return Err(SmtError::SymEvalInternal("expected Bv64"));
                 };
+                let (sa, sb) = if sa <= sb { (sa, sb) } else { (sb, sa) };
                 let (v, op_trap) = self.bv64_add(&sa, &sb);
                 let t1 = self.or_bool(&ra.trapped, &rb.trapped);
                 let trapped = self.or_bool(&t1, &op_trap);
@@ -349,6 +364,7 @@ impl SmtCtx {
                 let (SymVal::Bv64(sa), SymVal::Bv64(sb)) = (ra.val, rb.val) else {
                     return Err(SmtError::SymEvalInternal("expected Bv64"));
                 };
+                let (sa, sb) = if sa <= sb { (sa, sb) } else { (sb, sa) };
                 let (v, op_trap) = self.bv64_mul(&sa, &sb);
                 let t1 = self.or_bool(&ra.trapped, &rb.trapped);
                 let trapped = self.or_bool(&t1, &op_trap);
@@ -423,6 +439,7 @@ impl SmtCtx {
                 let (SymVal::Bv64(sa), SymVal::Bv64(sb)) = (ra.val, rb.val) else {
                     return Err(SmtError::SymEvalInternal("expected Bv64"));
                 };
+                let (sa, sb) = if sa <= sb { (sa, sb) } else { (sb, sa) };
                 let op = match expr {
                     Expr::BitAnd(_, _) => "bvand",
                     Expr::BitOr(_, _) => "bvor",
@@ -459,6 +476,7 @@ impl SmtCtx {
                 let (SymVal::Bv64(sa), SymVal::Bv64(sb)) = (ra.val, rb.val) else {
                     return Err(SmtError::SymEvalInternal("expected Bv64"));
                 };
+                let (sa, sb) = if sa <= sb { (sa, sb) } else { (sb, sa) };
                 let cmp = if matches!(expr, Expr::Min(_, _)) {
                     "bvsle"
                 } else {
@@ -478,8 +496,14 @@ impl SmtCtx {
                     return Err(SmtError::SymEvalInternal("expected Bv64"));
                 };
                 let expr_str = match expr {
-                    Expr::Eq(_, _) => format!("(= {sa} {sb})"),
-                    Expr::Ne(_, _) => format!("(not (= {sa} {sb}))"),
+                    Expr::Eq(_, _) => {
+                        let (x, y) = if sa <= sb { (&sa, &sb) } else { (&sb, &sa) };
+                        format!("(= {x} {y})")
+                    }
+                    Expr::Ne(_, _) => {
+                        let (x, y) = if sa <= sb { (&sa, &sb) } else { (&sb, &sa) };
+                        format!("(not (= {x} {y}))")
+                    }
                     Expr::Lt(_, _) => format!("(bvslt {sa} {sb})"),
                     _ => format!("(bvsle {sa} {sb})"),
                 };

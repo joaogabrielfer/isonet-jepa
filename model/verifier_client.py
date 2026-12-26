@@ -103,13 +103,20 @@ class VerifierClient:
             "cand_pretty": resp.get("cand_pretty", ""),
         }
 
-    def cost(self, tokens: List[int], probes: int = 8, trap_overflow: bool = True) -> Dict[str, Any]:
+    def cost(
+        self,
+        tokens: List[int],
+        probes: int = 8,
+        trap_overflow: bool = True,
+        include_traces: bool = False,
+    ) -> Dict[str, Any]:
         return self._rpc(
             {
                 "op": "cost",
                 "tokens": [int(t) for t in tokens],
                 "probes": probes,
                 "trap_overflow": trap_overflow,
+                "include_traces": include_traces,
             }
         )
 

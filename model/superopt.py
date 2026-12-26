@@ -29,11 +29,26 @@ from model.architecture import (
     ModelConfig,
 )
 from model.dataset import ASTJepaDataset
-from model.decoding import type_masked_beam_search_batch
+from model.decoding import type_masked_beam_search_batch, type_masked_sample_batch
 from model.discrete_flow import DiscreteASTFlow
 from model.guided_egraph import select_neural_egraph_seeds
 from model.verifier_client import VerifierClient
-from model.vocab import ID_BOS, ID_EOS, ID_PAD, tokens_use_simd
+from model.vocab import (
+    ID_ABS,
+    ID_BIT_AND,
+    ID_BIT_OR,
+    ID_BIT_XOR,
+    ID_BOS,
+    ID_EOS,
+    ID_IF,
+    ID_MATCH_OPT,
+    ID_MAX,
+    ID_MIN,
+    ID_PAD,
+    ID_SHL,
+    ID_SHR,
+    tokens_use_simd,
+)
 
 
 @dataclass
@@ -84,6 +99,59 @@ def clif_cost_key(
     nbytes = int(clif["native_bytes"])
     ops = int(clif["clif_ops"])
     return (cyc + branch_weight * br, cells, cyc, nbytes, ops)
+
+
+def _paradigm_bucket(tokens: List[int]) -> str:
+    """Classify an AST into a coarse operator paradigm for Quality-Diversity stepping-stone search."""
+    tok_set = set(tokens)
+    has_br = (ID_IF in tok_set) or (ID_MATCH_OPT in tok_set)
+    has_bit = bool(tok_set & {ID_BIT_AND, ID_BIT_OR, ID_BIT_XOR, ID_SHL, ID_SHR})
+    has_sel = bool(tok_set & {ID_MIN, ID_MAX, ID_ABS})
+    if not has_br and has_bit:
+        return "branchless_bit"
+    if not has_br and has_sel:
+        return "branchless_sel"
+    if not has_br:
+        return "branchless_arith"
+    return "branched"
+
+
+@torch.no_grad()
+def _compute_trace_latent(
+    backbone: ASTJepaBackbone,
+    traces: Optional[List[Dict]],
+    device: torch.device,
+) -> Optional[torch.Tensor]:
+    """Step A5: Compute syntax-blind behavioral latent `z_trace` via AC-JEPA `TraceSignatureEncoder`."""
+    if backbone.trace_encoder is None or not traces:
+        return None
+    use_tr = traces[:8]
+    in_seqs = []
+    lo_list, hi_list, kind_list = [], [], []
+    max_l = 2
+    for tr in use_tr:
+        flat_in: List[int] = []
+        for arg_toks in tr.get("input_tokens", []):
+            flat_in.extend(int(t) for t in arg_toks)
+        flat_in = flat_in[:40]
+        in_seqs.append([ID_BOS] + flat_in + [ID_EOS])
+        max_l = max(max_l, len(in_seqs[-1]))
+        lo_list.append(int(tr.get("out_lo", 0)))
+        hi_list.append(int(tr.get("out_hi", 0)))
+        kind_list.append(int(tr.get("out_kind", 0)))
+    if not in_seqs:
+        return None
+    K = len(in_seqs)
+    in_t = torch.full((K, max_l), ID_PAD, dtype=torch.long, device=device)
+    for i, s in enumerate(in_seqs):
+        in_t[i, : len(s)] = torch.tensor(s, dtype=torch.long, device=device)
+    z_in = backbone.encode(in_t, num_loops=backbone.cfg.enc_min_loops, dynamic_halt=False).float().unsqueeze(0)
+    z_out = backbone.out_encoder(
+        torch.tensor(lo_list, dtype=torch.long, device=device),
+        torch.tensor(hi_list, dtype=torch.long, device=device),
+        torch.tensor(kind_list, dtype=torch.long, device=device),
+    ).float().unsqueeze(0)
+    return backbone.trace_encoder(z_in, z_out)[0]
 
 
 def _pad_single(
@@ -272,6 +340,7 @@ def superoptimize_program(
     cost_metric: str = "inet",
     branch_weight: int = 2,
     guided_egraph: bool = False,
+    creative_search: bool = False,
     max_perf: bool = False,
     rounds: int = 1,
     param_bounds: Optional[List[Optional[Tuple[int, int]]]] = None,
@@ -281,21 +350,34 @@ def superoptimize_program(
     When `cost_metric="clif"`, candidate selection and (if `clif_cost_head`/`clif_flow_head`
     are supplied) latent search optimize real Cranelift 0.139 compiled `clif_cycles` +
     `clif_branches` + `clif_cells` + `native_bytes` instead of Interaction Net steps.
+    When `creative_search=True`, enables Step A5 (syntax-blind AC-JEPA `TraceSignatureEncoder`
+    behavioral seeds) + Step A6 (Quality-Diversity stepping-stone archive + exploratory rollouts).
     """
     t0 = time.perf_counter()
-    eff_rounds = max(rounds, 2) if max_perf else rounds
+    eff_rounds = max(rounds, 2) if (max_perf or creative_search) else rounds
     eff_beam = max(beam_size, 10) if max_perf else beam_size
     use_clif = cost_metric == "clif"
     search_cost_head = clif_cost_head if (use_clif and clif_cost_head is not None) else cost_head
     search_flow_head = clif_flow_head if (use_clif and clif_flow_head is not None) else flow_head
 
-    orig_info = verifier.cost(orig_tokens, probes=probes, trap_overflow=trap_overflow)
+    orig_info = verifier.cost(
+        orig_tokens,
+        probes=probes,
+        trap_overflow=trap_overflow,
+        include_traces=(creative_search and backbone.trace_encoder is not None),
+    )
     orig_steps = int(orig_info["total_trace_steps"])
     orig_peak = int(orig_info["peak_nodes"])
     orig_dup = int(orig_info.get("dup_count", 0))
     orig_clif = orig_info.get("clif")
     orig_simd = bool(orig_info.get("uses_simd", tokens_use_simd(orig_tokens)))
     orig_pretty = orig_info.get("pretty", "")
+
+    z_trace_seed = (
+        _compute_trace_latent(backbone, orig_info.get("traces"), device)
+        if creative_search
+        else None
+    )
 
     best_tokens = orig_tokens
     best_steps = orig_steps
@@ -310,6 +392,16 @@ def superoptimize_program(
     seen_cands = {tuple(orig_tokens)}
     proven_cands: List[Tuple[List[int], int, int, int]] = []
     proven_clif_cands: List[Dict] = []
+    # Quality-Diversity stepping-stone archive: paradigm -> (cost_key, tokens)
+    qd_archive: Dict[str, Tuple[Tuple, List[int]]] = {
+        _paradigm_bucket(orig_tokens): (
+            clif_cost_key(orig_clif, (orig_steps, orig_peak, orig_dup), branch_weight=branch_weight)
+            if use_clif
+            else (orig_steps, orig_peak, orig_dup),
+            orig_tokens,
+        )
+    }
+    used_seeds = {tuple(orig_tokens)}
 
     current_seed = orig_tokens
     for r_idx in range(eff_rounds):
@@ -325,6 +417,9 @@ def superoptimize_program(
             if r_idx == 0:
                 loops_run = backbone.encoder.last_loops_run
             extra_seeds: List[torch.Tensor] = []
+            if z_trace_seed is not None and r_idx == 0:
+                # Step A5: Syntax-blind behavioral latent seed from AC-JEPA TraceSignatureEncoder!
+                extra_seeds.append(z_trace_seed)
             if max_perf and num_loops is None:
                 # Test-time compute scaling: deeper fixed loop passes (T=8, T=12)
                 for extra_t in (8, 12):
@@ -414,6 +509,26 @@ def superoptimize_program(
             )
             decoded = decoded + df_cands
 
+        # Step A6: Exploratory stochastic rollouts from top Cranelift-flow latent (discovers low-prior bit-hacks!)
+        if creative_search:
+            top_c_idx = torch.topk(
+                _scalar_cost(search_cost_head, all_latents, space_weight, dup_weight),
+                k=min(2, all_latents.shape[0]),
+                largest=False,
+            ).indices
+            stoch = type_masked_sample_batch(
+                decoder,
+                all_latents[top_c_idx],
+                type_tokens_raw,
+                target_costs=all_costs[top_c_idx],
+                num_samples=4,
+                temperature=1.05,
+                top_p=0.95,
+                max_steps=max_decode_steps,
+                max_expr_depth=max_expr_depth,
+            )
+            decoded = decoded + [(toks, -5.0) for toks, _ in stoch]
+
         ordered_cands = sorted(decoded, key=lambda kv: (len(kv[0]), -kv[1]))
         improved_this_round = False
 
@@ -470,9 +585,33 @@ def superoptimize_program(
                 best_smt = bool(res.get("smt_proven")) if smt_prove else True
                 improved_this_round = True
 
-        if not improved_this_round or best_tokens == current_seed:
+            # Update Quality-Diversity stepping-stone archive across operator paradigms!
+            if creative_search:
+                p_bkt = _paradigm_bucket(cand_toks)
+                c_key = (
+                    clif_cost_key(cand_clif, (cand_steps, cand_peak, cand_dup), branch_weight=branch_weight)
+                    if use_clif
+                    else (cand_steps, cand_peak, cand_dup)
+                )
+                if p_bkt not in qd_archive or c_key < qd_archive[p_bkt][0]:
+                    qd_archive[p_bkt] = (c_key, cand_toks)
+
+        if improved_this_round and tuple(best_tokens) not in used_seeds:
+            current_seed = best_tokens
+            used_seeds.add(tuple(current_seed))
+        elif creative_search:
+            # Step A6: Try an unexplored diverse stepping stone from another paradigm (even equal cost!)
+            alt_seed = None
+            for _bkt, (_ck, stoks) in sorted(qd_archive.items(), key=lambda kv: kv[1][0]):
+                if tuple(stoks) not in used_seeds:
+                    alt_seed = stoks
+                    break
+            if alt_seed is None:
+                break
+            current_seed = alt_seed
+            used_seeds.add(tuple(current_seed))
+        else:
             break
-        current_seed = best_tokens
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     proven_clif_cands.sort(
