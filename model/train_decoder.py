@@ -327,7 +327,24 @@ def evaluate_decoder_fidelity(
     }
 
 
-def main() -> None:
+def _atomic_torch_save(payload: dict, path: Path) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(payload, tmp)
+    tmp.replace(path)
+
+
+def _commit_modal_volume(on_epoch_end, modal_vol_name: str, epoch: int) -> None:
+    if on_epoch_end is not None:
+        on_epoch_end()
+        print(f"[train_decoder_v3] Epoch {epoch:02d} committed via on_epoch_end callback.", flush=True)
+    elif modal_vol_name:
+        import modal
+
+        modal.Volume.from_name(modal_vol_name).commit()
+        print(f"[train_decoder_v3] Epoch {epoch:02d} committed to Modal volume '{modal_vol_name}'.", flush=True)
+
+
+def main(argv: list[str] | None = None, on_epoch_end=None) -> None:
     parser = argparse.ArgumentParser(description="Train Milo-Core v3 3-Axis Decoder & CostHead")
     parser.add_argument("--data", type=str, default="data/dataset_v3_2m.parquet")
     parser.add_argument("--jepa-ckpt", type=str, default="checkpoints/v3/jepa_v3.pt")
@@ -345,7 +362,9 @@ def main() -> None:
     parser.add_argument("--use-clif-costs", action="store_true", default=False)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--val-limit", type=int, default=12000)
-    args = parser.parse_args()
+    parser.add_argument("--resume", action="store_true", default=False)
+    parser.add_argument("--modal-vol", type=str, default="")
+    args = parser.parse_args(argv)
 
     torch.manual_seed(args.seed)
     torch.backends.cuda.matmul.allow_tf32 = True
@@ -424,10 +443,54 @@ def main() -> None:
 
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    latest_path = out_path.with_suffix(".latest.pt")
+    hist_path = out_path.with_suffix(".history.json")
     best_val_loss = float("inf")
-    history = []
+    history: list[dict] = []
+    start_epoch = 1
 
-    for epoch in range(1, args.epochs + 1):
+    if args.resume:
+        if latest_path.exists():
+            resume_ckpt = torch.load(latest_path, map_location=device, weights_only=False)
+            decoder.load_state_dict(resume_ckpt["decoder_state_dict"])
+            cost_head.load_state_dict(resume_ckpt["cost_head_state_dict"])
+            if "energy_head_state_dict" in resume_ckpt:
+                energy_head.load_state_dict(resume_ckpt["energy_head_state_dict"])
+            if "flow_head_state_dict" in resume_ckpt:
+                flow_head.load_state_dict(resume_ckpt["flow_head_state_dict"])
+            if "optimizer_state_dict" in resume_ckpt:
+                optimizer.load_state_dict(resume_ckpt["optimizer_state_dict"])
+            if "scheduler_state_dict" in resume_ckpt:
+                scheduler.load_state_dict(resume_ckpt["scheduler_state_dict"])
+            best_val_loss = float(resume_ckpt.get("best_val_loss", float("inf")))
+            history = list(resume_ckpt.get("history", []))
+            start_epoch = int(resume_ckpt["epoch"]) + 1
+            print(
+                f"[train_decoder_v3] Resuming from {latest_path} "
+                f"(completed epoch {resume_ckpt['epoch']}/{args.epochs}, best_val_loss={best_val_loss:.4f})",
+                flush=True,
+            )
+        elif out_path.exists():
+            done_ckpt = torch.load(out_path, map_location=device, weights_only=False)
+            done_ep = int(done_ckpt.get("epoch", 0))
+            if done_ep >= args.epochs:
+                print(
+                    f"[train_decoder_v3] Found completed checkpoint {out_path} (epoch {done_ep}/{args.epochs}); skipping.",
+                    flush=True,
+                )
+                return
+
+    if start_epoch > args.epochs:
+        print(
+            f"[train_decoder_v3] Already completed {args.epochs} epochs (best_val_loss={best_val_loss:.4f}); skipping.",
+            flush=True,
+        )
+        return
+
+    if start_epoch > 1:
+        torch.manual_seed(args.seed + start_epoch - 1)
+
+    for epoch in range(start_epoch, args.epochs + 1):
         t0 = time.time()
         tr = run_epoch(
             backbone, decoder, cost_head, train_ds, args.batch_size, device,
@@ -453,7 +516,7 @@ def main() -> None:
 
         if val_total < best_val_loss:
             best_val_loss = val_total
-            torch.save(
+            _atomic_torch_save(
                 {
                     "cfg": dec_cfg.__dict__,
                     "decoder_state_dict": decoder.state_dict(),
@@ -466,6 +529,28 @@ def main() -> None:
                 },
                 out_path,
             )
+
+        _atomic_torch_save(
+            {
+                "cfg": dec_cfg.__dict__,
+                "decoder_state_dict": decoder.state_dict(),
+                "cost_head_state_dict": cost_head.state_dict(),
+                "energy_head_state_dict": energy_head.state_dict(),
+                "flow_head_state_dict": flow_head.state_dict(),
+                "optimizer_state_dict": optimizer.state_dict(),
+                "scheduler_state_dict": scheduler.state_dict(),
+                "epoch": epoch,
+                "best_val_loss": best_val_loss,
+                "val_metrics": va,
+                "history": history,
+            },
+            latest_path,
+        )
+        hist_path.write_text(json.dumps(history, indent=2))
+        _commit_modal_volume(on_epoch_end, args.modal_vol, epoch)
+
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     if args.eval_samples > 0:
         best_ckpt = torch.load(out_path, map_location=device, weights_only=False)

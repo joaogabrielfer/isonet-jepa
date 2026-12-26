@@ -20,7 +20,7 @@ Usage (NEVER `modal deploy`):
 from __future__ import annotations
 
 import os
-import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -68,7 +68,10 @@ def train_v5_jepa_remote(
     import torch
 
     os.chdir("/workspace")
+    if "/workspace" not in sys.path:
+        sys.path.insert(0, "/workspace")
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    vol.reload()
     print(
         f"[modal-v5-stage1a] GPU={torch.cuda.get_device_name(0)} "
         f"d_model={d_model} loops={enc_min_loops}..{enc_max_loops} data={remote_dataset}",
@@ -79,8 +82,9 @@ def train_v5_jepa_remote(
     jepa_out = str(ckpt_dir / "jepa_v5.pt")
 
     t0 = time.time()
-    cmd = [
-        "python", "-u", "-m", "model.train_jepa",
+    from model import train_jepa
+
+    argv = [
         "--data", remote_dataset,
         "--out", jepa_out,
         "--epochs", str(epochs),
@@ -103,8 +107,9 @@ def train_v5_jepa_remote(
         "--ac-jepa",
         "--hier-pool",
         "--anneal-weights",
+        "--resume",
     ]
-    subprocess.run(cmd, check=True)
+    train_jepa.main(argv=argv, on_epoch_end=vol.commit)
     vol.commit()
     secs = time.time() - t0
     print(f"[modal-v5-stage1a] Complete in {secs / 60:.1f} min -> {jepa_out}", flush=True)
@@ -133,15 +138,19 @@ def train_v5_decoder_remote(
     import torch
 
     os.chdir("/workspace")
+    if "/workspace" not in sys.path:
+        sys.path.insert(0, "/workspace")
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    vol.reload()
     print(f"[modal-v5-stage2] GPU={torch.cuda.get_device_name(0)} jepa={jepa_ckpt}", flush=True)
     ckpt_dir = Path("/vol/checkpoints/v5")
     ckpt_dir.mkdir(parents=True, exist_ok=True)
     dec_out = str(ckpt_dir / "decoder_v5.pt")
 
     t0 = time.time()
-    cmd = [
-        "python", "-u", "-m", "model.train_decoder",
+    from model import train_decoder
+
+    argv = [
         "--data", remote_dataset,
         "--jepa-ckpt", jepa_ckpt,
         "--out", dec_out,
@@ -154,8 +163,9 @@ def train_v5_decoder_remote(
         "--max-ast-len", str(max_ast_len),
         "--val-limit", "12000",
         "--use-clif-costs",
+        "--resume",
     ]
-    subprocess.run(cmd, check=True)
+    train_decoder.main(argv=argv, on_epoch_end=vol.commit)
     vol.commit()
     secs = time.time() - t0
     print(f"[modal-v5-stage2] Complete in {secs / 60:.1f} min -> {dec_out}", flush=True)
