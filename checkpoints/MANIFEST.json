@@ -132,6 +132,17 @@
             "clif_flow_head": 2098560
           },
           "note": "Phase 1 Cranelift 0.139-aligned CostHead + LatentFlowHead trained on 24,547 unique ASTs (278,890 singles, 44,373 true Cranelift wins, 20,472 Cranelift no-ops); val_reg=0.1863, val_pair_acc=91.0%, mae=[0.332 cycles, 0.128 cells+branches, 0.243 native_bytes]"
+        },
+        "creative_rest_em_decoder": {
+          "local_path": "checkpoints/v4/decoder_v4_creative.pt",
+          "size_bytes": 23907157,
+          "sha256": "3f0c0f8f145f377120eb13a8221594ecbf804a4fef88938ece159321c30062a3",
+          "note": "Experiment C: 89.7s stratified 35%-genius ReST-EM post-train (665 curated human-expert + 77 self-play wins + 65% replay + KL=0.08); standalone 8.10M dyn Cranelift cycles saved (beating Hybrid Phase 1), emergent 0 <= min(a,b) & branchless sign-mask"
+        },
+        "creative_rest_em_clif_heads": {
+          "local_path": "checkpoints/v4/clif_heads_v4_creative.pt",
+          "size_bytes": 9595589,
+          "sha256": "34ff04b8df6ce9431a1cc3435bbf034cad0eb6d2e10b62485053590a2b37efa5"
         }
       },
       "benchmarks": {
@@ -139,6 +150,12 @@
         "real_clif_144_ab_egg_ext_dyn_cyc_saved": 2521449,
         "real_clif_144_ab_v4_old_inet_dyn_cyc_saved": 6967523,
         "real_clif_144_ab_v4_phase1_clif_dyn_cyc_saved": 7456052,
+        "real_clif_144_ab_v4_naive_grpo_dyn_cyc_saved": 4596316,
+        "real_clif_144_ab_v4_creative_rest_em_dyn_cyc_saved": 8098982,
+        "real_clif_144_ab_v4_creative_rest_em_unwtd_cyc_pct": 3.02,
+        "real_clif_144_ab_union_ensemble_dyn_cyc_saved": 8766815,
+        "real_clif_144_ab_union_ensemble_native_bytes_pct": 4.60,
+        "real_clif_144_ab_union_ensemble_branches_removed": 25,
         "real_clif_144_ab_hybrid_phase1_dyn_cyc_saved": 8034148,
         "real_clif_144_ab_phase1_vs_old_inet_head_to_head": "19-0 (zero regressions)",
         "real_clif_144_ab_hybrid_phase1_beats_egg_ext": "30/144 (20.8%)",

@@ -1,0 +1,43 @@
+# `isonet-jepa` Pre-v5 Validation vs. v5 Leap Roadmap
+
+> **Goal:** Exhaust every **cheap, local (`$0`), high-signal** pretraining-reuse, post-training, and search-time experiment on `v4` — validated strictly on real Cranelift 0.139 metrics and running native Milo binaries — **before** launching the big **v5** training run so v5 is our largest real-world leap yet.
+
+---
+
+## Part A — What We Can Build, Test & Validate **BEFORE v5** *(Zero Backbone Retrain, `$0` Local GPU, Running-Code Validated)*
+
+Everything here reuses our already-trained `checkpoints/v4/jepa_v4.pt` (`8.03M`) and `decoder_v4.pt` (`2.9M`) without changing the 128-token v4 vocabulary:
+
+| # | Experiment / Technique | Status | What It Tests / Proves | Validation Metric |
+| :--- | :--- | :---: | :--- | :--- |
+| **A1** | **Embedded Cranelift 0.139 Oracle + `clif_heads_v4.pt`** (`CostHead` + `LatentFlowHead` fine-tuned on real `clif_cycles` + `cells` + `branches` + `native_bytes`) | **Done (`7d94ec5`)** | Replaces `inet` proxy illusions with real x86-64 compiled cost; **`19–0` clean sweep** over old `inet` v4 (`3.19×` `egg` dyn cycles, `-4.26%` native bytes) | Real Cranelift 0.139 on 144 hot Milo regions |
+| **A2** | **Naive On-Policy GRPO RLVR** (`model/posttrain_grpo.py`, 1,200 leak-free regions, 5,840 rollouts) | **Done (Negative Ablation)** | Proved sparse-reward GRPO (`4.1%` win rate, `91%` Z3 fail) drifts toward identity (`KL=1.11`, `3–10` vs SFT), *while* still mining **187** real Cranelift wins + **5,315** Z3 hard negatives | Held-out 144 hot Milo regions |
+| **A3** | **Upweighted Expert + Self-Play ReST-EM (`model/gen_expert_rewrites.py` + `train_creative_posttrain.py`)** | **Done (Breakthrough!)** | 665 curated human-expert rewrites (**552** beating `egg`) + 77 unbounded self-play wins given **35% batch share** (`89.7s` on RTX 3050). Standalone beat even `Hybrid Phase 1` (`8.10M` vs `8.03M` dyn cycles, `-3.02%` unwtd, `16` branches) and **emergently invented** `0 <= min(a, b)` in `word.and64` & `t + ((t >> 31) & 2^32)` in `sqlite`! Union ensemble hits `8.77M` (`3.48× egg`) / `-4.60%` bytes / `25` branches! | Held-out 144 hot Milo regions (`runs/milo_clif_creative_rest_ab.json`) |
+| **A4** | **DPO / Preference Post-Training on Verified Pairs** *(Better RL than naive GRPO!)* | **Planned (Pre-v5)** | Instead of noisy sparse rollouts, construct exact **verified preference pairs** `(y_win ≻ y_lose)` where `y_win` is a Z3-proven Cranelift win and `y_lose` is either a **Cranelift no-op** (`x % 4 → x & 3`) or a **Z3-rejected near-miss**. Directly optimizes the exact decision boundary with zero identity collapse! | Held-out 144 hot Milo regions + Z3 pass-rate |
+| **A5** | **Syntax-Blind AC-JEPA `TraceSignatureEncoder` Synthesis** *(Reuses already-trained `jepa_v4.pt`!)* | **Planned (Pre-v5)** | Decode directly from `z_trace = TraceSignatureEncoder(inputs, outputs)` (zero syntactic bias from `orig`!) alongside syntactic `z0` — tests whether black-box behavioral latent seeds discover cross-paradigm rewrites (`if`-cascade → bitmask/branchless) | Held-out 144 hot Milo regions + creative puzzle suite |
+| **A6** | **Diversity Stepping-Stone Search (Quality-Diversity / MAP-Elites)** *(Pure Inference)* | **Planned (Pre-v5)** | Keep top-3 structurally diverse Z3-proven equivalents per round (bitwise, branchless, arithmetic — even at equal cost!) and launch round-2 jumps from stepping stones instead of greedy-only refinement | Held-out 144 hot Milo regions + `bench_v3_big.parquet` |
+| **A7** | **Rust Bottom-Up Enumerative "Alien Identity" Miner** (`data-gen`) | **Planned (Pre-v5, Pure CPU)** | Automatically enumerate millions of tiny (`1–5` node) fast target ASTs, match by `behavior_hash`, prove via Z3 `--trap-overflow`, keep ONLY `clif_cycles`-faster pairs that **`egg(Extended)` misses** → self-ingest & upweight! | Count of novel `egg`-beating Cranelift identities + downstream lift |
+| **A8** | **Z3 Commutative Canonicalization** (`verifier/src/smt.rs`) | **Planned (Pre-v5)** | Sort commutative operands (`+`, `*`, `&`, `|`, `^`, `==`, `!=`, `min`, `max`) before Z3 emission so the 31 `a * b` vs `b * a` overflow-check Z3 timeouts settle cleanly | Zero timeouts on `milo:superopt/data/unproven_v4.json` |
+| **A9** | **ML-Guided Compiler Profitability Head (Inlining / Unboxing)** *(Reuses frozen `jepa_v4.pt`!)* | **Planned (Pre-v5 / Milo Co-Design)** | Train a tiny classifier/regressor on frozen `ASTEncoder(fn)` embeddings predicting **real native wall-clock delta** of leaf-inlining/unboxing (fixing Milo's `-12%` regression on `fast chess` vs `+2%` gain on `clear chess`!) | Real native `milo build` wall-clock timings across 11 programs |
+| **A10** | **Running-Code Validation Export (`found_v4_phase1_creative.jsonl.gz`)** | **Planned (Pre-v5)** | Export all newly discovered `Phase 1 + Creative ReST-EM + DPO + Stepping-Stone` wins to Milo's `superopt` pipeline and measure real native wall-clock time on `Chess, fast` and all 11 programs | Real x86-64 wall-clock ms (`3 × 101` rounds) |
+
+### Stopping Criterion ("When Are We Ready to Launch v5?")
+We keep running **A3 → A10** cheaply on `v4` until **both** conditions hold:
+1. We have **empirically proven** the winning post-training + search recipe (ReST-EM / DPO / Enumerative Alien Miner / Syntax-Blind Trace Seeds / Stepping-Stone Search) on real Cranelift 0.139 metrics and running native `Chess, fast`.
+2. Milo's compiler thread (`M5` effects + wider loop/memory/RC-reuse IR hooks) lands real harvested data covering the **94.5% non-scalar runtime** so v5 has a genuinely larger real native speedup ceiling!
+
+---
+
+## Part B — What **MUST** Live in **v5** *(Architecture / IR / Verifier / Pretraining Leap)*
+
+These changes alter the IR vocabulary, encoder inputs, verifier SMT logic, or backbone weights — so they belong cleanly in the **big v5 training run** (combining every validated lesson from Part A!):
+
+| # | v5 Architectural Leap | Why It Cannot Be Done on v4 | Expected Real Native Impact |
+| :--- | :--- | :--- | :--- |
+| **V5-1** | **Symbolic Memory & Stateful IR (`QF_ABV` Z3 Arrays)** | v4 IR has no `Load`/`Store`/`Array` ops and `verifier` only emits `QF_UFBV` (no array theory) | Unlocks formal verification & superoptimization of stateful hot loops (`bzip2`, `SQLite`, `JSON`, `inflate`: load coalescing, store-to-load forwarding, dead-store & bounds-check elimination) |
+| **V5-2** | **Loop-Step & 2×/4× Unrolled SIMD IR + Z3 Induction** | v4 only models single non-looping expressions; cannot optimize across iterations or collapse recursive bit-loops (`word.and_from`) | Direct 2×–10× native speedups on hot loops + auto-SIMD `I64X2` vectorization (which Cranelift lacks!) |
+| **V5-3** | **First-Class `ParamRangeEncoder` (Range-Conditioned Backbone + Decoder)** | v4's encoder & decoder are blind to `proven_ranges` (`param_bounds` only reaches Z3 at verify time) | Model actively uses `x < 2^20`, `0 <= i < len`, `divisor != 0` to eliminate `% 2^32`, overflow checks, and bounds checks |
+| **V5-4** | **Neural CEGIS (`CounterexampleEncoder` Repair Loop)** | v4 throws away Z3 `sat` counterexamples instead of feeding `(x_ce, orig(x_ce), cand(x_ce))` back into the decoder | Turns 1-shot guessing into multi-step mathematical repair of near-miss genius rewrites |
+| **V5-5** | **True Full-Pipeline Cost Target (`[clif_cycles, rc_alloc_reuse, branches, native_bytes]`) from Pretraining Day 1** | v4 pretrained on `inet-runtime` steps (12× proxy inflation); Phase 1 only adapted the heads | Entire JEPA manifold, `DiscreteASTFlow`, `ASTDecoder`, and `CostHead` aligned to true Cranelift + Milo RC/reuse cost from epoch 1 |
+| **V5-6** | **M5 Effect-Pure Call Lifting (`TotalPure` / `ReadOnly` UF Nodes)** | Pre-M5, Milo had to exclude calls from regions; v5 can lift M5-proven pure calls as sound `QF_UFBV` uninterpreted functions | Exposes much wider multi-statement regions across real Milo codebases |
+| **V5-7** | **Multi-Step Chain-of-Rewrites + Larger Looped Backbone (`30M–60M` params, `T=4..16` dynamic loops)** | v4 (`8M` backbone) only jumps 1 hop (`orig → opt`); v5 trains on non-monotonic stepping-stone trajectories + stratified 20% expert/alien-identity/self-play curriculum | Deep multi-hop algebraic, bit-hack, memory, and SIMD reasoning beyond both `egg` and LLVM `-O2` |

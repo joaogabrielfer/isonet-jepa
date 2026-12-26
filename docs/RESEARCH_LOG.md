@@ -124,6 +124,62 @@
 
 ---
 
-### Entry 06 — Planned Next Cheap Experiment: Z3 + Cranelift 0.139 GRPO RLVR Post-Training (`model/posttrain_grpo.py`)
-- **Status:** Implemented (`model/decoding.py::type_masked_sample_batch` + `model/posttrain_grpo.py`), queued to run once Milo's quiet native timing run (`berg9cn50`) finishes so we don't add CPU noise to their measurements.
-- **Protocol:** Leak-free holdout of the exact top 150 hot real Milo regions; train GRPO + KL regularization on remaining real Milo regions with deterministic Z3 `--trap-overflow` + Cranelift 0.139 reward + active Z3 hard-negative mining on `EquivEnergyHead`. Evaluate head-to-head on `runs/milo_clif_phase1_ab.json`'s exact 144-region suite for a clean `SFT → +Cranelift CostHead → +Z3/Cranelift GRPO` paper ablation table.
+### Entry 06 — Full-Compiler Reality Check #2: Lifting `!r.exits` (ADT/Tail-Exit Ceiling = ~0%) & 3×101-Round Native Validation
+- **Date:** 2026-12-26
+- **Source:** Milo `Superopt Integration and Benchmarks` thread (`superopt` branch, least of 9 rounds across all 11 programs + `3 × 101` rounds on `Chess, fast`).
+- **Experiment:** Lifted `.filter(|r| !r.exits)` in `superopt/src/apply.rs` so tail-exit constructors (`ctor_id 1000 / 1001+`) lower back into native `Return`/`Call`, and timed **all combined rewrites (`egg + v4 model + LLVM + exits`)** on native x86-64 binaries:
+  - **`Chess, fast` (`3 × 101` rounds, median — statistically robust!):**
+    - `egg + Z3`: **`~+0.6%`**
+    - **`egg + isonet-jepa v4`**: **`+1.8% / +2.7% / +3.9%`** (real native x86-64 speedup — **3×–6× `egg`**, matching LLVM's `+2.3% / +2.5% / +3.9%`!)
+  - **All other 10 program versions (`egg + v4 + LLVM + exits`, least of 9 rounds):**
+    - `N-body`: `97.3 → 97.0 ms` | `JSON`: `160.9 → 159.7` | `fast JSON`: `132.4 → 133.0` | `chess`: `1020 → 1020` | `inflate`: `2121 → 2116` | `fast inflate`: `521 → 524` | `Milo-in-Milo`: `69.1 → 69.1` | `bzip2`: `3763 → 3738` (199 places, median regressed) | `SQLite`: `1987 → 1987` (1,860 places). **All within measurement noise (`~0%`).**
+    - Only clear `chess` with leaf inlining first showed `~+2%`.
+- **Three Layers of Proxy-to-Hardware Illusion Uncovered (Major Paper Contribution!):**
+  1. **Layer 1 (`inet-runtime` steps vs Cranelift 0.139):** Abstract interaction-net step costs inflated scalar savings by **12×** (`-4.12%` → `-0.34%`) because Cranelift 0.139 already strength-reduces constant-divisor `sdiv`/`srem`.
+  2. **Layer 2 (Standalone `clif.rs` vs Full Milo Native Backend):** Even the standalone Cranelift cost model (`clif.rs`) over-reported `3.23M` saved heap cell allocations because:
+     - Milo's compiler *already* eliminates scrutinee tuple allocations in `case (xs, acc) of`;
+     - `clif.rs` counted tail-exit constructors (`ctor_id >= 1000`) as heap cells when they lower to calls;
+     - Milo already performs in-place Perceus-style cell reuse, which standalone `clif.rs` did not model.
+  3. **Layer 3 (Single-Region Pure Expression Scope Ceiling):** Even with LLVM `-O2` + `proven_ranges` + tail-exit ADTs applied across `1,860` sites in SQLite and `199` sites in bzip2, the native speedup ceiling of single-region pure peepholes is **~0% outside compute-dense kernels like `fast chess`**.
+- **Strategic Decision (Saved GPU Budget!):**
+  - **DO NOT train a naive v5 on single-region pure ADT/exit regions** — the LLVM oracle ceiling proves there is no native wall-clock juice left at that scope.
+  - **Where real native speedups live for v5 / future work:**
+    1. **Whole-loop / cross-call / recursive-idiom superoptimization** (e.g. collapsing recursive bit-emulation loops or multi-pass scans)
+    2. **Memory / Refcount / Reuse-aware transformations** (Perceus reuse-token alignment, unboxing across calls, data layout — connecting directly to our linearity `dup_count` axis!)
+    3. **Compute-dense native kernels** (branchless bit-hacks, SIMD vectorization, chess/crypto/compression inner kernels — where `isonet-jepa v4` ALREADY delivered `+1.8%–3.9%` real native x86-64 speedup matching LLVM and beating `egg` `4.5×` with **`0/864` unsound proofs**!).
+  - **Prover Audit Final Status:** `0 / 864` unsound proofs (`1` Milo bridge `guard` bug fixed & now proves; `31` Z3 timeouts in `scan_str_val`/`word.shl` on `a * b` vs `b * a` overflow checks — dump at `milo:superopt/data/unproven_v4.json`, solvable by canonicalizing commutative operands before Z3).
+
+---
+
+### Entry 07 — Experiment B (Negative Ablation): Naive On-Policy Z3 + Cranelift GRPO RLVR (`model/posttrain_grpo.py`)
+- **Date:** 2026-12-26
+- **Protocol (100% Leak-Free):** Strictly held out the top 150 hot real Milo regions; ran on-policy GRPO (`G=8`, `T=0.85`, `lr=1.5e-5`, `beta_kl=0.12`) across 1,200 non-overlapping real Milo regions (`5,840` Z3 `--trap-overflow` + Cranelift 0.139 verified rollouts in `245.9s` on RTX 3050, `$0`).
+- **Results (`runs/milo_clif_grpo_kl_ab.json`, 144 Held-Out Hot Real Milo Regions):**
+  - During rollouts, high-temperature exploration discovered **241 real Cranelift wins across 187 unique real Milo regions** (e.g., eliminating 2 branches & 40 bytes in `md5_transform`) and mined **5,315 Z3 hard negatives**.
+  - **Policy Evaluation (Negative Finding!):** `strict_cyc_wins = 19` (vs Phase 1 SFT `21`), `dyn_cyc_saved = 4.60M` (vs `7.46M`), `grpo_beats_sft = 3` vs `sft_beats_grpo = 10`, `avg_kl` drifted to `1.11`.
+  - **Root Cause (Valuable Paper Insight):** With sparse formal rewards (`91%` Z3 failures `-1.0`, `4.1%` real wins), group normalization assigned a **positive advantage to safe identity copying (`y == x`, `r = 0.0`)** whenever 7/8 rollouts failed!
+
+---
+
+### Entry 08 — Experiment C (Breakthrough!): Upweighted Human-Expert + Self-Play ReST-EM (`model/gen_expert_rewrites.py` + `model/train_creative_posttrain.py`)
+- **Date:** 2026-12-26
+- **Motivation:** Fix sparse-reward GRPO identity drift AND break the 2M-boilerplate dilution ceiling by combining:
+  1. **Curated Human-Expert Context-Aware Rewrites (`data/expert_rewrites_v4.jsonl`):** 11 conceptual compiler-reasoning families (path-sensitive guard substitution, implied nested-guard pruning, branchless clamp/abs/min/max, unsigned pow2 mod bitmasking, overflow-safe masked shifts, Hacker's Delight bitwise identities, comparison fusion, branch hoisting, Pair/Option cell deforestation, context-wrapped variants). Verified in `5.8s`: **`671/723`** 100% Z3 `--trap-overflow` + Cranelift 0.139 faster, of which **`552/671` (`82.3%`) strictly beat `egg(Extended)`**!
+  2. **Filtered Self-Play Discoveries:** Unbounded Z3-proven Cranelift wins mined during high-exploration GRPO rollouts (`77` unbounded real Milo wins, strictly excluding the 150 held-out test regions).
+  3. **Stratified Upweighting (`--genius-ratio 0.35`):** Reserve **35% of every gradient batch** strictly for these `742` verified genius pairs + `65%` standard v4 replay + `beta_kl=0.08` (`600` steps = **`89.7s`** on RTX 3050, `$0`), updating both `ASTDecoder` (`decoder_v4_creative.pt`) and `clif_flow_head` (`clif_heads_v4_creative.pt`).
+- **Complete 5-Way Leak-Free Ablation Table (`runs/milo_clif_creative_rest_ab.json`, Exact Same 144 Held-Out Hot Real Milo Regions, `157.5M` Dynamic Runs, Real Cranelift 0.139 x86-64 Metrics, 100% Z3 `--trap-overflow` + `proven_ranges`):**
+
+| Method | Strict `clif_cycles` Wins | Cranelift Key Wins | Unwtd Cycles | **Dyn Cycles Saved** | Native Bytes | Branches Removed |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `egg(Extended)` + Z3 | `11` | `11` | `-1.35%` | `2,521,449` (`-0.11%`) | `-1.46%` | `12` |
+| `v4 (old inet)` | `18` | `21` | `-2.26%` | `6,967,523` (`-0.29%`) | `-2.55%` | `14` |
+| `v4 Phase 1 (clif_heads_v4)` | `21` | `37` | `-2.66%` | `7,456,052` (`-0.31%`) | `-3.44%` | `14` |
+| `v4 Phase 1 + Naive GRPO` *(negative ablation)* | `19` | `36` | `-2.17%` | `4,596,316` (`-0.19%`) | `-2.98%` | `12` |
+| **`v4 Phase 1 + Creative ReST-EM (35%, 90s)`** | **`22`** | **`37`** | **`-3.02%`** | **`8,098,982` (`-0.34%`)** | **`-3.66%`** | **`16`** |
+| **Union Ensemble (`Phase 1 + Creative ReST + egg`)** | **`28`** (`2.55× egg`) | **`45`** (`4.09× egg`) | **`-3.88%`** | **`8,766,815` (`-0.37%`, `3.48× egg`)** | **`-4.60%`** (`3.15× egg`) | **`25`** (`2.08× egg`) |
+
+- **Emergent Generalization Beyond Training Templates (Headline Paper Examples!):**
+  - **`word.and64` (`55,558` runs, 100% unseen):** Collapsed `(0 <= a) && (0 <= b)` → **`0 <= min(a, b)`** (`3→2` cycles, `35→26` bytes, `1→0` branches — **never in `expert_rewrites_v4.jsonl`**; emergent transfer of branchless `min`/`max` logic!).
+  - **`sqlite.pcache1TruncateUnsafe` (`23,358` runs, 100% unseen):** Synthesized branchless arithmetic sign-mask **`let t = x - 1 in t + ((t >> 31) & 4294967296)`** (`1→0` branches — pure Hacker's Delight conditional add **never in `expert_rewrites_v4.jsonl`**!).
+  - **`word.wrap` (`89,289` runs, 100% unseen):** Cut `17→11` cycles (`-35.3%`), `168→144` bytes, `4→3` branches (Phase 1 SFT got `0%`).
+  - **`go` (`47,125` runs, 100% unseen):** Cut `5→2` cycles (`-60%`), `33→19` bytes (`-42%`).

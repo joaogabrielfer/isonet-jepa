@@ -294,6 +294,7 @@ def main() -> None:
                                                 {
                                                     "orig_tokens": orig,
                                                     "opt_tokens": cand_toks,
+                                                    "type_tokens": ty,
                                                     "orig_clif": orig_clif,
                                                     "opt_clif": cc,
                                                     "used_bounds": p_bounds is not None,
