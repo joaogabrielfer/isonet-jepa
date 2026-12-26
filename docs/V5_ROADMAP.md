@@ -31,14 +31,17 @@ We only launch **v5** when **all three** conditions hold:
 
 ---
 
-## M5 Landing Tracker (Observed `2026-12-26` in `milo` `origin/main` / `compiler-performance`)
+## M5 Landing Tracker (Observed `2026-12-26` in `milo` `origin/main` at `3d098a1`)
 
 | Milo Commit | What Landed | How It Directly Unlocks `isonet-jepa` A9 & v5 |
 | :--- | :--- | :--- |
-| **`073af35`** | **Effects (`Writes`, `Panics`) & root capability (M5)** — `println` requires `Writes $out`, `panic`/`!!` require `Panics`, inferred functions propagate effects | **Directly unlocks V5-6!** Any function without `Writes`/`Panics` (or IO/State) is now compiler-proven total & pure: safe to lift as `QF_UFBV` uninterpreted functions and safe to reorder/eliminate without panic barriers |
-| **`9da59c7`** | **Specialization / Monomorphization (`crates/milo-opt/src/specialize.rs`)** — specializes polymorphic functions & higher-order lambdas (`larger`, `map xs (\x => ...)`) into direct concrete IR | **Massive v5 & A9 boost!** Previously hidden generic/higher-order loops & `Eq`/`Ord` calls now lower to concrete specialized IR functions we can extract, optimize, and score for **A9** inlining/unboxing |
-| **`5303101`** | **`Eq`, `Ord`, `Showable` instances (M5)** | Standardized comparison/equality dispatch that monomorphizes cleanly under `9da59c7` |
-| **Still Pending in M5** | Stateful memory/array effects + loop-step / RC-reuse IR hooks | Needed before launching v5 pretraining so v5 covers the `~97%` non-scalar runtime |
+| **`073af35` + `100def4`** | **Full M5 Effects (`Writes`, `Panics`, `Reads`, `Args`, `Clock`, `Entropy`, `IoError`)** | Complete effect tracking across all I/O and trapping ops |
+| **`24ea4cf` + `75dc635`** | **`Pure` type-level purity + IR `Effects` bitmask (`is_pure()`, `is_total()`)** | **Unlocks V5-6!** `1,261` functions already tagged `total_pure` (`effects: []`) in our first M5 harvest |
+| **`9da59c7` + `5303101`** | **Specialization / Monomorphization (`specialize.rs`) + `Eq`/`Ord`/`Showable`** | Generic & higher-order functions lower to concrete IR functions |
+| **`0012f17`, `40e26da`, `b2b1935`** | **Direct native tuple/ctor unpacking, in-place updates, direct cell fills** | **Eliminated Entry 11 `unpack`/`tuple_get` wall!** `chess_fast` jumped `56.8 → 37.3 ms` (`1.52×`), `>90%` pure JIT user code |
+| **`9f302d4` + `a437258`** | **`milo dump pure-ir` + `milo dump costs` (native x86-64 `ns/call` + `machine_code` bytes)** | **Built-in v5 data & hardware-cost oracle!** Harvested `2,035` pure fns + `2,699` native `ns/call` timings in `4.0 s` |
+| **`75dc635`** | **`milo dump passes` + `--without <pass,...>` toggleable passes** | Harvested `1,501` unique real compiler rewrite pairs + ran first `A9` pass-toggle sweep |
+| **Still Pending for Full v5 Launch** | Porting `bzip2`/`sqlite`/`inflate`/`json`/`chess_clear` benchmarks to M5 `{P: Panics}` + per-function inline/unbox policy hook | Needed to harvest all 6 large corpus benchmarks post-unboxing and verify the `>= 1%` whole-program ceiling |
 
 ---
 
@@ -63,12 +66,12 @@ Things that have **zero dependency** on M5's remaining memory/loop IR hooks and 
 - **0.4 Fast Inference Pipeline — DONE (`model/fast_infer.py`):** Batched FP16 (`B=32`) hits **`7.06×` speedup** (`11.17 → 1.58 ms/region`) with **`0.999998` min cosine parity** across 128 real Milo regions.
 - **0.5 Sound-by-Construction Tactic Schedule & Memory-Annotation Checker — DONE (`core-lang/src/tactics.rs` + `tactics_tests.rs`):** JSON-serializable `V5Tactic` enum + deterministic $O(N)$ `verify_memory_plan` checker (3/3 tests passing: accepts borrow/reuse/arena plans; rejects UAF, double-free, leaks, and escaping arena pointers).
 
-### Phase 1 — **As M5 + Milo Unboxing/RC Performance Work Lands** *(Milo Co-Design Gate)*
-Cannot train v5 until Milo exposes the regions responsible for the **`33%–73%` non-scalar runtime** (Entry 11 `perf` data):
-- **1.1 Full M5 Effects & Pure-Call Lifting (`V5-6`):** Consume `073af35` (`!Writes`, `!Panics`) + upcoming stateful/memory effect tags so Milo's harvester exports multi-statement regions with pure UF calls and monomorphized (`9da59c7`) functions.
-- **1.2 Unboxing, Tuple/ADT Layout & RC/Reuse IR Hooks:** Harvest real Milo functions containing `unpack`/`tuple_get`, `Value::clone`/`value::free`, arena candidates, and tight loops (especially `inflate_fast` `.Lfn2`, `bzip2`, `sqlite`, `chess_clear`).
-- **1.3 Hardware-Grounded `perf` Cost Labels:** Run `tools/profile_milo.py` across the full Milo corpus to attach real `(hw_cycles, branch_misses, unpack_ops, rc_ops, native_bytes)` targets to harvested regions.
-- **1.4 Hard Launch Gate Check:** Verify the widened IR exposes **`>= 1%` (target `5%–40%`) predicted whole-program runtime ceiling** across real benchmarks before spending Modal GPU budget.
+### Phase 1 — **M5 + Milo Unboxing/RC Landing Gate** *(In Progress — Harvester & `chess_fast` Done!)*
+Cannot train v5 until Milo exposes the regions responsible for the non-scalar runtime:
+- **1.1 Full M5 Effects & Pure-Call Lifting (`V5-6`) — DONE:** `milo dump costs` + `tools/harvest_milo_m5.py` ingest `Effects` (`1,261` `total_pure` fns + `133` pure sub-pieces) and monomorphized (`9da59c7`) functions.
+- **1.2 Native Hardware Cost & Pass-Trace Harvesting — DONE (`tools/harvest_milo_m5.py`):** Harvested `29/29` M5 files in `4.01 s` (`2,035` pure fns, `2,699` real native x86-64 `ns/call` timings, `1,501` unique pass-rewrite pairs across `inline`/`specialize`/`constants`/`fold`).
+- **1.3 Post-Unboxing `perf` Re-Profile — `chess_fast` DONE (`1.52×` faster, `0%` `tuple_get`/`clone` in top-15, `>90%` pure JIT!):** Remaining 5 large corpus benchmarks (`bzip2`, `sqlite`, `inflate`, `json`, `chess_clear`) need M5 `{P: Panics}` / `{E: Eq}` updates to re-profile & harvest.
+- **1.4 Hard Launch Gate Check:** Once the remaining 5 big corpus benchmarks are updated to M5 and harvested via `tools/harvest_milo_m5.py`, confirm **`>= 1%` (target `5%–40%`) predicted whole-program runtime ceiling** across the post-unboxing suite before spending Modal GPU budget.
 
 ### Phase 2 — **Full v5 Training Run on Modal (`L40S` / `A100`, Est. ~$8–$15 of Free Tier)**
 Combines **every** empirically proven v4 lesson (Entries 01–11) + the widened v5 IR/verifier:

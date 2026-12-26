@@ -289,3 +289,23 @@ Built, unit-tested, and benchmarked all **5 Phase 0** v5-bridge components local
    - Self-test on `600` real Milo functions (`480` train / `120` val): `val_inline_acc = 87.5%`, `val_unbox_acc = 96.7%`, head latency **`0.0015 ms/fn`**, ready to ingest real interleaved `perf` A/B timing JSONL from `tools/profile_milo.py` as soon as Milo exposes per-function inline/unbox toggles.
 5. **Proof-Carrying Tactic Schema & Deterministic Ownership/Region Checker (`core-lang/src/tactics.rs`, `core-lang/tests/tactics_tests.rs` — 3/3 tests passing in `0.00 s`):**
    - Defined JSON-serializable `V5Tactic` (`UnboxParam`, `WorkerWrapper`, `InlineCall`, `BorrowParam`, `ReuseCell`, `PromoteArena`, `GuardUnique`, `VectorizeLoop`) and implemented an $O(N)$ `verify_memory_plan` checker certifying zero use-after-free, zero double-free, zero leaks, and zero escaping arena pointers on both `Return` and `StoreRef`.
+
+---
+
+## Entry 13 — Phase 1 Kickoff: M5 Full Landing, Post-Unboxing `perf` Re-Profile (`1.52×` `chess_fast`), and First Native `costs`/`passes` Harvest (`2026-12-26`)
+
+- **Milo M5 & Performance Commits (`milo` `origin/main` at `3d098a1`):**
+  - Directly following our Entry 11 `perf` profile, Milo eliminated runtime `unpack` and cell-fill overhead (`0012f17`, `40e26da`, `b2b1935`) and shipped the complete M5 effect + `Pure` system (`100def4`, `24ea4cf`, `75dc635`) plus all four Phase 1 harvesting hooks: `milo dump pure-ir` (`9f302d4`), `milo dump costs` (`a437258`), `milo dump passes` (`75dc635`), and `--without <pass>` (`75dc635`).
+- **Real x86-64 `perf` Before vs. After on `chess_fast` (`15` interleaved rounds via `tools/profile_milo.py`):**
+  - **Wall-clock median:** `56.77 ms` → **`37.28 ms` (`-34.3%` runtime = `1.52×` speedup; min `54.38 → 35.97 ms`)!**
+  - **Runtime overhead (`tuple_get` + `as_tuple` + `Value::clone`):** Dropped from **`37.1%` → `0%`** across the top-15 CPU hotspots — **every single top-15 hotspot is now pure compiled JIT user code** (`.Lfn33` `11.0%`, `.Lfn10` `8.0%`, `.Lfne` `5.7%`, `.Lfn1e` `4.6%`, `.Lfn8` `4.6%`, ... — `>90%` compiled machine code!).
+- **Pass-Toggle Sensitivity Sweep (`A9` baseline on M5 `chess_fast`, 15 interleaved rounds):**
+  - `--without all`: `37.49 → 38.16 ms` (`+1.78%` slower; min `36.09 → 37.86 ms`).
+  - `--without inline`: `+0.48%` slower; `--without constants`: `+0.30%`; `--without specialize`: `+0.02%`; `--without fold`: `-0.72%`.
+- **First Full M5 Corpus Harvest (`tools/harvest_milo_m5.py` → `data/milo_m5_harvest/`, `4.01 s`, `29/29` files OK, `0` errors):**
+  - **`2,035` pure functions (`1,032` unique bodies, `133` pure sub-pieces extracted from impure functions)**.
+  - **M5 `Effects` breakdown:** `1,261` `total_pure` (`effects: []`), `482` `may stop`, `291` `may stop, may not end`, `1` `may not end`.
+  - **Real x86-64 hardware cost & trace labels:** `1,098` functions with `machine_code_bytes` + `bytecode` op histograms; **`2,819` real runtime calls (`2,699` timed in native x86-64 nanoseconds!)** (e.g. `tables.pawn_val`: `793` bytes, `0.5 ns/call`).
+  - **Real compiler pass rewrite pairs (`dump passes`):** **`1,532` total (`1,501` unique)**: `inline = 1,191`, `specialize = 235`, `constants = 70`, `fold = 36`.
+- **Remaining Phase 1 Gate Before Launching Modal v5 Training:**
+  - Porting the other 5 large corpus benchmarks (`chess_clear`, `json_fast`, `inflate_fast`, `bzip2`, `sqlite`) to M5 `{P: Panics}` / `{E: Eq}` annotations so we can re-profile all 6 post-unboxing binaries, harvest their full native `costs`/`passes` data, and verify the post-unboxing `>= 1%` whole-program ceiling across the entire suite.
