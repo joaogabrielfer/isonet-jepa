@@ -10,7 +10,7 @@ import pyarrow.parquet as pq
 import torch
 from torch.utils.data import Dataset
 
-from model.vocab import ID_BOS, ID_EOS, ID_PAD, compute_tree_positions_seq
+from model.vocab import ID_BOS, ID_EOS, ID_PAD, compute_tree_positions_np
 
 
 def _pad_sequences_u8(seqs: List[List[int]], max_len: int, add_bos_eos: bool = True) -> np.ndarray:
@@ -29,14 +29,15 @@ def _pad_sequences_u8(seqs: List[List[int]], max_len: int, add_bos_eos: bool = T
     return arr
 
 
-def _precompute_tree_pos_u8(arr_u8: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _precompute_tree_pos_u8(arr_u8: np.ndarray, chunk: int = 32_768) -> tuple[np.ndarray, np.ndarray]:
     n, L = arr_u8.shape
-    depths = np.zeros((n, L), dtype=np.uint8)
-    slots = np.zeros((n, L), dtype=np.uint8)
-    for i in range(n):
-        d, s = compute_tree_positions_seq(arr_u8[i].tolist())
-        depths[i] = d
-        slots[i] = s
+    depths = np.empty((n, L), dtype=np.uint8)
+    slots = np.empty((n, L), dtype=np.uint8)
+    for s in range(0, n, chunk):
+        e = min(s + chunk, n)
+        d, sl = compute_tree_positions_np(arr_u8[s:e])
+        depths[s:e] = d
+        slots[s:e] = sl
     return depths, slots
 
 

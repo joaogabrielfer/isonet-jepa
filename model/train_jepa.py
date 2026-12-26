@@ -99,7 +99,7 @@ def run_epoch(
         ast_cat = _trim_pad(torch.cat(cat_list, dim=0))
         L_trim = ast_cat.shape[1]
         t_depths = t_slots = None
-        if model.cfg.tree_pos and ds.has_tree_pos:
+        if (model.cfg.tree_pos or model.cfg.hier_pool) and ds.has_tree_pos:
             d_list = (
                 [ds.anchor_depths[idx], ds.equiv_depths[idx], ds.equiv2_depths[idx], ds.best_depths[idx], ds.neg_depths[idx]]
                 if use_eq2

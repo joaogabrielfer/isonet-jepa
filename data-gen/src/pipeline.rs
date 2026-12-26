@@ -91,6 +91,8 @@ pub struct PipelineConfig {
     pub milo_kernels: Option<PathBuf>,
     /// Optional Z3-proven optimization pairs JSON (`llvm.pairs.json` / `pairs_v4.json`).
     pub pairs_json: Option<PathBuf>,
+    /// Number of times to sample each external Milo/LLVM seed with fresh e-graph & hard-neg draws.
+    pub external_repeat: usize,
     pub synth: GenConfig,
 }
 
@@ -108,6 +110,7 @@ impl Default for PipelineConfig {
             replay_ledger: None,
             milo_kernels: None,
             pairs_json: None,
+            external_repeat: 1,
             synth: GenConfig::default(),
         }
     }
@@ -296,41 +299,62 @@ pub fn generate_dataset_to_parquet(
 
     let ext_anchors = load_external_anchors(cfg);
     if !ext_anchors.is_empty() {
-        let mut rng = StdRng::seed_from_u64(cfg.seed ^ 0x5E1F_B1A5);
-        let mut ext_records = Vec::new();
-        for (anchor, known_opt) in &ext_anchors {
-            if stats.generated + ext_records.len() >= cfg.count {
-                break;
-            }
-            if let Ok(ty) = check_closed(anchor) {
-                if let Some((mut rec, did_boost)) =
-                    build_record_from_anchor(cfg, anchor.clone(), ty, known_opt.clone(), &mut rng)
-                {
-                    rec.id = next_id;
-                    next_id += 1;
-                    if did_boost {
-                        boosted.fetch_add(1, Ordering::Relaxed);
-                    }
-                    if rec.best_trace_steps < rec.anchor_trace_steps {
-                        stats.improved_by_egg += 1;
-                    }
-                    match rec.split.as_str() {
-                        "train" => stats.train_count += 1,
-                        "val" => stats.val_count += 1,
-                        _ => stats.test_count += 1,
-                    }
-                    ext_records.push(rec);
+        let reps = cfg.external_repeat.max(1);
+        let max_ext = cfg.count;
+        let mut expanded: Vec<(usize, &(Expr, Option<Expr>))> =
+            Vec::with_capacity((ext_anchors.len() * reps).min(max_ext));
+        'outer: for r in 0..reps {
+            for item in &ext_anchors {
+                expanded.push((r, item));
+                if expanded.len() >= max_ext {
+                    break 'outer;
                 }
             }
         }
-        if !ext_records.is_empty() {
+        // Process external real Milo/LLVM seeds in parallel across all CPU cores!
+        let ext_records: Vec<(DataRecord, bool)> = expanded
+            .into_par_iter()
+            .enumerate()
+            .filter_map(|(i, (rep, (anchor, known_opt)))| {
+                let ty = check_closed(anchor).ok()?;
+                let mut rng = StdRng::seed_from_u64(
+                    cfg.seed ^ 0x5E1F_B1A5 ^ ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ (rep as u64),
+                );
+                build_record_from_anchor(cfg, anchor.clone(), ty, known_opt.clone(), &mut rng)
+            })
+            .collect();
+
+        let mut ready = Vec::with_capacity(ext_records.len());
+        for (mut rec, did_boost) in ext_records {
+            if stats.generated + ready.len() >= cfg.count {
+                break;
+            }
+            rec.id = next_id;
+            next_id += 1;
+            if did_boost {
+                boosted.fetch_add(1, Ordering::Relaxed);
+            }
+            if rec.best_trace_steps < rec.anchor_trace_steps {
+                stats.improved_by_egg += 1;
+            }
+            match rec.split.as_str() {
+                "train" => stats.train_count += 1,
+                "val" => stats.val_count += 1,
+                _ => stats.test_count += 1,
+            }
+            ready.push(rec);
+        }
+        if !ready.is_empty() {
             eprintln!(
-                "[data-gen] ingested {} external replay/Milo-IR records (split leak-free by behavior_hash)",
-                ext_records.len()
+                "[data-gen] ingested {} external replay/Milo-IR/LLVM-pair records (x{} repeat, leak-free split by behavior_hash)",
+                ready.len(),
+                reps,
             );
-            progress.fetch_add(ext_records.len(), Ordering::Relaxed);
-            stats.generated += ext_records.len();
-            writer.write_records(&ext_records)?;
+            progress.fetch_add(ready.len(), Ordering::Relaxed);
+            stats.generated += ready.len();
+            for chunk in ready.chunks(wave_size) {
+                writer.write_records(chunk)?;
+            }
         }
     }
 

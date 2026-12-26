@@ -90,6 +90,10 @@ struct Args {
     /// Optional Z3-proven optimization pairs JSON (`llvm.pairs.json` / `pairs_v4.json`).
     #[arg(long)]
     pairs_json: Option<PathBuf>,
+
+    /// Number of times to sample each external Milo/LLVM seed with fresh e-graph & hard-neg draws.
+    #[arg(long, default_value_t = 1)]
+    external_repeat: usize,
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -108,6 +112,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         replay_ledger: args.replay_ledger,
         milo_kernels: args.milo_kernels,
         pairs_json: args.pairs_json,
+        external_repeat: args.external_repeat,
         synth: GenConfig {
             min_depth: args.min_depth,
             max_depth: args.max_depth,

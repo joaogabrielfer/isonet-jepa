@@ -23,7 +23,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from model.vocab import ID_PAD, MAX_CHILD_SLOT, MAX_TREE_DEPTH, VOCAB_SIZE, compute_tree_positions_seq
+from model.vocab import (
+    ID_PAD,
+    MAX_CHILD_SLOT,
+    MAX_TREE_DEPTH,
+    VOCAB_SIZE,
+    compute_tree_positions_batch,
+)
 
 
 @dataclass
@@ -351,14 +357,8 @@ class ASTEncoder(nn.Module):
         emb = self.tok_emb(tokens) + self.pos_emb(pos)
         if self.cfg.tree_pos or self.cfg.hier_pool:
             if tree_depths is None or tree_slots is None:
-                tok_lists = tokens.detach().cpu().tolist()
-                d_rows, s_rows = [], []
-                for seq in tok_lists:
-                    d, s = compute_tree_positions_seq(seq)
-                    d_rows.append(d)
-                    s_rows.append(s)
-                tree_depths = torch.tensor(d_rows, dtype=torch.long, device=tokens.device)
-                tree_slots = torch.tensor(s_rows, dtype=torch.long, device=tokens.device)
+                with torch.no_grad():
+                    tree_depths, tree_slots = compute_tree_positions_batch(tokens)
             if self.cfg.tree_pos:
                 emb = emb + self.depth_emb(tree_depths.clamp(0, MAX_TREE_DEPTH)) + self.slot_emb(
                     tree_slots.clamp(0, MAX_CHILD_SLOT)

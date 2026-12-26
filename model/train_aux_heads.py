@@ -161,11 +161,28 @@ def run_epoch(
         )
 
         cat = _trim_pad(torch.cat([a, e, b, ng], dim=0))
+        L_trim = cat.shape[1]
+        t_depths = t_slots = None
+        if (backbone.cfg.tree_pos or backbone.cfg.hier_pool) and ds.has_tree_pos:
+            t_depths = torch.cat(
+                [ds.anchor_depths[idx], ds.equiv_depths[idx], ds.best_depths[idx], ds.neg_depths[idx]],
+                dim=0,
+            )[:, :L_trim].to(device=device, dtype=torch.long, non_blocking=True)
+            t_slots = torch.cat(
+                [ds.anchor_slots[idx], ds.equiv_slots[idx], ds.best_slots[idx], ds.neg_slots[idx]],
+                dim=0,
+            )[:, :L_trim].to(device=device, dtype=torch.long, non_blocking=True)
         with torch.no_grad():
             with torch.amp.autocast(
                 device_type=device.type, dtype=amp_dtype, enabled=(device.type == "cuda")
             ):
-                z_all = backbone.encode(cat, num_loops=enc_loops, dynamic_halt=False).float()
+                z_all = backbone.encode(
+                    cat,
+                    num_loops=enc_loops,
+                    dynamic_halt=False,
+                    tree_depths=t_depths,
+                    tree_slots=t_slots,
+                ).float()
         z_a, z_eq, z_best, z_neg = z_all.split(B, dim=0)
 
         if training:
@@ -250,8 +267,13 @@ def main() -> None:
         flush=True,
     )
 
-    train_ds = ASTJepaDataset(args.data, split="train", max_ast_len=args.max_ast_len, limit=args.limit)
-    val_ds = ASTJepaDataset(args.data, split="val", max_ast_len=args.max_ast_len, limit=args.val_limit)
+    need_tree = bool(cfg.tree_pos or cfg.hier_pool)
+    train_ds = ASTJepaDataset(
+        args.data, split="train", max_ast_len=args.max_ast_len, limit=args.limit, precompute_tree_pos=need_tree
+    )
+    val_ds = ASTJepaDataset(
+        args.data, split="val", max_ast_len=args.max_ast_len, limit=args.val_limit, precompute_tree_pos=need_tree
+    )
     print(f"[train_aux_heads] train={len(train_ds):,}, val={len(val_ds):,}", flush=True)
 
     params = list(energy_head.parameters()) + list(flow_head.parameters())

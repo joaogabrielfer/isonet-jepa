@@ -157,11 +157,28 @@ def run_epoch(
         )
 
         ast_cat = _trim_pad(torch.cat([anchor, equiv, best, neg], dim=0))
+        L_trim = ast_cat.shape[1]
+        t_depths = t_slots = None
+        if (backbone.cfg.tree_pos or backbone.cfg.hier_pool) and ds.has_tree_pos:
+            t_depths = torch.cat(
+                [ds.anchor_depths[idx], ds.equiv_depths[idx], ds.best_depths[idx], ds.neg_depths[idx]],
+                dim=0,
+            )[:, :L_trim].to(device=device, dtype=torch.long, non_blocking=True)
+            t_slots = torch.cat(
+                [ds.anchor_slots[idx], ds.equiv_slots[idx], ds.best_slots[idx], ds.neg_slots[idx]],
+                dim=0,
+            )[:, :L_trim].to(device=device, dtype=torch.long, non_blocking=True)
         with torch.no_grad():
             with torch.amp.autocast(
                 device_type=device.type, dtype=amp_dtype, enabled=use_amp and device.type == "cuda"
             ):
-                z_all = backbone.encode(ast_cat, num_loops=enc_loops, dynamic_halt=(enc_loops is None)).float()
+                z_all = backbone.encode(
+                    ast_cat,
+                    num_loops=enc_loops,
+                    dynamic_halt=(enc_loops is None),
+                    tree_depths=t_depths,
+                    tree_slots=t_slots,
+                ).float()
         z_a, z_eq, z_best, z_neg = z_all.split(B, dim=0)
 
         if training:
@@ -363,13 +380,21 @@ def main() -> None:
         flush=True,
     )
 
-    train_ds = ASTJepaDataset(args.data, split="train", max_ast_len=args.max_ast_len, limit=args.limit)
+    need_tree = bool(cfg.tree_pos or cfg.hier_pool)
+    train_ds = ASTJepaDataset(
+        args.data,
+        split="train",
+        max_ast_len=args.max_ast_len,
+        limit=args.limit,
+        precompute_tree_pos=need_tree,
+    )
     val_ds = ASTJepaDataset(
         args.data,
         split="val",
         max_ast_len=args.max_ast_len,
         limit=min(args.val_limit, args.limit) if args.limit else args.val_limit,
         keep_raw=(args.eval_samples > 0),
+        precompute_tree_pos=need_tree,
     )
     print(f"[train_decoder_v3] train={len(train_ds):,}, val={len(val_ds):,}", flush=True)
 
