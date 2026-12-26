@@ -172,6 +172,32 @@ def train_v5_decoder_remote(
     return {"stage2_secs": round(secs, 1), "dec_out": dec_out}
 
 
+@app.function(
+    image=image,
+    cpu=1,
+    memory=512,
+    timeout=12000,  # 200 min pipeline coordinator (CPU-only, ~$0.01 total)
+)
+def run_v5_pipeline_remote(
+    run_stage1a: bool = True,
+    run_stage2: bool = True,
+    epochs: int = 5,
+    dec_epochs: int = 3,
+    d_model: int = 512,
+) -> dict:
+    """Cloud-side coordinator so Stage 1A -> Stage 2 runs unattended under `modal run --detach`."""
+    out: dict = {}
+    if run_stage1a:
+        print(f"[modal-v5-pipeline] Launching Stage 1A (epochs={epochs}, d_model={d_model})...", flush=True)
+        out["stage1a"] = train_v5_jepa_remote.remote(epochs=epochs, d_model=d_model)
+        print("[modal-v5-pipeline] Stage 1A finished:", out["stage1a"], flush=True)
+    if run_stage2:
+        print(f"[modal-v5-pipeline] Launching Stage 2 (dec_epochs={dec_epochs})...", flush=True)
+        out["stage2"] = train_v5_decoder_remote.remote(epochs=dec_epochs)
+        print("[modal-v5-pipeline] Stage 2 finished:", out["stage2"], flush=True)
+    return out
+
+
 @app.local_entrypoint()
 def main(
     run_stage1a: bool = True,
@@ -179,11 +205,25 @@ def main(
     epochs: int = 5,
     dec_epochs: int = 3,
     d_model: int = 512,
+    detach_spawn: bool = True,
 ):
     print(f"[modal-v5] Starting ephemeral L40S v5 training (stage1a={run_stage1a}, stage2={run_stage2})")
-    if run_stage1a:
-        res_a = train_v5_jepa_remote.remote(epochs=epochs, d_model=d_model)
-        print("[modal-v5] Stage 1A result:", res_a)
-    if run_stage2:
-        res_2 = train_v5_decoder_remote.remote(epochs=dec_epochs)
-        print("[modal-v5] Stage 2 result:", res_2)
+    if detach_spawn:
+        call = run_v5_pipeline_remote.spawn(
+            run_stage1a=run_stage1a,
+            run_stage2=run_stage2,
+            epochs=epochs,
+            dec_epochs=dec_epochs,
+            d_model=d_model,
+        )
+        print(f"[modal-v5] Spawned cloud pipeline FunctionCall ID: {call.object_id}")
+        print("[modal-v5] Safe to close terminal; use `modal app list` / dashboard to monitor.")
+    else:
+        res = run_v5_pipeline_remote.remote(
+            run_stage1a=run_stage1a,
+            run_stage2=run_stage2,
+            epochs=epochs,
+            dec_epochs=dec_epochs,
+            d_model=d_model,
+        )
+        print("[modal-v5] Pipeline complete:", res)
