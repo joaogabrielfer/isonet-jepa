@@ -340,9 +340,22 @@ class ActionConditionedPassJEPA(nn.Module):
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         a = self.action_emb(action_ids)
         inp = torch.cat([z_before, a], dim=-1)
-        z_after = F.normalize(z_before + self.predictor(inp), dim=-1)
+        edit_delta = self.predictor(inp)
+        z_after = F.normalize(z_before + edit_delta, dim=-1)
         delta_cost = self.delta_cost_head(inp)
         return z_after, delta_cost
+
+    def predict_residual_edit(
+        self, z_before: torch.Tensor, action_ids: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Entry 15 fix: explicitly predict the residual edit vector `(z_after - z_before)`
+        so localized single-pass rewrites aren't washed out by high identity cosine."""
+        a = self.action_emb(action_ids)
+        inp = torch.cat([z_before, a], dim=-1)
+        edit_delta = self.predictor(inp)
+        z_after = F.normalize(z_before + edit_delta, dim=-1)
+        delta_cost = self.delta_cost_head(inp)
+        return edit_delta, z_after, delta_cost
 
     def policy_logits(self, z: torch.Tensor) -> torch.Tensor:
         return self.tactic_policy(z)

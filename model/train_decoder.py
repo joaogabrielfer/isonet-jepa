@@ -342,6 +342,7 @@ def main() -> None:
     parser.add_argument("--eval-samples", type=int, default=0)
     parser.add_argument("--max-ast-len", type=int, default=84)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--use-clif-costs", action="store_true", default=False)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--val-limit", type=int, default=12000)
     args = parser.parse_args()
@@ -387,6 +388,7 @@ def main() -> None:
         max_ast_len=args.max_ast_len,
         limit=args.limit,
         precompute_tree_pos=need_tree,
+        use_clif_costs=args.use_clif_costs,
     )
     val_ds = ASTJepaDataset(
         args.data,
@@ -395,8 +397,9 @@ def main() -> None:
         limit=min(args.val_limit, args.limit) if args.limit else args.val_limit,
         keep_raw=(args.eval_samples > 0),
         precompute_tree_pos=need_tree,
+        use_clif_costs=args.use_clif_costs,
     )
-    print(f"[train_decoder_v3] train={len(train_ds):,}, val={len(val_ds):,}", flush=True)
+    print(f"[train_decoder_v3] train={len(train_ds):,}, val={len(val_ds):,}, use_clif_costs={train_ds.has_clif_costs}", flush=True)
 
     steps_per_epoch = max(1, len(train_ds) // args.batch_size)
     total_steps = steps_per_epoch * args.epochs

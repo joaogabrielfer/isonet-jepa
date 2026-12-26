@@ -59,6 +59,7 @@ class ASTJepaDataset(Dataset):
         limit: Optional[int] = None,
         keep_raw: bool = False,
         precompute_tree_pos: bool = False,
+        use_clif_costs: bool = False,
     ):
         table = pq.read_table(str(parquet_path))
         splits = table["split"].to_pylist()
@@ -162,6 +163,24 @@ class ASTJepaDataset(Dataset):
             self.equiv_dup_count = torch.zeros(n, dtype=torch.float32)
             self.best_dup_count = torch.zeros(n, dtype=torch.float32)
             self.neg_dup_count = torch.zeros(n, dtype=torch.float32)
+
+        self.has_clif_costs = bool(use_clif_costs and "anchor_clif_cycles" in col_names)
+        if self.has_clif_costs:
+            # V5-5: Real Cranelift 0.139 [clif_cycles, clif_cells+branches, native_bytes] from Epoch 1!
+            # Falls back cleanly to inet proxies on the small subset of ADT/HO ASTs Cranelift doesn't lower.
+            def _clif_or_fallback(clif_col: str, fb: torch.Tensor) -> torch.Tensor:
+                c = torch.tensor(sub[clif_col].to_pylist(), dtype=torch.float32)
+                return torch.where(c >= 0, c, fb)
+
+            self.anchor_steps = _clif_or_fallback("anchor_clif_cycles", self.anchor_steps)
+            self.equiv_steps = _clif_or_fallback("equiv_clif_cycles", self.equiv_steps)
+            self.best_steps = _clif_or_fallback("best_clif_cycles", self.best_steps)
+            self.anchor_peak_nodes = _clif_or_fallback("anchor_clif_cb", self.anchor_peak_nodes)
+            self.equiv_peak_nodes = _clif_or_fallback("equiv_clif_cb", self.equiv_peak_nodes)
+            self.best_peak_nodes = _clif_or_fallback("best_clif_cb", self.best_peak_nodes)
+            self.anchor_dup_count = _clif_or_fallback("anchor_clif_bytes", self.anchor_dup_count)
+            self.equiv_dup_count = _clif_or_fallback("equiv_clif_bytes", self.equiv_dup_count)
+            self.best_dup_count = _clif_or_fallback("best_clif_bytes", self.best_dup_count)
 
         raw_inputs: List[List[List[int]]] = sub["trace_input_tokens"].to_pylist()
         if "trace_outputs_lo" in col_names:

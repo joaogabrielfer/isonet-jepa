@@ -87,9 +87,9 @@ class M5SexprTokenizer:
         "INT_POW2", "INT_MED", "INT_LARGE",
         # Local slots 0..15 + >15
         *[f"LOC_{i}" for i in range(16)], "LOC_HI",
-        # Global / Ctor buckets
+        # Global / Ctor / std.* Builtin buckets
         *[f"CTOR_{i}" for i in range(32)], "CTOR_HI",
-        "GLOB_LO", "GLOB_MID", "GLOB_HI",
+        "GLOB_LO", "GLOB_MID", "GLOB_HI", "STD_BUILTIN",
     ]
 
     def __init__(self, max_len: int = 256):
@@ -142,6 +142,13 @@ class M5SexprTokenizer:
                             self.tok2id["GLOB_LO"]
                             if g < 32
                             else (self.tok2id["GLOB_MID"] if g < 256 else self.tok2id["GLOB_HI"])
+                        )
+                        return
+                    if head == "Builtin" and len(node) == 2 and isinstance(node[1], str):
+                        out.append(
+                            self.tok2id["STD_BUILTIN"]
+                            if node[1].startswith("std.")
+                            else self.tok2id["Builtin"]
                         )
                         return
                     if head in ("Ctor", "MakeCtor") and len(node) >= 2 and isinstance(node[1], int):
@@ -318,15 +325,23 @@ def verify_m5_cost_and_action_jepa(
             loss_ns = (F.smooth_l1_loss(pred_c[:, 0], y_ns, reduction="none") * m_ns).sum() / m_ns.sum().clamp(min=1.0)
             loss_elastic = enc_c["elastic_loss"]
 
-            # 2. Action-Conditioned Pass JEPA P_phi(z_before, a) -> z_after + Tactic Policy
+            # 2. Action-Conditioned Pass JEPA (Entry 15 fix: residual edit-vector supervision!)
             z_b = backbone.encode(x_pb, range_feats=rf_p, effect_feats=ef_p, num_loops=cfg.enc_min_loops)["z"]
             with torch.no_grad():
                 z_a = backbone.encode(x_pa, range_feats=rf_p, effect_feats=ef_p, num_loops=cfg.enc_min_loops)["z"]
-            z_a_pred, _ = pass_jepa.predict_transition(z_b, act_p)
-            # InfoNCE + cosine alignment so latent space cannot collapse!
+            edit_pred, z_a_pred, _ = pass_jepa.predict_residual_edit(z_b, act_p)
+            true_edit = z_a - z_b.detach()
+            edit_norm = true_edit.norm(dim=-1)
+            active_edit = edit_norm > 1e-3
+            loss_edit_dir = (
+                (1.0 - F.cosine_similarity(edit_pred[active_edit], true_edit[active_edit])).mean()
+                if active_edit.any()
+                else torch.tensor(0.0, device=device)
+            )
+            loss_edit_mse = F.mse_loss(edit_pred, true_edit)
             logits_nce = (z_a_pred @ z_a.t()) / 0.12
             labels_nce = torch.arange(z_a.shape[0], device=device)
-            loss_pass_jepa = 0.5 * F.cross_entropy(logits_nce, labels_nce) + (1.0 - F.cosine_similarity(z_a_pred, z_a).mean())
+            loss_pass_jepa = 0.4 * F.cross_entropy(logits_nce, labels_nce) + loss_edit_dir + 2.0 * loss_edit_mse
             loss_policy = F.cross_entropy(pass_jepa.policy_logits(z_b), act_p)
 
             loss = loss_bytes + loss_ops + 1.5 * loss_ns + 0.5 * loss_elastic + 0.6 * loss_pass_jepa + 0.4 * loss_policy
@@ -375,8 +390,8 @@ def verify_m5_cost_and_action_jepa(
         ns_mae = (P[M_ns, 0] - Y_ns[M_ns]).abs().mean().item() if M_ns.any() else 0.0
         ns_pair = _pairwise_acc(P[M_ns, 0], Y_ns[M_ns], min_gap=0.30) if M_ns.sum().item() >= 4 else 0.0
 
-        # Evaluate Action-Conditioned Pass JEPA on unseen pass pairs
-        cos_pred_list, cos_id_list, pol_ok, pol_tot = [], [], 0, 0
+        # Evaluate Action-Conditioned Pass JEPA on unseen pass pairs (both absolute + residual edit!)
+        cos_pred_list, cos_id_list, edit_dir_cos_list, pol_ok, pol_tot = [], [], [], 0, 0
         for i in range(0, len(va_pairs), 64):
             chunk = va_pairs[i : i + 64]
             xb = _pad_seqs([c["b_toks"] for c in chunk], device)
@@ -386,7 +401,11 @@ def verify_m5_cost_and_action_jepa(
             act = torch.tensor([c["action"] for c in chunk], dtype=torch.long, device=device)
             zb = backbone.encode(xb, range_feats=rf, effect_feats=ef, num_loops=cfg.enc_min_loops)["z"]
             za = backbone.encode(xa, range_feats=rf, effect_feats=ef, num_loops=cfg.enc_min_loops)["z"]
-            za_pred, _ = pass_jepa.predict_transition(zb, act)
+            edit_pred, za_pred, _ = pass_jepa.predict_residual_edit(zb, act)
+            true_edit = za - zb
+            valid_e = true_edit.norm(dim=-1) > 1e-3
+            if valid_e.any():
+                edit_dir_cos_list.append(F.cosine_similarity(edit_pred[valid_e], true_edit[valid_e]).mean().item())
             cos_pred_list.append(F.cosine_similarity(za_pred, za).mean().item())
             cos_id_list.append(F.cosine_similarity(zb, za).mean().item())
             pol_pred = pass_jepa.policy_logits(zb).argmax(dim=-1)
@@ -408,6 +427,7 @@ def verify_m5_cost_and_action_jepa(
         "val_pass_pairs": pol_tot,
         "pass_jepa_pred_cos": round(sum(cos_pred_list) / len(cos_pred_list), 4),
         "pass_jepa_identity_cos": round(sum(cos_id_list) / len(cos_id_list), 4),
+        "pass_jepa_residual_edit_dir_cos": round(sum(edit_dir_cos_list) / max(len(edit_dir_cos_list), 1), 4),
         "tactic_policy_val_acc": round(pol_ok / max(pol_tot, 1), 4),
     }
     print(json.dumps(res, indent=2))

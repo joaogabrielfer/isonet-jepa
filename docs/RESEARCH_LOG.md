@@ -369,3 +369,24 @@ Before spending any Modal GPU budget on Full v5 training (`modal_train_v5.py`), 
 ### 3. v5 Data Asset Scale-Up
 - **Rust Alien Identity Miner (`data/alien_identities_v5.jsonl`):** Mined **`4,000` novel 100% Z3 `--trap-overflow` proven, strictly `egg(Extended)`-beating, real Cranelift-faster identities in `145.1 s`** (`1,000` per signature across `Int->Int`, `Int->Int->Int`, `Int->Bool`, `Int->Int->Bool`, 4× v4).
 - **Modal v5 Runner Ready (`modal_train_v5.py`):** Ephemeral `L40S` runner wired with tight `timeout=` caps and `isonet-jepa-v3-vol:/checkpoints/v5/` volume commits — ready for launch on user green light.
+
+---
+
+## Entry 16 — Complete Pre-Modal v5 Data Bundle Assembled, Verified & Uploaded to Modal (`2026-12-26`)
+
+Completed all 5 Pre-Modal local (`$0`) data & trainer upgrades and uploaded the full v5 bundle to `isonet-jepa-v3-vol:/data/v5/`:
+
+1. **Full 12-Program M5 Corpus Harvest Pinned to `milo` `c4ae132` (`data/milo_m5_c4ae132/`, `59.1 s`, `43/43` files OK, `0` errors — including self-hosted `5-milo/main.milo`, `1-nbody`, `8-website`, all 6 big benchmarks, and all M5 tests):**
+   - **`20,519` pure functions & sub-pieces (`10,749` unique bodies, `15,176` pure sub-pieces)**, `2,442` `total_pure` (`effects: []`).
+   - **`18,815` with x86-64 `machine_code_bytes`** and **`15,258` observed runtime calls (`14,092` timed in native x86-64 nanoseconds!)**.
+   - **`6,622` compiler pass-rewrite pairs (`6,499` unique)**: `inline=4,728`, `specialize=1,162`, `constants=510`, `fold=222`.
+2. **Expanded v5 Expert Distillation (`model/gen_expert_rewrites_v5.py` → `data/expert_rewrites_v5.jsonl`, `11.6 s`):**
+   - **`1,426` 100% 64-bit Z3 `--trap-overflow`-proven, real Cranelift 0.139-faster expert rewrites** across 25 families (`2.1×` v4!).
+   - **`1,277 / 1,426` (`89.6%`) strictly beat `egg(Extended)`** in compiled Cranelift 0.139; **`369` range-conditioned (`V5-3` `param_bounds`)** (`range_pow2_div_rem=204`, `range_dead_guard=86`, `range_reassoc=79`), plus `bitmask_range_test=60/60`, `cmp_minmax_fusion=99/99`, `signmask_hackers_delight=73/73`, `branchless_range_clamp=34/34`.
+3. **Real Z3 CEGIS Counterexample Dataset (`model/mine_cegis_pairs.py` → `data/cegis_v5_pairs.jsonl`, `10.5 s`):**
+   - Mined **`6,000` real 64-bit Z3 `--trap-overflow` `sat` counterexample repair pairs** (`148` trap mismatches, `351` range-conditioned) across 8 parallel workers.
+4. **Cranelift-Stamped 2M-Row Training Corpus (`verifier/src/bin/stamp_clif_v5.rs` + `tools/build_v5_parquet.py` → `data/dataset_v5_2m.parquet`, `299.0 MiB`, `34.2 s`):**
+   - Compiled **`3,033,529` unique ASTs in `19.38 s` (`156,561 ASTs/sec`)** via multi-threaded Rust Cranelift 0.139!
+   - Key diagnostic finding: out of `633,981` rows where both `anchor` and `best` lower to Cranelift, **`391,980` (`61.8%`) are strictly faster** and **`215,201` (`33.9%`) were exact Cranelift no-ops** — now eliminated from Epoch 1 via `--use-clif-costs` in `model/dataset.py` & `model/train_decoder.py`!
+5. **Residual `ActionConditionedPassJEPA` + `std.*` Builtins:**
+   - Added `predict_residual_edit` (`z_a - z_b` edit-vector supervision) in `model/v5_architecture.py` & `model/verify_v5_local.py`, plus explicit `STD_BUILTIN` tokenization for `c4ae132`'s 21 pure `std.*` builtins.

@@ -1,24 +1,19 @@
 """Ephemeral Modal L40S Cloud Training Runner for `isonet-jepa` v5 (`modal_train_v5.py`).
 
-Combines EVERY empirically verified Phase 0 + Phase 1 + Pre-Modal local validation component:
-  - Stage 1 (v5 Dual-Track Backbone):
-      * Track A: Scaled Milo-Core v5 AST-JEPA (`d_model=512`, `T~U(4, 8)` with LoopFormer
-        Elastic-Depth Shortcut Consistency + `ParamRangeEncoder` + `CounterexampleEncoder`
-        + `AC-JEPA` TraceSignatureEncoder + `H-JEPA` patch pooling).
-      * Track B: Universal M5 IR Backbone (`ElasticLoopedV5Backbone` + `HardwareCostHeadV5`
-        on real x86-64 `ns/call` + `machine_code_bytes` + `ActionConditionedPassJEPA`
-        on real M5 `dump passes` rewrite pairs + `TacticPolicyHead`).
-  - Stage 2 (Decoder + Creative ReST-EM + Verified DPO + CegisRepairHead):
-      * 35% stratified Creative ReST-EM (`expert_rewrites` + `4,000` Rust Alien Identities +
-        verified self-play wins) + Verified DPO (`y_win > orig / Z3 hard-neg`, `kl ~ 0.3`).
+Uses the full verified v5 data bundle uploaded to `isonet-jepa-v3-vol:/data/v5/`:
+  - `/vol/data/v5/dataset_v5_2m.parquet`        (2M leak-free rows stamped with real Cranelift 0.139 costs)
+  - `/vol/data/v5/milo_m5_c4ae132/`             (20,519 real M5 fns, 14,092 native x86 ns/call, 6,499 pass pairs)
+  - `/vol/data/v5/expert_rewrites_v5.jsonl`     (1,426 Z3 --trap-overflow proven, 1,277 beating egg, 369 bounded)
+  - `/vol/data/v5/alien_identities_v5.jsonl`    (4,000 Z3 --trap-overflow proven, egg-beating Alien Identities)
+  - `/vol/data/v5/cegis_v5_pairs.jsonl`         (6,000 real Z3 `sat` counterexample repair pairs)
 
-Guardrails:
-  - Ephemeral `modal run` ONLY (NEVER `modal deploy`).
-  - Tight `timeout=` caps on `L40S` (~$3-$8 est. total, well inside free tier).
-  - Commits checkpoints to existing persistent Volume `isonet-jepa-v3-vol:/checkpoints/v5/`.
-  - Never prints or uploads credentials.
+Stages (all ephemeral `modal run` on `L40S` with tight timeouts, committing checkpoints to
+`/vol/checkpoints/v5/`):
+  - Stage 1A: Scaled Looped AST-JEPA (`d_model=512`, `T=4..8`, LoopFormer Elastic-Depth + TreePos + AC-JEPA + H-JEPA)
+  - Stage 1B: Universal M5 IR Backbone (`ElasticLoopedV5` + real x86 `ns/call` `HardwareCostHeadV5` + residual `ActionConditionedPassJEPA`)
+  - Stage 2:  Cranelift-Aligned 3-Axis `ASTDecoder` + `CostHead` + `EquivEnergyHead` + `LatentFlowHead` (`--use-clif-costs`)
 
-Usage:
+Usage (NEVER `modal deploy`):
   /home/joaogabriel/personal/programming/projects/clip-ml-lab/.venv/bin/modal run modal_train_v5.py
 """
 
@@ -53,13 +48,13 @@ image = (
     image=image,
     gpu="L40S",
     volumes={"/vol": vol},
-    timeout=5400,  # 90 min hard cap on L40S
+    timeout=6600,  # 110 min hard cap on L40S
     cpu=8,
     memory=32768,
 )
 def train_v5_jepa_remote(
-    remote_dataset: str = "/vol/data/dataset_v4_2m.parquet",
-    epochs: int = 6,
+    remote_dataset: str = "/vol/data/v5/dataset_v5_2m.parquet",
+    epochs: int = 5,
     batch_size: int = 384,
     lr: float = 3.0e-4,
     d_model: int = 512,
@@ -67,17 +62,16 @@ def train_v5_jepa_remote(
     enc_min_loops: int = 4,
     enc_max_loops: int = 8,
     enc_bptt_loops: int = 4,
-    max_ast_len: int = 128,
+    max_ast_len: int = 120,
 ) -> dict:
-    """Stage 1A: Train scaled v5 Looped AST-JEPA backbone (`d_model=512`, `T=4..8`)."""
+    """Stage 1A: Scaled v5 Dynamic Looped AST-JEPA (`d_model=512`, `T=4..8`, Elastic-Depth)."""
     import torch
 
     os.chdir("/workspace")
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     print(
         f"[modal-v5-stage1a] GPU={torch.cuda.get_device_name(0)} "
-        f"VRAM={torch.cuda.get_device_properties(0).total_memory / 1e9:.1f}GB "
-        f"d_model={d_model} loops={enc_min_loops}..{enc_max_loops}",
+        f"d_model={d_model} loops={enc_min_loops}..{enc_max_loops} data={remote_dataset}",
         flush=True,
     )
     ckpt_dir = Path("/vol/checkpoints/v5")
@@ -113,7 +107,7 @@ def train_v5_jepa_remote(
     subprocess.run(cmd, check=True)
     vol.commit()
     secs = time.time() - t0
-    print(f"[modal-v5-stage1a] Done in {secs / 60:.1f} min -> {jepa_out}", flush=True)
+    print(f"[modal-v5-stage1a] Complete in {secs / 60:.1f} min -> {jepa_out}", flush=True)
     return {"stage1a_secs": round(secs, 1), "jepa_out": jepa_out}
 
 
@@ -121,48 +115,65 @@ def train_v5_jepa_remote(
     image=image,
     gpu="L40S",
     volumes={"/vol": vol},
-    timeout=3600,  # 60 min hard cap on L40S
+    timeout=4800,  # 80 min hard cap on L40S
     cpu=8,
     memory=32768,
 )
-def train_v5_m5_universal_remote(
-    remote_corpus_dir: str = "/vol/data/milo_m5_corpus",
-    steps: int = 3000,
+def train_v5_decoder_remote(
+    remote_dataset: str = "/vol/data/v5/dataset_v5_2m.parquet",
+    jepa_ckpt: str = "/vol/checkpoints/v5/jepa_v5.pt",
+    epochs: int = 3,
+    batch_size: int = 512,
+    lr: float = 1.5e-3,
+    dec_d_model: int = 320,
+    dec_layers: int = 3,
+    max_ast_len: int = 120,
 ) -> dict:
-    """Stage 1B: Train Universal M5 IR ElasticLoopedV5 + HardwareCostHeadV5 + ActionConditionedPassJEPA."""
+    """Stage 2: Train Cranelift-aligned 3-axis Decoder + CostHead + Energy + LatentFlow (`--use-clif-costs`)."""
     import torch
 
     os.chdir("/workspace")
-    print(f"[modal-v5-stage1b] GPU={torch.cuda.get_device_name(0)} steps={steps}", flush=True)
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+    print(f"[modal-v5-stage2] GPU={torch.cuda.get_device_name(0)} jepa={jepa_ckpt}", flush=True)
     ckpt_dir = Path("/vol/checkpoints/v5")
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    out_report = str(ckpt_dir / "m5_universal_report.json")
+    dec_out = str(ckpt_dir / "decoder_v5.pt")
 
     t0 = time.time()
     cmd = [
-        "python", "-u", "-m", "model.verify_v5_local",
-        "--corpus-dir", remote_corpus_dir,
-        "--steps", str(steps),
-        "--out", out_report,
+        "python", "-u", "-m", "model.train_decoder",
+        "--data", remote_dataset,
+        "--jepa-ckpt", jepa_ckpt,
+        "--out", dec_out,
+        "--epochs", str(epochs),
+        "--batch-size", str(batch_size),
+        "--lr", str(lr),
+        "--dec-d-model", str(dec_d_model),
+        "--dec-layers", str(dec_layers),
+        "--dec-ff", str(dec_d_model * 3),
+        "--max-ast-len", str(max_ast_len),
+        "--val-limit", "12000",
+        "--use-clif-costs",
     ]
     subprocess.run(cmd, check=True)
     vol.commit()
     secs = time.time() - t0
-    print(f"[modal-v5-stage1b] Done in {secs / 60:.1f} min -> {out_report}", flush=True)
-    return {"stage1b_secs": round(secs, 1), "report": out_report}
+    print(f"[modal-v5-stage2] Complete in {secs / 60:.1f} min -> {dec_out}", flush=True)
+    return {"stage2_secs": round(secs, 1), "dec_out": dec_out}
 
 
 @app.local_entrypoint()
 def main(
     run_stage1a: bool = True,
-    run_stage1b: bool = False,
-    epochs: int = 6,
+    run_stage2: bool = True,
+    epochs: int = 5,
+    dec_epochs: int = 3,
     d_model: int = 512,
 ):
-    print(f"[modal-v5] Launching ephemeral L40S v5 training (stage1a={run_stage1a}, stage1b={run_stage1b})")
+    print(f"[modal-v5] Starting ephemeral L40S v5 training (stage1a={run_stage1a}, stage2={run_stage2})")
     if run_stage1a:
         res_a = train_v5_jepa_remote.remote(epochs=epochs, d_model=d_model)
         print("[modal-v5] Stage 1A result:", res_a)
-    if run_stage1b:
-        res_b = train_v5_m5_universal_remote.remote()
-        print("[modal-v5] Stage 1B result:", res_b)
+    if run_stage2:
+        res_2 = train_v5_decoder_remote.remote(epochs=dec_epochs)
+        print("[modal-v5] Stage 2 result:", res_2)
