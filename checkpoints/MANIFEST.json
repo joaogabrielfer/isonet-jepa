@@ -143,16 +143,40 @@
           "local_path": "checkpoints/v4/clif_heads_v4_creative.pt",
           "size_bytes": 9595589,
           "sha256": "34ff04b8df6ce9431a1cc3435bbf034cad0eb6d2e10b62485053590a2b37efa5"
+        },
+        "dpo_aliens_decoder": {
+          "local_path": "checkpoints/v4/decoder_v4_dpo.pt",
+          "size_bytes": 23906741,
+          "sha256": "4bf4280e45ee6a7a191d85405e41ff75e0081682d6ff21f7422a19492dfd6715",
+          "note": "Experiment A4+A7: 158s Verified DPO (y_win > orig/hard_neg, pref_acc=73.4%, kl=0.3387) + 35% stratified ReST-EM on 665 human-expert + 1,000 Rust-mined Alien Identities + 187 self-play wins; new all-time standalone record (8.31M dyn cycles = 3.30x egg, -3.38% unwtd, 18 branches, 9-6 vs SFT)"
+        },
+        "dpo_aliens_clif_heads": {
+          "local_path": "checkpoints/v4/clif_heads_v4_dpo.pt",
+          "size_bytes": 9595385,
+          "sha256": "97e9ffc38e3c6ffa0a2c88b8268d6cb5ad06fcb2d3874d83065a51c8c3919ac8"
         }
       },
       "benchmarks": {
-        "all_verified_mode": "100% 64-bit Z3 QF_UFBV --trap-overflow (0 miscompilations; independently audited 0/864 unsound by Milo prover)",
+        "all_verified_mode": "100% 64-bit Z3 QF_UFBV --trap-overflow (0 miscompilations; 864/864 = 100% independently verified after A8 commutative canonicalization settled all 31/31 Z3 timeouts in 34.1ms)",
         "real_clif_144_ab_egg_ext_dyn_cyc_saved": 2521449,
         "real_clif_144_ab_v4_old_inet_dyn_cyc_saved": 6967523,
         "real_clif_144_ab_v4_phase1_clif_dyn_cyc_saved": 7456052,
         "real_clif_144_ab_v4_naive_grpo_dyn_cyc_saved": 4596316,
         "real_clif_144_ab_v4_creative_rest_em_dyn_cyc_saved": 8098982,
         "real_clif_144_ab_v4_creative_rest_em_unwtd_cyc_pct": 3.02,
+        "real_clif_144_ab_v4_dpo_aliens_dyn_cyc_saved": 8310445,
+        "real_clif_144_ab_v4_dpo_aliens_unwtd_cyc_pct": 3.38,
+        "real_clif_144_ab_v4_dpo_aliens_native_bytes_pct": 3.98,
+        "real_clif_144_ab_v4_dpo_aliens_branches_removed": 18,
+        "real_clif_144_ab_v4_dpo_aliens_vs_sft": "9-6",
+        "real_clif_144_ab_full_beast_ensemble_dyn_cyc_saved": 9583412,
+        "real_clif_144_ab_full_beast_ensemble_vs_egg_ratio": 3.80,
+        "real_clif_144_ab_full_beast_ensemble_strict_cyc_wins": 31,
+        "real_clif_144_ab_full_beast_ensemble_clif_key_wins": 49,
+        "real_clif_144_ab_full_beast_ensemble_beats_egg": "38/144 (26.4%)",
+        "real_clif_144_ab_full_beast_ensemble_unwtd_cyc_pct": 4.56,
+        "real_clif_144_ab_full_beast_ensemble_native_bytes_pct": 5.28,
+        "real_clif_144_ab_full_beast_ensemble_branches_removed": 29,
         "real_clif_144_ab_union_ensemble_dyn_cyc_saved": 8766815,
         "real_clif_144_ab_union_ensemble_native_bytes_pct": 4.60,
         "real_clif_144_ab_union_ensemble_branches_removed": 25,

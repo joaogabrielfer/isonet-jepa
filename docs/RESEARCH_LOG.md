@@ -183,3 +183,52 @@
   - **`sqlite.pcache1TruncateUnsafe` (`23,358` runs, 100% unseen):** Synthesized branchless arithmetic sign-mask **`let t = x - 1 in t + ((t >> 31) & 4294967296)`** (`1→0` branches — pure Hacker's Delight conditional add **never in `expert_rewrites_v4.jsonl`**!).
   - **`word.wrap` (`89,289` runs, 100% unseen):** Cut `17→11` cycles (`-35.3%`), `168→144` bytes, `4→3` branches (Phase 1 SFT got `0%`).
   - **`go` (`47,125` runs, 100% unseen):** Cut `5→2` cycles (`-60%`), `33→19` bytes (`-42%`).
+
+---
+
+## Entry 09 — Pre-v5 "Full Beast" Suite: Z3 Canonicalization (A8), Rust Alien Identity Mining (A7), Verified DPO (A4), Syntax-Blind Trace Seeds + QD Stepping-Stones (A5+A6) (`2026-12-26`)
+
+- **Goal:** Complete the entire `$0`-local Pre-v5 scientific ablation matrix on frozen `jepa_v4.pt` (`8.03M`) and export a strictly-scalar, 100% Z3 `--trap-overflow` verified candidate set for real x86-64 hardware timing in Milo.
+
+### 1. A8 — Z3 Commutative Canonicalization & Hash-Consing (`verifier/src/smt.rs`)
+- **Change:** Canonicalized commutative binary operators (`+`, `*`, `&`, `|`, `^`, `==`, `!=`, `min`, `max`) by operand order and added SMT-LIB2 `bv_cache`/`bool_cache` hash-consing so shared sub-expressions (and identical `a * b` vs `b * a` overflow guards) emit identical SMT terms.
+- **Result on ALL 31 previous Z3 timeouts (`milo:superopt/data/unproven_v4.json`):**
+  - **`31/31` (`100%`) proved `unsat` in `34.1 ms` total (`1.1 ms` average per proof, `0` counterexamples, `0` timeouts)!**
+  - Independent full soundness audit across Milo's entire `v4` corpus is now **`864/864` (`100%`) formally verified, `0` miscompilations**.
+
+### 2. A7 — Rust Bottom-Up Enumerative "Alien Identity" Miner (`verifier/src/bin/mine_aliens.rs`)
+- **Method:** Enumerates compact ASTs (`1–5` nodes) across 4 function signatures (`Int→Int`, `Int→Int→Int`, `Int→Bool`, `Int→Int→Bool`), buckets behavioral collisions with 12 extra 64-bit signed overflow stress probes (`i64::MIN`/`MAX`), filters strictly for real Cranelift 0.139 `clif_cost_key` speedup + `egg(Extended)` failure + 64-bit Z3 `--trap-overflow` `unsat` (excluding the top 150 hot Milo eval regions for zero leakage).
+- **Result (`data/alien_identities_v4.jsonl`):** Mined **`1,000` novel `egg`-beating, Z3-proven, real Cranelift-faster identities in `28.8 s`** on CPU (`250` per signature).
+- **Headline Alien Identity Discovery:**
+  - `(if x < 0 then -1 - x else x)` → **`(x >> -1) ^ x`** (`4→2` Cranelift cycles, `44→19` native bytes, `1→0` branches — exact bit-inversion on negative inputs, 100% overflow-free even at `i64::MIN`!).
+
+### 3. A4 — Verified DPO + 35% Stratified Expert/Alien/Self-Play ReST-EM (`model/posttrain_dpo.py`)
+- **Hypothesis:** Replacing noisy sparse-reward GRPO (Entry 08, which suffered `KL=1.11` identity collapse) with **Verified DPO** (`y_win ≻ orig / Z3 hard negative`) mixed with 35% stratified creative supervision (`665` human-expert + `1,000` Rust Alien Identities + `187` self-play wins) will monotonically beat both Phase 1 SFT and Creative ReST-EM.
+- **Training (`checkpoints/v4/decoder_v4_dpo.pt` & `clif_heads_v4_dpo.pt`):** `900` steps in `158.0 s` on RTX 3050 (`ce=0.2136`, `dpo=0.5549`, `pref_acc=73.4%`, controlled `kl=0.3387`, `flow_mse=0.0183`).
+- **Result on Exact 144 Held-Out Hot Milo Regions (`runs/milo_clif_dpo_aliens_ab.json`):**
+  - **NEW ALL-TIME STANDALONE RECORD:** **`8,310,445` dynamic Cranelift cycles saved (`3.30× egg`)**, **`-3.38%` unweighted cycles**, **`-3.98%` native x86-64 bytes**, **`23` strict cycle wins**, **`37` Cranelift key wins**, **`18` branches removed**, beating Phase 1 SFT **`9–6`** head-to-head!
+  - **Standout Unseen Transfers:**
+    - `go` (`591,809` runs, `Chess, fast`): `if x < 1 then true else 6 < x` → **`x != min(max(x, 1), 6)`** (`1→0` branches — generalized to unseen bounds `[1, 6]`!).
+    - `word.ctz64` (`143,453` runs): `9→1` cycles, `88→17` bytes, `1→0` branches (and `54.3k` variant `15→2` cycles, `112→32` bytes, `2→0` branches).
+    - `memory.store64` (`347,816` runs): `4→1` cycles, `56→20` bytes, `1→0` branches.
+    - Retained both `word.and64` (`0 <= min(a, b)`) and `sqlite` (`t + ((t >> 31) & 4294967296)`).
+
+### 4. A5+A6 — Syntax-Blind Trace Seeds + Quality-Diversity Stepping-Stones (`--creative-search`)
+- **Mechanism:** Feeds `jepa_v4.pt`'s frozen `TraceSignatureEncoder` (`include_traces=True` from `Cost` RPC) to seed syntax-blind behavioral latents, paired with a 4-paradigm MAP-Elites stepping-stone archive (`branchless_bit`, `branchless_sel`, `branchless_arith`, `branched`) + exploratory `T=1.05` rollouts (`runs/milo_clif_full_beast_ab.json`).
+- **Result:** Standalone hit `7.63M` dyn cycles / `22` cycle wins / `17` branches (diluting top-4 greedy latent budget slightly), **but discovered a standout unique rewrite no other model or `egg` found:**
+  - **`knight_on_rank1` (`69,400` runs, `Chess, fast`, 100% unseen):** range test against `[0..7]` → **`x != (x & 7)`** (`3→2` cycles, `35→22` bytes, `1→0` branches — zero comparisons against `0` or `7`!).
+
+### 5. Complete Pre-v5 Ablation Ladder (144 Held-Out Hot Real Milo Regions, `157.5M` Dynamic Runs, 100% Z3 `--trap-overflow`)
+
+| Method / Stage | Strict Cyc Wins | Clif Key Wins | Unwtd Cyc Saved | Dyn Cyc Saved | vs `egg` | Native Bytes | Branches Removed |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `egg(Extended)` + Z3 | 11 | 11 | -1.35% | 2,521,449 | 1.00× | -1.46% | 12 |
+| `v4` (old `inet`-guided) | 18 | 21 | -2.26% | 6,967,523 | 2.76× | -2.93% | 11 |
+| `v4 Phase 1` (Cranelift SFT) | 22 | 35 | -2.94% | 7,456,052 | 2.96× | -3.65% | 14 |
+| `v4 Phase 1 + Naive GRPO` *(negative ablation)* | 15 | 27 | -1.89% | 4,596,316 | 1.82× | -2.14% | 8 |
+| `v4 Phase 1 + Creative ReST-EM (35%)` | 22 | 37 | -3.02% | 8,098,982 | 3.21× | -3.66% | 16 |
+| **`v4 Phase 1 + Verified DPO + 1K Aliens`** | **23** | **37** | **-3.38%** | **8,310,445** | **3.30×** | **-3.98%** | **18** |
+| **FULL BEAST ENSEMBLE (SFT+ReST+DPO+QD+egg)** | **31** | **49** | **-4.56%** | **9,583,412** | **3.80×** | **-5.28%** | **29** |
+
+- **Ensemble Head-to-Head vs `egg(Extended)`:** Strictly beats `egg(Extended)` on **`38/144` (`26.4%`)** real hot Milo regions (`0` regressions).
+- **Hardware Validation Export (`model/export_milo_found.py` → `runs/found_v4_beast.jsonl.gz`):** Exported **`399` regions (`423` strictly-scalar, 100% Z3 `--trap-overflow` re-verified, Cranelift-faster candidates; `354` brand-new regions vs Milo's previous `155`)** for native x86-64 wall-clock benchmarking (`3×101` rounds).
