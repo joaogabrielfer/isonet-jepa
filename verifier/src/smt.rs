@@ -910,10 +910,37 @@ pub fn emit_equiv_smt2_with_bounds(
         let lt = &lhs.trapped;
         let rt = &rhs.trapped;
         script.push_str(&format!(
+            "(declare-const __orig_trapped Bool)\n(assert (= __orig_trapped {lt}))\n"
+        ));
+        script.push_str(&format!(
+            "(declare-const __cand_trapped Bool)\n(assert (= __cand_trapped {rt}))\n"
+        ));
+        script.push_str(&format!(
             "(assert (not (and (= {lt} {rt}) (=> (not {lt}) {val_eq}))))\n"
         ));
     } else {
+        script.push_str("(declare-const __orig_trapped Bool)\n(assert (= __orig_trapped false))\n");
+        script.push_str("(declare-const __cand_trapped Bool)\n(assert (= __cand_trapped false))\n");
         script.push_str(&format!("(assert (not {val_eq}))\n"));
+    }
+    match (&lhs.val, &rhs.val) {
+        (SymVal::Bv64(lv), SymVal::Bv64(rv)) => {
+            script.push_str(&format!(
+                "(declare-const __orig_val (_ BitVec 64))\n(assert (= __orig_val {lv}))\n"
+            ));
+            script.push_str(&format!(
+                "(declare-const __cand_val (_ BitVec 64))\n(assert (= __cand_val {rv}))\n"
+            ));
+        }
+        (SymVal::Bool(lv), SymVal::Bool(rv)) => {
+            script.push_str(&format!(
+                "(declare-const __orig_val Bool)\n(assert (= __orig_val {lv}))\n"
+            ));
+            script.push_str(&format!(
+                "(declare-const __cand_val Bool)\n(assert (= __cand_val {rv}))\n"
+            ));
+        }
+        _ => {}
     }
     script.push_str("(check-sat)\n");
     Ok(script)

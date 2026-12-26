@@ -25,9 +25,31 @@ Everything here reuses our already-trained `checkpoints/v4/jepa_v4.pt` (`8.03M`)
 > **Hardware Ceiling Gate (Established `2026-12-26`, `milo` commit `c0b5fe4`):** Pure scalar leaf-expression superoptimization on current Milo IR is **empirically saturated** (`+2.6% / +3.2% / +1.7%` on `Chess, fast`, matching LLVM; Full Beast's extra `+1.5M` cycles = `~0.4 ms` across `10 s` = noise). **We MUST NOT train a scalar-only v5.**
 
 We only launch **v5** when **all three** conditions hold:
-1. **Whole-Program Flamegraph (`perf`) Profile** identifies exact hot loops, branch-miss sites, memory/bounds-check bottlenecks, and RC/inlining hotspots responsible for **`>= 5–50%`** of real native runtime (and serves as hardware-true `CostHead`/DPO feedback + **A9** inlining/unboxing profitability labels).
+1. **Whole-Program Flamegraph (`perf`) Profile (`tools/profile_milo.py`)** identifies exact hot loops, branch-miss sites, memory/bounds-check bottlenecks, and RC/inlining hotspots responsible for **`>= 5–50%`** of real native runtime (and serves as hardware-true `CostHead`/DPO feedback + **A9** inlining/unboxing profitability labels).
 2. **Milo's Compiler Thread (`M5` effects + loop/memory/RC-reuse IR hooks)** exposes those non-scalar regions with an estimated **`>= 1%` whole-program runtime ceiling** per target program.
 3. **Proven Pre-v5 Recipe Carried Directly Into v5:** Cranelift + real `perf` hardware cost alignment + 35%-weighted expert/alien ReST-EM + Verified DPO + Trace/QD search (all empirically validated on `v4`!).
+
+---
+
+## M5 Landing Tracker (Observed `2026-12-26` in `milo` `origin/main` / `compiler-performance`)
+
+| Milo Commit | What Landed | How It Directly Unlocks `isonet-jepa` A9 & v5 |
+| :--- | :--- | :--- |
+| **`073af35`** | **Effects (`Writes`, `Panics`) & root capability (M5)** — `println` requires `Writes $out`, `panic`/`!!` require `Panics`, inferred functions propagate effects | **Directly unlocks V5-6!** Any function without `Writes`/`Panics` (or IO/State) is now compiler-proven total & pure: safe to lift as `QF_UFBV` uninterpreted functions and safe to reorder/eliminate without panic barriers |
+| **`9da59c7`** | **Specialization / Monomorphization (`crates/milo-opt/src/specialize.rs`)** — specializes polymorphic functions & higher-order lambdas (`larger`, `map xs (\x => ...)`) into direct concrete IR | **Massive v5 & A9 boost!** Previously hidden generic/higher-order loops & `Eq`/`Ord` calls now lower to concrete specialized IR functions we can extract, optimize, and score for **A9** inlining/unboxing |
+| **`5303101`** | **`Eq`, `Ord`, `Showable` instances (M5)** | Standardized comparison/equality dispatch that monomorphizes cleanly under `9da59c7` |
+| **Still Pending in M5** | Stateful memory/array effects + loop-step / RC-reuse IR hooks | Needed before launching v5 pretraining so v5 covers the `~97%` non-scalar runtime |
+
+---
+
+## Parked Pre-v5 / v5-Bridge Engineering Backlog *(Preserved Across Sessions)*
+
+1. **Flamegraph & `perf` Bottleneck Profiler (`tools/profile_milo.py` — Built!)** — Needs `sudo pacman -S perf && sudo sysctl -w kernel.perf_event_paranoid=1` on host to capture `cycles:pp`, `branch-misses`, and folded stacks on compiled Milo binaries (`Chess`, `SQLite`, `bzip2`, `JSON`, `inflate`) for exact "where the 97% goes" breakdown.
+2. **A9: Learned Compiler Profitability Head (MLGO-Style Inlining / Unboxing)** — Reuse frozen `jepa_v4.pt` embeddings + tiny MLP trained on interleaved A/B native timing deltas (`tools/profile_milo.py --ab-a/--ab-b`) to fix Milo's `-12%` `fast chess` inlining regression while keeping `+2%` `clear chess` wins (multi-percent native gain possible *before* v5!).
+3. **V5-4 Foundation: Z3 Concrete Counterexample Extraction (`verifier/src/smt.rs` + `model/verifier_client.py` — Built!)** — Now emits `__orig_trapped`, `__cand_trapped`, `__orig_val`, `__cand_val` and extracts signed 64-bit counterexample `args` on `sat` with zero `unsat` overhead. Next step: build `CounterexampleEncoder` + Neural CEGIS repair loop to turn ~98% Z3 near-misses into valid proofs.
+4. **V5-1 & V5-2 Verifier Prototype (`QF_ABV` Arrays + Loop Induction)** — Prototype `Load`/`Store`/bounds-check SMT-LIB2 `QF_ABV` emission and loop-step induction in `verifier/` so we can start mining memory/loop Alien Identities on day 1 of full M5.
+5. **Fast Compiler-Grade Inference (`torch.compile` / FP16 / ONNX Runtime + Module Batching)** — Cut `--superopt` compile-time latency 5×–10× so it runs fast as a native compiler flag.
+6. **Paper Draft Preparation** — Complete 10-entry reproducible ablation trail already logged in `docs/RESEARCH_LOG.md` (including Cranelift `19–0` sweep, naive GRPO `KL=1.11` negative ablation, 35% Creative ReST-EM, Rust Alien Miner, Verified DPO `3.80× egg`, `864/864` soundness, and honest Amdahl's Law hardware saturation).
 
 ---
 

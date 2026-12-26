@@ -54,6 +54,7 @@ class VerifierClient:
         smt_timeout_ms: int = 1000,
         trap_overflow: bool = False,
         param_bounds: Optional[List[Optional[Tuple[int, int]]]] = None,
+        return_counterexample: bool = False,
     ) -> Dict[str, Any]:
         """Verify behavioral equivalence via Rust inet fuzzing + optional 64-bit Z3 QF_UFBV proof."""
         payload: Dict[str, Any] = {
@@ -79,13 +80,19 @@ class VerifierClient:
 
         smt_proven = False
         smt_status = "skipped"
+        counterexample: Optional[Dict[str, Any]] = None
         if resp["fuzz_equiv"] and smt_prove and resp.get("smt2") and z3 is not None:
-            smt_status = check_smt2_z3(resp["smt2"], timeout_ms=smt_timeout_ms)
+            if return_counterexample:
+                smt_status, counterexample = check_smt2_z3_with_ce(
+                    resp["smt2"], timeout_ms=smt_timeout_ms
+                )
+            else:
+                smt_status = check_smt2_z3(resp["smt2"], timeout_ms=smt_timeout_ms)
             smt_proven = smt_status == "unsat"
         elif resp["fuzz_equiv"] and not smt_prove:
             smt_status = "fuzz_only"
 
-        return {
+        out: Dict[str, Any] = {
             "ok": True,
             "fuzz_equiv": bool(resp["fuzz_equiv"]),
             "smt_proven": smt_proven,
@@ -102,6 +109,9 @@ class VerifierClient:
             "orig_pretty": resp.get("orig_pretty", ""),
             "cand_pretty": resp.get("cand_pretty", ""),
         }
+        if return_counterexample:
+            out["counterexample"] = counterexample
+        return out
 
     def cost(
         self,
@@ -199,19 +209,60 @@ class VerifierClient:
         self.close()
 
 
-def check_smt2_z3(smt2: str, timeout_ms: int = 1000) -> str:
-    """Solve an emitted 64-bit `QF_BV`/`QF_UFBV` SMT-LIB2 equivalence query in-process with Z3."""
+def _z3_val_to_py(val: Any) -> Any:
+    if z3 is None or val is None:
+        return None
+    if z3.is_bv_value(val):
+        return int(val.as_signed_long())
+    if z3.is_true(val):
+        return True
+    if z3.is_false(val):
+        return False
+    return str(val)
+
+
+def check_smt2_z3_with_ce(smt2: str, timeout_ms: int = 1000) -> Tuple[str, Optional[Dict[str, Any]]]:
+    """Solve a 64-bit `QF_BV`/`QF_UFBV` query with Z3; on `sat`, extract a structured
+    Neural-CEGIS counterexample (`args`, `orig_trapped`, `cand_trapped`, `orig_val`, `cand_val`).
+    Zero extra overhead on `unsat`.
+    """
     if z3 is None:
-        return "no_z3"
+        return "no_z3", None
     s = z3.Solver()
     s.set("timeout", timeout_ms)
     try:
         s.from_string(smt2)
         res = s.check()
         if res == z3.unsat:
-            return "unsat"
-        if res == z3.sat:
-            return "sat"
-        return "unknown"
+            return "unsat", None
+        if res != z3.sat:
+            return "unknown", None
+
+        m = s.model()
+        args: Dict[str, Any] = {}
+        for decl in m.decls():
+            name = decl.name()
+            if name.startswith("arg_") and decl.arity() == 0:
+                args[name] = _z3_val_to_py(m[decl])
+
+        # Evaluate named __orig_trapped / __cand_trapped / __orig_val / __cand_val if present
+        ce: Dict[str, Any] = {"args": args}
+        for sym_name, out_key in (
+            ("__orig_trapped", "orig_trapped"),
+            ("__cand_trapped", "cand_trapped"),
+            ("__orig_val", "orig_val"),
+            ("__cand_val", "cand_val"),
+        ):
+            for decl in m.decls():
+                if decl.name() == sym_name and decl.arity() == 0:
+                    ce[out_key] = _z3_val_to_py(m[decl])
+                    break
+        return "sat", ce
     except Exception as e:
-        return f"error:{e}"
+        return f"error:{e}", None
+
+
+def check_smt2_z3(smt2: str, timeout_ms: int = 1000) -> str:
+    """Solve an emitted 64-bit `QF_BV`/`QF_UFBV` SMT-LIB2 equivalence query in-process with Z3."""
+    status, _ = check_smt2_z3_with_ce(smt2, timeout_ms=timeout_ms)
+    return status
