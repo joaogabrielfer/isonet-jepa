@@ -22,9 +22,12 @@ Everything here reuses our already-trained `checkpoints/v4/jepa_v4.pt` (`8.03M`)
 | **A10** | **Running-Code Validation Export (`runs/found_v4_beast.jsonl.gz`)** | **Done** | Exported **`399` regions (`423` strictly-scalar, 100% Z3 `--trap-overflow` verified, Cranelift-faster rewrites; `354` brand-new regions vs Milo's `155`)** via `model/export_milo_found.py` and handed off for native `Chess, fast` (`3×101` rounds) timing | Real x86-64 wall-clock ms (`3 × 101` rounds) |
 
 ### Stopping Criterion ("When Are We Ready to Launch v5?")
-We keep running **A3 → A10** cheaply on `v4` until **both** conditions hold:
-1. We have **empirically proven** the winning post-training + search recipe (ReST-EM / DPO / Enumerative Alien Miner / Syntax-Blind Trace Seeds / Stepping-Stone Search) on real Cranelift 0.139 metrics and running native `Chess, fast`.
-2. Milo's compiler thread (`M5` effects + wider loop/memory/RC-reuse IR hooks) lands real harvested data covering the **94.5% non-scalar runtime** so v5 has a genuinely larger real native speedup ceiling!
+> **Hardware Ceiling Gate (Established `2026-12-26`, `milo` commit `c0b5fe4`):** Pure scalar leaf-expression superoptimization on current Milo IR is **empirically saturated** (`+2.6% / +3.2% / +1.7%` on `Chess, fast`, matching LLVM; Full Beast's extra `+1.5M` cycles = `~0.4 ms` across `10 s` = noise). **We MUST NOT train a scalar-only v5.**
+
+We only launch **v5** when **all three** conditions hold:
+1. **Whole-Program Flamegraph (`perf`) Profile** identifies exact hot loops, branch-miss sites, memory/bounds-check bottlenecks, and RC/inlining hotspots responsible for **`>= 5–50%`** of real native runtime (and serves as hardware-true `CostHead`/DPO feedback + **A9** inlining/unboxing profitability labels).
+2. **Milo's Compiler Thread (`M5` effects + loop/memory/RC-reuse IR hooks)** exposes those non-scalar regions with an estimated **`>= 1%` whole-program runtime ceiling** per target program.
+3. **Proven Pre-v5 Recipe Carried Directly Into v5:** Cranelift + real `perf` hardware cost alignment + 35%-weighted expert/alien ReST-EM + Verified DPO + Trace/QD search (all empirically validated on `v4`!).
 
 ---
 

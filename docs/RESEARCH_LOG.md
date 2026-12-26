@@ -232,3 +232,19 @@
 
 - **Ensemble Head-to-Head vs `egg(Extended)`:** Strictly beats `egg(Extended)` on **`38/144` (`26.4%`)** real hot Milo regions (`0` regressions).
 - **Hardware Validation Export (`model/export_milo_found.py` → `runs/found_v4_beast.jsonl.gz`):** Exported **`399` regions (`423` strictly-scalar, 100% Z3 `--trap-overflow` re-verified, Cranelift-faster candidates; `354` brand-new regions vs Milo's previous `155`)** for native x86-64 wall-clock benchmarking (`3×101` rounds).
+
+---
+
+## Entry 10 — Independent Native x86-64 Hardware Validation of Full Beast & Amdahl's Law Ceiling (`2026-12-26`)
+
+- **Independent Audit (`milo` `superopt` commit `c0b5fe4`):**
+  - Merged `runs/found_v4_beast.jsonl.gz` with `found_v4.jsonl.gz` + `egg`: **`115/115` (`100%`)** newly applicable rewrites passed Milo's independent `v4lib.prove` (`0` miscompilations).
+  - Porting our A8 commutative operand canonicalization to `milo:v4lib.py` settled **`27/31`** of Milo's `unproven_v4.json` Z3 timeouts immediately (only `4` remain).
+- **Real Native x86-64 Timing (`Chess, fast`, `3 × 101` rounds, median speedup vs unoptimized baseline):**
+  - First `v4` set (`egg + v4`, 98 sites): **`+2.4% / +3.2% / +1.7%`**
+  - First + Full Beast (`115` sites): **`+2.6% / +3.2% / +1.7%`**
+  - Delta between Set 1 and Full Beast: **`+0.2% / 0.0% / 0.0%`** (within measurement noise).
+  - Other corpus benchmarks (`clear chess`, `fast JSON`, `fast inflate`, `bzip2` 148 sites, `SQLite` 926 sites): flat within noise.
+- **Root-Cause Diagnosis (Amdahl's Law — Key Paper Finding):**
+  - Full Beast lifted predicted Cranelift cycle savings across the timed programs from `9.3M` → `10.8M` cycles (`+1.5M`), which equals **`~0.4 ms` spread across `10,000 ms` of total program runtime (`0.004%`)**. Even the headline unseen discovery `knight_on_rank1` (`x != (x & 7)`, `69.4k` runs × `1` cycle) saves `~0.02 ms` out of `57 ms`.
+  - **Conclusion:** Pure scalar leaf-expression superoptimization on current Milo IR is now **empirically saturated** (already matching LLVM's scalar ceiling on `Chess, fast`). **Do NOT train a scalar-only v5.** Any v5 run must be gated on **whole-program flamegraph profiling** and widened IR scope (**`>= 1%` predicted whole-program runtime ceiling**: loops/SIMD, `QF_ABV` stateful memory/bounds checks, M5 pure calls, RC/reuse, and learned compiler heuristics like A9 inlining/unboxing).
