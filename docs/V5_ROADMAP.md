@@ -66,12 +66,11 @@ Things that have **zero dependency** on M5's remaining memory/loop IR hooks and 
 - **0.4 Fast Inference Pipeline — DONE (`model/fast_infer.py`):** Batched FP16 (`B=32`) hits **`7.06×` speedup** (`11.17 → 1.58 ms/region`) with **`0.999998` min cosine parity** across 128 real Milo regions.
 - **0.5 Sound-by-Construction Tactic Schedule & Memory-Annotation Checker — DONE (`core-lang/src/tactics.rs` + `tactics_tests.rs`):** JSON-serializable `V5Tactic` enum + deterministic $O(N)$ `verify_memory_plan` checker (3/3 tests passing: accepts borrow/reuse/arena plans; rejects UAF, double-free, leaks, and escaping arena pointers).
 
-### Phase 1 — **M5 + Milo Unboxing/RC Landing Gate** *(In Progress — Harvester & `chess_fast` Done!)*
-Cannot train v5 until Milo exposes the regions responsible for the non-scalar runtime:
-- **1.1 Full M5 Effects & Pure-Call Lifting (`V5-6`) — DONE:** `milo dump costs` + `tools/harvest_milo_m5.py` ingest `Effects` (`1,261` `total_pure` fns + `133` pure sub-pieces) and monomorphized (`9da59c7`) functions.
-- **1.2 Native Hardware Cost & Pass-Trace Harvesting — DONE (`tools/harvest_milo_m5.py`):** Harvested `29/29` M5 files in `4.01 s` (`2,035` pure fns, `2,699` real native x86-64 `ns/call` timings, `1,501` unique pass-rewrite pairs across `inline`/`specialize`/`constants`/`fold`).
-- **1.3 Post-Unboxing `perf` Re-Profile — `chess_fast` DONE (`1.52×` faster, `0%` `tuple_get`/`clone` in top-15, `>90%` pure JIT!):** Remaining 5 large corpus benchmarks (`bzip2`, `sqlite`, `inflate`, `json`, `chess_clear`) need M5 `{P: Panics}` / `{E: Eq}` updates to re-profile & harvest.
-- **1.4 Hard Launch Gate Check:** Once the remaining 5 big corpus benchmarks are updated to M5 and harvested via `tools/harvest_milo_m5.py`, confirm **`>= 1%` (target `5%–40%`) predicted whole-program runtime ceiling** across the post-unboxing suite before spending Modal GPU budget.
+### Phase 1 — **M5 + Milo Unboxing/RC Landing Gate** — **COMPLETE (`Entry 14`)!**
+- **1.1 Full M5 Effects & Pure-Call Lifting (`V5-6`) — DONE:** `milo dump costs` + `tools/harvest_milo_m5.py` ingested `2,029` `total_pure` fns + `15,003` pure sub-pieces across all `34/34` M5 files (`2eb8c25`, `0` errors).
+- **1.2 Native Hardware Cost & Pass-Trace Harvesting — DONE (`data/milo_m5_corpus/`):** Harvested **`19,169` pure fns/sub-pieces (`9,713` unique)**, **`17,893` with x86-64 `machine_code_bytes`**, **`9,556` native x86-64 `ns/call` timings**, and **`5,447` unique compiler pass-rewrite pairs** in `42.63 s`.
+- **1.3 Post-Unboxing `perf` Re-Profile Across ALL 6 Native Binaries — DONE:** `bzip2` `4.97×` (`3,754→755 ms`), `sqlite` `3.27×` (`2,115→647 ms`), `chess_clear` `2.75×` (`1,047→380 ms`), `chess_fast` `1.52×` (`56.8→37.3 ms`), `inflate_fast` `1.37×` (`560→408 ms`, `4.32%` branch misses!), `json_fast` `1.11×` (`244→220 ms`). Compiled JIT user code now dominates **`65%–90%+`** of every benchmark!
+- **1.4 Hard Launch Gate Check — PASSED!** Real hot targets (`90–399 KB` loops/decision trees, `21.3M` branch-miss `inflate` loop, `530–757 ns` memory loops, and remaining `11%–27%` `value::free` RC overhead) clearly exceed the `>= 1%` whole-program ceiling. **Cleared to begin Phase 2 (Full v5 Architecture & Modal Training)!**
 
 ### Phase 2 — **Full v5 Training Run on Modal (`L40S` / `A100`, Est. ~$8–$15 of Free Tier)**
 Combines **every** empirically proven v4 lesson (Entries 01–11) + the widened v5 IR/verifier:

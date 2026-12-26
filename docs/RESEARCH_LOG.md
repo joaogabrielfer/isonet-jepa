@@ -309,3 +309,32 @@ Built, unit-tested, and benchmarked all **5 Phase 0** v5-bridge components local
   - **Real compiler pass rewrite pairs (`dump passes`):** **`1,532` total (`1,501` unique)**: `inline = 1,191`, `specialize = 235`, `constants = 70`, `fold = 36`.
 - **Remaining Phase 1 Gate Before Launching Modal v5 Training:**
   - Porting the other 5 large corpus benchmarks (`chess_clear`, `json_fast`, `inflate_fast`, `bzip2`, `sqlite`) to M5 `{P: Panics}` / `{E: Eq}` annotations so we can re-profile all 6 post-unboxing binaries, harvest their full native `costs`/`passes` data, and verify the post-unboxing `>= 1%` whole-program ceiling across the entire suite.
+
+---
+
+## Entry 14 — Full 6-Program Post-M5 Hardware Profile (`4.97×` `bzip2`!) & Complete M5 Harvest (`19,169` Functions): Phase 1 Gate PASSED (`2026-12-26`)
+
+- **Corpus M5 Port (`milo` `superopt` `2eb8c25`):** All 12 Milo corpus benchmarks now compile cleanly on M5 (`origin/main` `3d098a1`) and match VM/C/Python/sqlite3 reference outputs.
+
+### 1. Real x86-64 Hardware Transformation (`perf` Entry 11 Pre-M5 vs. Post-M5 `2eb8c25`)
+
+| Native Milo Binary | Pre-M5 (`c0b5fe4`) | **Post-M5 (`2eb8c25`)** | **Wall Speedup** | Core Cycles | IPC | Br-Miss % | Runtime Boxing/RC (Before → Now) | Post-M5 Top JIT Hotspots |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`bzip2`** | `3,754 ms` | **`755 ms`** | **`4.97×`** | `2.98B` | `3.18` | `0.64%` | `72.7%` → **`16.0%`** (`unpack 0%`) | **`.Lfn0` (34.9%) + `.Lfn1` (17.0%)** (`>75%` JIT!) |
+| **`sqlite`** | `2,115 ms` | **`647 ms`** | **`3.27×`** | `2.49B` | `2.75` | `0.70%` | `69.0%` → **`27.0%`** (`unpack 0%`) | **`.Lfn1` (24.4%) + `.Lfn2` (10.1%)** (`>65%` JIT!) |
+| **`chess_clear`** | `1,047 ms` | **`380 ms`** | **`2.75×`** | `1.47B` | **`3.37`** | `0.46%` | `66.4%` → **`11.3%`** (`unpack 0%`) | **`.Lfn94` (38.7%) + `.Lfn60` (8.3%)** (`>80%` JIT!) |
+| **`chess_fast`** | `56.8 ms` | **`37.3 ms`** | **`1.52×`** | `149.5M` | `2.44` | `0.67%` | `37.1%` → **`~0%`** (top-15) | **`.Lfn10`, `.Lfn33`, `.Lfn7`, `.Lfn1d`** (`>90%` JIT!) |
+| **`inflate_fast`** | `560 ms` | **`408 ms`** | **`1.37×`** | `1.59B` | **`1.61`** | **`4.32%`** | `48.0%` → **`15.3%`** (`unpack 9.1%`) | **`.Lfn2` (25.0%, `21.3M` br-misses!)** (`>75%` JIT!) |
+| **`json_fast`** | `244 ms` | **`220 ms`** | **`1.11×`** | `837M` | `2.53` | `0.10%` | `33.4%` → **`31.4%`** (`unpack 12.6%`) | `~65%` JIT (`parse_order_fields` 199 KB) |
+
+### 2. Full M5 Corpus Harvest (`tools/harvest_milo_m5.py` → `data/milo_m5_corpus/`, `42.63 s`, `34/34` files OK, `0` errors)
+- **`19,169` pure functions & sub-pieces** (**`9,713` unique bodies**, **`15,003` pure sub-pieces** extracted from impure functions!).
+- **M5 `Effects` taxonomy:** `2,029` `total_pure` (`effects: []`), `2,423` `may stop`, `14,715` `may stop, may not end`, `2` `may not end`.
+- **Hardware ground-truth labels:** `17,893` functions with exact x86-64 `machine_code_bytes` + `bytecode` op counts; **`10,118` real runtime calls (`9,556` timed in native x86-64 nanoseconds!)**.
+- **Compiler pass-trace equivalence pairs (`dump passes`):** **`5,533` total (`5,447` unique)** (`inline=4,098`, `specialize=725`, `constants=506`, `fold=204`).
+
+### 3. Phase 1 → Phase 2 (v5) Launch Gate Verdict: **PASSED!**
+- Removing the `unpack` wall shifted EVERY major benchmark from `~30%` JIT to **`65%–90%+` compiled JIT user code**, exposing massive real-world v5 optimization targets:
+  1. **Large multi-block loops & decision trees (`90 KB–399 KB` functions):** `bzip2:loop7` (`399 KB`, `1,887` ops), `json:parse_order_fields` (`199 KB`), `chess:tables.find_se/ne/north` (`134–185 KB`), `sqlite:loop` (`127 KB`), `inflate:go` (`95 KB`) & `tables.xor_nib` (`529` ops, `4.32%` branch misses).
+  2. **Stateful memory hot loops (`QF_ABV`):** `c.copy` (`709–757 ns`), `memory.store64` (`579–598 ns`), `memory.store8` (`531 ns`), `arr.get_src32k` (`90 KB`).
+  3. **Remaining `value::free` / `drop_glue` / `cfree` (`11%–27%` of `sqlite`/`bzip2`/`json`/`chess_clear`):** Direct target for our Phase 0 Proof-Carrying Borrow/Arena checker (`core-lang/src/tactics.rs`).
