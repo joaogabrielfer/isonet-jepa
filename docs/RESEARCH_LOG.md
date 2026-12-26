@@ -248,3 +248,23 @@
 - **Root-Cause Diagnosis (Amdahl's Law — Key Paper Finding):**
   - Full Beast lifted predicted Cranelift cycle savings across the timed programs from `9.3M` → `10.8M` cycles (`+1.5M`), which equals **`~0.4 ms` spread across `10,000 ms` of total program runtime (`0.004%`)**. Even the headline unseen discovery `knight_on_rank1` (`x != (x & 7)`, `69.4k` runs × `1` cycle) saves `~0.02 ms` out of `57 ms`.
   - **Conclusion:** Pure scalar leaf-expression superoptimization on current Milo IR is now **empirically saturated** (already matching LLVM's scalar ceiling on `Chess, fast`). **Do NOT train a scalar-only v5.** Any v5 run must be gated on **whole-program flamegraph profiling** and widened IR scope (**`>= 1%` predicted whole-program runtime ceiling**: loops/SIMD, `QF_ABV` stateful memory/bounds checks, M5 pure calls, RC/reuse, and learned compiler heuristics like A9 inlining/unboxing).
+
+---
+
+## Entry 11 — Silicon Hardware Profiling (`perf`) Across 6 Native Milo Binaries: Where the 97% Actually Goes (`2026-12-26`)
+
+- **Setup:** Installed Linux `perf` (`perf-7.4-1`, `kernel.perf_event_paranoid = 1`), built 6 native Milo binaries from `milo` (`superopt` `c0b5fe4`) into `runs/profiles/bins/`, and profiled each with `perf stat` (`cycles`, `instructions`, `branches`, `branch-misses`, `LLC-load-misses`) + `perf record -g --call-graph dwarf` (`tools/profile_milo.py`).
+
+| Milo Native Binary | Wall ms | Core Cycles | IPC | Branch Miss % | `unpack` / `tuple_get` | `Value::clone` + `free` / `drop` + `malloc`/`cfree` | Total Runtime Boxing/RC Overhead |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`chess_fast`** | 76 ms | 229M | 2.73 | 0.53% | **20.4%** (`tuple_get`/`as_tuple`) | **16.7%+** (`Value::clone`) | **~37.1%** *(~60% real JIT user code!)* |
+| **`chess_clear`** | 1,047 ms | 4.07B | 2.56 | 0.53% | **49.5%** (`unpack`) | **16.9%** (`clone`+`free`+`drop`) | **~66.4%** |
+| **`json_fast`** | 244 ms | 887M | 2.49 | 0.11% | **16.5%** (`unpack`) | **16.9%** (`free`+`drop`+`cells`+`cfree`) | **~33.4%** |
+| **`inflate_fast`** | 560 ms | 2.25B | **1.92** | **2.93%** *(25.8M misses!)* | **34.5%** (`unpack`) | **13.5%** (`clone`+`free`+`drop`+`cells`) | **~48.0%** *(+ heavy branch misses in `.Lfn2`)* |
+| **`bzip2`** | 3,754 ms | 14.95B | 2.41 | 0.32% | **36.4%** (`unpack`) | **36.3%** (`free`+`clone`+`drop`+`cells`+`cfree`) | **~72.7%** |
+| **`sqlite`** | 2,115 ms | 8.42B | 2.32 | 0.50% | **35.0%** (`unpack`) | **34.0%** (`free`+`clone`+`drop`+`cells`+`cfree`) | **~69.0%** |
+
+- **Three Ground-Truth Architectural Conclusions for v5 & Milo Co-Design:**
+  1. **Explains Entry 10's Amdahl's Law result completely:** `chess_fast` was the ONLY benchmark where compiled JIT user code exceeded 50% (and had 0% `unpack`), which is why scalar superopt delivered `+2.6%–3.2%` there while `bzip2`/`sqlite`/`chess_clear` were flat (66%–73% of their cycles never even leave the boxing/RC runtime!).
+  2. **The #1 Real-World Target (37%–73% of ALL runtime):** Unboxing / ADT & Tuple Deforestation (`unpack`, `tuple_get`, `make_other`) + RC/Linearity elimination (`Value::clone`, `value::free`, `drop_glue`). Modeling unboxing/RC cost in **A9** and **v5** attacks a **10×–20× larger wall-clock pie** than scalar arithmetic!
+  3. **Targeted Branchless Loop Win (`inflate_fast`):** `inflate_fast` is the sole branch-misprediction outlier (**`2.93%` miss rate, `25.8M` misses, `1.92` IPC** — 5× higher than every other benchmark, concentrated in `.Lfn2`), making branchless loop/bitstream superoptimization a high-value `v5` target once loop IR lands.
