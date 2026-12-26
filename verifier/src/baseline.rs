@@ -22,6 +22,47 @@ pub struct BaselineResult {
     pub proposals_evaluated: usize,
 }
 
+/// Extract top-K diverse e-graph expressions (`Omelette` / ML-guided e-graph bridge)
+/// so the JEPA `CostHead` + `EquivEnergyHead` + `DiscreteASTFlow` can re-rank & seed
+/// neural jumps from multiple structurally distinct e-graph basins in < 1 ms.
+pub fn egg_extract_candidates(
+    orig: &Expr,
+    rule_set: RuleSet,
+    max_tokens: usize,
+    k: usize,
+) -> Option<Vec<Vec<u8>>> {
+    let ty = check_closed(orig).ok()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    if let Ok(orig_toks) = core_lang::tokenize_ids(orig, &[]) {
+        seen.insert(orig_toks.clone());
+        out.push(orig_toks);
+    }
+    let mut rng = StdRng::seed_from_u64(0x0E1E_77E1);
+    let rounds = k.clamp(1, 12);
+    for _ in 0..rounds {
+        let res = saturate_and_sample(orig, &ty, rule_set, max_tokens, &mut rng);
+        for cand in [
+            Some(res.best_expr),
+            res.sampled_equiv,
+            res.sampled_equiv2,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Ok(toks) = core_lang::tokenize_ids(&cand, &[]) {
+                if toks.len() <= max_tokens && seen.insert(toks.clone()) {
+                    out.push(toks);
+                    if out.len() >= k {
+                        return Some(out);
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 fn is_strictly_better(
     cand_steps: usize,
     cand_peak: usize,

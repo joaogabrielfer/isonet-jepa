@@ -172,6 +172,18 @@ def run_epoch(
                     sc_loss = model.encoder.last_shortcut_loss
                     loss = loss + 0.15 * sc_loss
                     metrics["l_shortcut"] = sc_loss.item()
+                if model.trace_encoder is not None:
+                    # AC-JEPA cross-modal behavioral grounding: anchor both z_a and z_best
+                    # to the permutation-invariant execution trace fingerprint z_trace!
+                    z_in_pair = torch.stack(z_in.split(B, dim=0), dim=1)    # [B, 2, D]
+                    z_out_pair = torch.stack(z_out.split(B, dim=0), dim=1)  # [B, 2, D]
+                    z_trace = model.trace_encoder(z_in_pair, z_out_pair)
+                    l_ac = 0.5 * (
+                        model.trace_encoder.cross_modal_loss(z_a, z_trace)
+                        + model.trace_encoder.cross_modal_loss(z_best, z_trace)
+                    )
+                    loss = loss + 0.25 * l_ac
+                    metrics["l_ac_trace"] = float(l_ac.item())
 
             if training:
                 loss.backward()
@@ -218,6 +230,9 @@ def main() -> None:
     parser.add_argument("--halt-eps", type=float, default=0.08)
     parser.add_argument("--pred-loops", type=int, default=2)
     parser.add_argument("--tree-pos", action="store_true", default=False)
+    parser.add_argument("--ac-jepa", action="store_true", default=False)
+    parser.add_argument("--hier-pool", action="store_true", default=False)
+    parser.add_argument("--vocab-version", type=int, default=4)
     parser.add_argument("--anneal-weights", action="store_true", default=False)
     parser.add_argument("--max-ast-len", type=int, default=84)
     parser.add_argument("--seed", type=int, default=42)
@@ -236,18 +251,19 @@ def main() -> None:
         split="train",
         max_ast_len=args.max_ast_len,
         limit=args.limit,
-        precompute_tree_pos=args.tree_pos,
+        precompute_tree_pos=(args.tree_pos or args.hier_pool),
     )
     val_ds = ASTJepaDataset(
         args.data,
         split="val",
         max_ast_len=args.max_ast_len,
         limit=min(args.val_limit, args.limit) if args.limit else args.val_limit,
-        precompute_tree_pos=args.tree_pos,
+        precompute_tree_pos=(args.tree_pos or args.hier_pool),
     )
     print(
-        f"[train_jepa_v3] train={len(train_ds):,}, val={len(val_ds):,} "
-        f"(has_equiv2={train_ds.has_equiv2}, tree_pos={args.tree_pos})",
+        f"[train_jepa] train={len(train_ds):,}, val={len(val_ds):,} "
+        f"(v{args.vocab_version}, has_equiv2={train_ds.has_equiv2}, tree_pos={args.tree_pos}, "
+        f"ac_jepa={args.ac_jepa}, hier_pool={args.hier_pool})",
         flush=True,
     )
 
@@ -263,6 +279,9 @@ def main() -> None:
         halt_eps=args.halt_eps,
         pred_loops=args.pred_loops,
         tree_pos=args.tree_pos,
+        vocab_version=args.vocab_version,
+        ac_jepa_trace=args.ac_jepa,
+        hier_pool=args.hier_pool,
         max_seq_len=max(144, args.max_ast_len + 8),
     )
     model = ASTJepaBackbone(cfg).to(device)

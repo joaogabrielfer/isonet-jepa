@@ -45,6 +45,8 @@ class ModelConfig:
     max_seq_len: int = 144      # supports OOD depth 6-9 ASTs up to 136+ tokens
     tree_pos: bool = False      # v4: add exact AST (depth, child_slot) structural embeddings
     vocab_version: int = 3      # 3 = v3 IDs 0..=107 only; 4 = full v4 IDs 0..=127 (Div/Rem/Ne/Abs + 16 Milo consts)
+    ac_jepa_trace: bool = False # v4 frontier: AC-JEPA cross-modal execution-trace behavioral grounding
+    hier_pool: bool = False     # v4 frontier: H-JEPA macro (shallow spine) + micro (deep subtree) pooling
 
     pred_loops: int = 2
 
@@ -254,18 +256,56 @@ class ASTEncoder(nn.Module):
             nn.GELU(),
             nn.Linear(cfg.d_model, cfg.d_model),
         )
+        if cfg.hier_pool:
+            # H-JEPA: separate shallow control/ADT spine (depth <= 3) vs deep leaf/arithmetic subtrees (depth > 3)
+            self.macro_pool_attn = nn.Linear(cfg.d_model, 1)
+            self.micro_pool_attn = nn.Linear(cfg.d_model, 1)
+            self.hier_proj = nn.Sequential(
+                nn.Linear(cfg.d_model * 2, cfg.d_model),
+                nn.GELU(),
+                nn.Linear(cfg.d_model, cfg.d_model),
+            )
+            self.hier_gate = nn.Parameter(torch.full((cfg.d_model,), -2.0))
         self.last_loops_run: int = cfg.enc_loops
         self.last_delta_rms: float = 0.0
         self.last_delta_sq: Optional[torch.Tensor] = None
         self.last_shortcut_loss: Optional[torch.Tensor] = None
 
-    def _pool(self, x: torch.Tensor, pad_mask: torch.Tensor) -> torch.Tensor:
+    def _pool(
+        self,
+        x: torch.Tensor,
+        pad_mask: torch.Tensor,
+        tree_depths: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
         h = self.norm(x)
         cls_h = h[:, 0, :]
         scores = self.pool_attn(h).squeeze(-1).masked_fill(pad_mask, -1e4)
         weights = F.softmax(scores, dim=-1).unsqueeze(-1)
         attn_h = (h * weights).sum(dim=1)
-        return self.proj(torch.cat([cls_h, attn_h], dim=-1))
+        out = self.proj(torch.cat([cls_h, attn_h], dim=-1))
+        if self.cfg.hier_pool:
+            if tree_depths is not None:
+                shallow_mask = pad_mask | (tree_depths > 3)
+                deep_mask = pad_mask | (tree_depths <= 3)
+                shallow_empty = shallow_mask.all(dim=-1, keepdim=True)
+                deep_empty = deep_mask.all(dim=-1, keepdim=True)
+                shallow_mask = torch.where(shallow_empty, pad_mask, shallow_mask)
+                deep_mask = torch.where(deep_empty, pad_mask, deep_mask)
+            else:
+                shallow_mask = pad_mask
+                deep_mask = pad_mask
+            w_macro = F.softmax(
+                self.macro_pool_attn(h).squeeze(-1).masked_fill(shallow_mask, -1e4), dim=-1
+            ).unsqueeze(-1)
+            w_micro = F.softmax(
+                self.micro_pool_attn(h).squeeze(-1).masked_fill(deep_mask, -1e4), dim=-1
+            ).unsqueeze(-1)
+            macro_h = (h * w_macro).sum(dim=1)
+            micro_h = (h * w_micro).sum(dim=1)
+            out = out + torch.sigmoid(self.hier_gate) * self.hier_proj(
+                torch.cat([macro_h, micro_h], dim=-1)
+            )
+        return out
 
     def _run_one_loop(
         self,
@@ -309,7 +349,7 @@ class ASTEncoder(nn.Module):
         B, L = tokens.shape
         pos = torch.arange(L, device=tokens.device).clamp(max=self.cfg.max_seq_len - 1).unsqueeze(0)
         emb = self.tok_emb(tokens) + self.pos_emb(pos)
-        if self.cfg.tree_pos:
+        if self.cfg.tree_pos or self.cfg.hier_pool:
             if tree_depths is None or tree_slots is None:
                 tok_lists = tokens.detach().cpu().tolist()
                 d_rows, s_rows = [], []
@@ -319,9 +359,10 @@ class ASTEncoder(nn.Module):
                     s_rows.append(s)
                 tree_depths = torch.tensor(d_rows, dtype=torch.long, device=tokens.device)
                 tree_slots = torch.tensor(s_rows, dtype=torch.long, device=tokens.device)
-            emb = emb + self.depth_emb(tree_depths.clamp(0, MAX_TREE_DEPTH)) + self.slot_emb(
-                tree_slots.clamp(0, MAX_CHILD_SLOT)
-            )
+            if self.cfg.tree_pos:
+                emb = emb + self.depth_emb(tree_depths.clamp(0, MAX_TREE_DEPTH)) + self.slot_emb(
+                    tree_slots.clamp(0, MAX_CHILD_SLOT)
+                )
         x0 = self.emb_drop(emb)
 
         pad_mask = tokens == ID_PAD
@@ -356,9 +397,9 @@ class ASTEncoder(nn.Module):
             self.last_delta_sq = (diff * diff).sum() / denom
             self.last_delta_rms = float(torch.sqrt(self.last_delta_sq.detach() + 1e-8).item())
             self.last_loops_run = T
-            z_out = self._pool(x, pad_mask)
+            z_out = self._pool(x, pad_mask, tree_depths)
             if x_mid is not None:
-                z_mid = self._pool(x_mid, pad_mask)
+                z_mid = self._pool(x_mid, pad_mask, tree_depths)
                 self.last_shortcut_loss = F.mse_loss(z_mid.float(), z_out.detach().float())
             return z_out
         else:
@@ -397,7 +438,7 @@ class ASTEncoder(nn.Module):
                     x = self._run_one_loop(x, x0, attn_mask, first=(t == 0))
                 self.last_loops_run = loops
 
-        return self._pool(x, pad_mask)
+        return self._pool(x, pad_mask, tree_depths)
 
 
 class JEPAPredictor(nn.Module):
@@ -489,8 +530,46 @@ class OutputValueEncoder(nn.Module):
         return self.net(torch.cat([kind_oh, f_lo, f_hi], dim=-1))
 
 
+class TraceSignatureEncoder(nn.Module):
+    """AC-JEPA (2025-2026) Cross-Modal Execution-Trace Behavioral Grounding Encoder.
+
+    Encodes a permutation-invariant set of `K` `(input_i, output_i)` execution pairs into
+    a shared behavioral fingerprint `z_trace ∈ R^{d_model}` aligned via symmetric InfoNCE
+    against the symbolic AST latent `z_ast`.
+    """
+
+    def __init__(self, d_model: int = 384):
+        super().__init__()
+        self.pair_mlp = nn.Sequential(
+            nn.Linear(d_model * 2, d_model),
+            nn.GELU(),
+            nn.LayerNorm(d_model),
+            nn.Linear(d_model, d_model),
+        )
+        self.set_attn = nn.Linear(d_model, 1)
+        self.out_proj = nn.Sequential(
+            nn.LayerNorm(d_model),
+            nn.Linear(d_model, d_model),
+        )
+        self.log_scale = nn.Parameter(torch.tensor(math.log(10.0)))
+
+    def forward(self, z_in: torch.Tensor, z_out: torch.Tensor) -> torch.Tensor:
+        pair_h = self.pair_mlp(torch.cat([z_in, z_out], dim=-1))
+        w = F.softmax(self.set_attn(pair_h), dim=1)
+        pooled = (pair_h * w).sum(dim=1)
+        return self.out_proj(pooled)
+
+    def cross_modal_loss(self, z_ast: torch.Tensor, z_trace: torch.Tensor) -> torch.Tensor:
+        za = F.normalize(z_ast.float(), dim=-1)
+        zt = F.normalize(z_trace.float(), dim=-1)
+        scale = self.log_scale.exp().clamp(1.0, 30.0)
+        logits = scale * (za @ zt.t())
+        labels = torch.arange(logits.shape[0], device=logits.device)
+        return 0.5 * (F.cross_entropy(logits, labels) + F.cross_entropy(logits.t(), labels))
+
+
 class ASTJepaBackbone(nn.Module):
-    """Full Milo-Core v3 LeJEPA backbone (Autonomous Dynamic Looped E_theta + P_phi + E_out)."""
+    """Full Milo-Core v3/v4 LeJEPA backbone (Autonomous Dynamic Looped E_theta + P_phi + E_out + AC-JEPA)."""
 
     def __init__(self, cfg: ModelConfig):
         super().__init__()
@@ -500,6 +579,7 @@ class ASTJepaBackbone(nn.Module):
             cfg.d_model, hidden=cfg.d_model * 2, pred_loops=cfg.pred_loops
         )
         self.out_encoder = OutputValueEncoder(cfg.d_model)
+        self.trace_encoder = TraceSignatureEncoder(cfg.d_model) if cfg.ac_jepa_trace else None
 
     def encode(
         self,

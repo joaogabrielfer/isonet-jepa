@@ -44,8 +44,9 @@ image = (
     memory=32768,
 )
 def train_jepa_remote(
-    remote_dataset: str = "/vol/data/dataset_v3_2m.parquet",
-    epochs: int = 4,
+    remote_dataset: str = "/vol/data/dataset_v4.parquet",
+    version: str = "v4",
+    epochs: int = 5,
     batch_size: int = 512,
     lr: float = 3.5e-4,
     d_model: int = 384,
@@ -53,6 +54,8 @@ def train_jepa_remote(
     enc_min_loops: int = 3,
     enc_max_loops: int = 6,
     enc_bptt_loops: int = 6,
+    max_ast_len: int = 120,
+    enable_v4_frontier: bool = True,
 ) -> dict:
     import torch
 
@@ -60,12 +63,12 @@ def train_jepa_remote(
     print(
         f"[modal-stage1] GPU={torch.cuda.get_device_name(0)} "
         f"VRAM={torch.cuda.get_device_properties(0).total_memory / 1e9:.1f}GB "
-        f"dataset={remote_dataset}",
+        f"version={version} dataset={remote_dataset}",
         flush=True,
     )
-    ckpt_dir = Path("/vol/checkpoints/v3")
+    ckpt_dir = Path(f"/vol/checkpoints/{version}")
     ckpt_dir.mkdir(parents=True, exist_ok=True)
-    jepa_out = str(ckpt_dir / "jepa_v3.pt")
+    jepa_out = str(ckpt_dir / f"jepa_{version}.pt")
 
     t0 = time.time()
     cmd = [
@@ -85,9 +88,11 @@ def train_jepa_remote(
         "--curriculum-fixed-epochs", "1",
         "--halt-eps", "0.08",
         "--pred-loops", "2",
-        "--max-ast-len", "84",
+        "--max-ast-len", str(max_ast_len),
         "--val-limit", "12000",
     ]
+    if enable_v4_frontier:
+        cmd += ["--vocab-version", "4", "--tree-pos", "--ac-jepa", "--hier-pool", "--anneal-weights"]
     subprocess.run(cmd, check=True)
     vol.commit()
     secs = time.time() - t0
@@ -99,31 +104,36 @@ def train_jepa_remote(
     image=image,
     gpu="L40S",
     volumes={"/vol": vol},
-    timeout=2400,  # 40 min hard cap (~$1.30 max)
+    timeout=2700,  # 45 min hard cap (~$1.45 max)
     cpu=8,
     memory=32768,
 )
-def train_decoder_remote(
-    remote_dataset: str = "/vol/data/dataset_v3_2m.parquet",
+def train_decoder_and_aux_remote(
+    remote_dataset: str = "/vol/data/dataset_v4.parquet",
+    version: str = "v4",
     epochs: int = 4,
+    aux_epochs: int = 3,
     batch_size: int = 512,
     lr: float = 1.6e-3,
     dec_d_model: int = 256,
     dec_layers: int = 2,
     dec_ff: int = 768,
     enc_loops: int = 4,
+    max_ast_len: int = 120,
+    train_discrete_flow: bool = True,
 ) -> dict:
     import torch
 
     os.chdir("/workspace")
     print(
         f"[modal-stage2] GPU={torch.cuda.get_device_name(0)} "
-        f"dataset={remote_dataset}",
+        f"version={version} dataset={remote_dataset}",
         flush=True,
     )
-    ckpt_dir = Path("/vol/checkpoints/v3")
-    jepa_out = str(ckpt_dir / "jepa_v3.pt")
-    dec_out = str(ckpt_dir / "decoder_v3.pt")
+    ckpt_dir = Path(f"/vol/checkpoints/{version}")
+    jepa_out = str(ckpt_dir / f"jepa_{version}.pt")
+    dec_out = str(ckpt_dir / f"decoder_{version}.pt")
+    aux_out = str(ckpt_dir / f"aux_heads_{version}.pt")
 
     t0 = time.time()
     cmd = [
@@ -138,23 +148,44 @@ def train_decoder_remote(
         "--dec-layers", str(dec_layers),
         "--dec-ff", str(dec_ff),
         "--enc-loops", str(enc_loops),
-        "--max-ast-len", "84",
+        "--max-ast-len", str(max_ast_len),
         "--val-limit", "12000",
         "--eval-samples", "0",
     ]
     subprocess.run(cmd, check=True)
     vol.commit()
+
+    aux_cmd = [
+        "python", "-u", "-m", "model.train_aux_heads",
+        "--data", remote_dataset,
+        "--jepa-ckpt", jepa_out,
+        "--out", aux_out,
+        "--epochs", str(aux_epochs),
+        "--batch-size", "256",
+        "--lr", "1.2e-3",
+        "--limit", "300000",
+        "--val-limit", "12000",
+        "--enc-loops", str(enc_loops),
+        "--max-ast-len", str(max_ast_len),
+    ]
+    if train_discrete_flow:
+        aux_cmd.append("--train-discrete-flow")
+    subprocess.run(aux_cmd, check=True)
+    vol.commit()
     secs = time.time() - t0
-    print(f"[modal-stage2] Complete in {secs / 60:.1f} min!", flush=True)
-    return {"dec_secs": round(secs, 1)}
+    print(f"[modal-stage2] Decoder + Aux (Energy/LatentFlow/DiscreteFlow) complete in {secs / 60:.1f} min!", flush=True)
+    return {"dec_aux_secs": round(secs, 1)}
 
 
 @app.local_entrypoint()
 def main(
-    dataset: str = "data/dataset_v3_2m.parquet",
-    jepa_epochs: int = 4,
-    dec_epochs: int = 3,
+    dataset: str = "data/dataset_v4.parquet",
+    version: str = "v4",
+    jepa_epochs: int = 5,
+    dec_epochs: int = 4,
+    aux_epochs: int = 3,
     batch_size: int = 512,
+    max_ast_len: int = 120,
     skip_upload: bool = False,
     skip_jepa: bool = False,
 ):
@@ -172,24 +203,36 @@ def main(
     if not skip_jepa:
         s1 = train_jepa_remote.remote(
             remote_dataset=f"/vol/{remote_rel}",
+            version=version,
             epochs=jepa_epochs,
             batch_size=batch_size,
+            max_ast_len=max_ast_len,
+            enable_v4_frontier=(version != "v3"),
         )
         print(f"[local] Stage 1 finished: {s1}")
 
-    s2 = train_decoder_remote.remote(
+    s2 = train_decoder_and_aux_remote.remote(
         remote_dataset=f"/vol/{remote_rel}",
+        version=version,
         epochs=dec_epochs,
+        aux_epochs=aux_epochs,
         batch_size=batch_size,
+        max_ast_len=max_ast_len,
+        train_discrete_flow=(version != "v3"),
     )
     print(f"[local] Stage 2 finished: {s2}")
 
-    local_ckpt_dir = Path("checkpoints/v3")
+    local_ckpt_dir = Path(f"checkpoints/{version}")
     local_ckpt_dir.mkdir(parents=True, exist_ok=True)
-    for fname in ["jepa_v3.pt", "jepa_v3.history.json", "decoder_v3.pt"]:
-        remote_p = f"checkpoints/v3/{fname}"
+    for fname in [
+        f"jepa_{version}.pt",
+        f"jepa_{version}.history.json",
+        f"decoder_{version}.pt",
+        f"aux_heads_{version}.pt",
+    ]:
+        remote_p = f"checkpoints/{version}/{fname}"
         local_p = local_ckpt_dir / fname
         print(f"[local] Downloading {remote_p} -> {local_p}...")
         data = b"".join(vol.read_file(remote_p))
         local_p.write_bytes(data)
-    print("[local] All v3 checkpoints downloaded to checkpoints/v3/!")
+    print(f"[local] All {version} checkpoints downloaded to {local_ckpt_dir}/!")

@@ -11,8 +11,10 @@ import random
 
 import torch
 
-from model.architecture import ASTDecoder, ASTJepaBackbone, ModelConfig
+from model.architecture import ASTDecoder, ASTJepaBackbone, CostHead, ModelConfig
 from model.dataset import ASTJepaDataset
+from model.discrete_flow import DiscreteASTFlow
+from model.guided_egraph import select_neural_egraph_seeds
 from model.verifier_client import VerifierClient
 from model.vocab import (
     ID_ABS,
@@ -172,10 +174,60 @@ def test_python_mask_kv_cache_and_z3_v3() -> None:
         r_abs = client.verify(if_abs, op_abs, probes=8, smt_prove=True, trap_overflow=True)
         assert r_abs["smt_proven"] is True, f"Expected Abs == if-abs under trap_overflow: {r_abs}"
 
+        # 8. v4 Frontier Smoke Tests: AC-JEPA + H-JEPA, ASTRAL DiscreteASTFlow, & ML-Guided E-Graph
+        v4_cfg = ModelConfig(
+            d_model=64,
+            enc_layers=2,
+            enc_heads=4,
+            enc_ff=128,
+            dec_d_model=64,
+            dec_layers=2,
+            dec_heads=4,
+            dec_ff=128,
+            tree_pos=True,
+            vocab_version=4,
+            ac_jepa_trace=True,
+            hier_pool=True,
+        )
+        v4_bb = ASTJepaBackbone(v4_cfg).eval()
+        v4_cost = CostHead(64, hidden=64, cost_dims=3).eval()
+        with torch.no_grad():
+            z_v4 = v4_bb.encode(a_t, dynamic_halt=True)
+            assert z_v4.shape == (4, 64)
+            assert v4_bb.trace_encoder is not None
+            z_tr = v4_bb.trace_encoder(torch.randn(4, 2, 64), torch.randn(4, 2, 64))
+            l_ac = v4_bb.trace_encoder.cross_modal_loss(z_v4, z_tr)
+            assert torch.isfinite(l_ac)
+
+        dflow = DiscreteASTFlow(latent_dim=64, d_model=64, layers=2, heads=4, ff=128, vocab_version=4)
+        df_loss, df_met = dflow.compute_loss(
+            a_t[:, :24], ds.type_tokens[:4].long(), z_v4.detach(), torch.rand(4, 3)
+        )
+        assert torch.isfinite(df_loss) and df_met["dflow_loss"] > 0.0
+        dflow.eval()
+        df_cands = dflow.sample_shaped(
+            z_v4[:2],
+            ds.type_tokens_raw[0],
+            torch.zeros(2, 3),
+            orig_tokens=ds.anchor_tokens_raw[0],
+            max_steps=40,
+            flow_steps=4,
+        )
+        assert len(df_cands) >= 1, "DiscreteASTFlow should produce >=1 valid candidate"
+        for toks_df, _sc in df_cands:
+            c_df = client.cost(toks_df, probes=4)
+            assert c_df["status"] == "cost_ok", f"Rust rejected DiscreteASTFlow AST: {c_df}"
+
+        eg_toks, eg_z = select_neural_egraph_seeds(
+            v4_bb, v4_cost, client, ds.anchor_tokens_raw[0], torch.device("cpu"), k_extract=6, top_m=2
+        )
+        assert len(eg_toks) >= 1 and eg_z.shape[0] == len(eg_toks) and eg_z.shape[1] == 64
+
     print(
-        f"[OK] Milo-Core v4 Python stack verified: 400 dataset ASTs + 60 random v4 rollouts matched Rust 100%, "
-        f"KV-cache max_diff={max_diff:.2e}, Z3 proved {z3_proven}/60 equiv + caught 10/10 hard negs, "
-        f"trap_overflow + param_bounds proved bounded assoc, u32 wrap elimination, and native Abs!"
+        f"[OK] Milo-Core v4 + Frontier Python stack verified: 400 dataset ASTs + 60 random v4 rollouts "
+        f"matched Rust 100%, KV-cache max_diff={max_diff:.2e}, Z3 proved {z3_proven}/60 equiv + "
+        f"caught 10/10 hard negs, trap_overflow + param_bounds + AC-JEPA/H-JEPA + ASTRAL DiscreteFlow "
+        f"+ ML-Guided E-Graph all verified!"
     )
 
 

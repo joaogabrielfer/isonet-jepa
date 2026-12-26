@@ -27,6 +27,7 @@ from model.architecture import (
     count_parameters,
 )
 from model.dataset import ASTJepaDataset
+from model.discrete_flow import DiscreteASTFlow
 from model.vocab import ID_PAD
 
 
@@ -119,11 +120,14 @@ def run_epoch(
     optimizer: torch.optim.Optimizer | None = None,
     scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
     enc_loops: int = 4,
+    discrete_flow: DiscreteASTFlow | None = None,
 ) -> Dict[str, float]:
     training = optimizer is not None
     backbone.eval()
     energy_head.train(training)
     flow_head.train(training)
+    if discrete_flow is not None:
+        discrete_flow.train(training)
 
     n = len(ds)
     lengths = (ds.anchor_tokens != ID_PAD).sum(dim=1).float()
@@ -170,11 +174,18 @@ def run_epoch(
             loss, met = compute_aux_losses(
                 energy_head, flow_head, z_a, z_eq, z_best, z_neg, c_best
             )
+            if discrete_flow is not None:
+                ty = ds.type_tokens[idx].to(device=device, dtype=torch.long, non_blocking=True)
+                b_trim = _trim_pad(b)
+                df_loss, df_met = discrete_flow.compute_loss(b_trim, ty, z_best, c_best)
+                loss = loss + df_loss
+                met.update(df_met)
             if training:
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(
-                    list(energy_head.parameters()) + list(flow_head.parameters()), 1.0
-                )
+                all_p = list(energy_head.parameters()) + list(flow_head.parameters())
+                if discrete_flow is not None:
+                    all_p += list(discrete_flow.parameters())
+                torch.nn.utils.clip_grad_norm_(all_p, 1.0)
                 optimizer.step()
                 if scheduler is not None:
                     scheduler.step()
@@ -198,6 +209,7 @@ def main() -> None:
     parser.add_argument("--val-limit", type=int, default=12_000)
     parser.add_argument("--enc-loops", type=int, default=4)
     parser.add_argument("--max-ast-len", type=int, default=84)
+    parser.add_argument("--train-discrete-flow", action="store_true", default=False)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -216,10 +228,25 @@ def main() -> None:
 
     energy_head = EquivEnergyHead(cfg.d_model, hidden=cfg.d_model).to(device)
     flow_head = LatentFlowHead(cfg.d_model, hidden=cfg.d_model * 2, cost_dims=cfg.cost_dims).to(device)
+    discrete_flow = (
+        DiscreteASTFlow(
+            latent_dim=cfg.d_model,
+            d_model=256,
+            layers=3,
+            heads=4,
+            ff=768,
+            max_seq_len=max(144, args.max_ast_len + 8),
+            cost_dims=cfg.cost_dims,
+            vocab_version=getattr(cfg, "vocab_version", 3),
+        ).to(device)
+        if args.train_discrete_flow
+        else None
+    )
     print(
         f"[train_aux_heads] Frozen E_theta (d={cfg.d_model}) | "
         f"EquivEnergyHead={count_parameters(energy_head):,} | "
-        f"LatentFlowHead={count_parameters(flow_head):,}",
+        f"LatentFlowHead={count_parameters(flow_head):,}"
+        + (f" | DiscreteASTFlow={count_parameters(discrete_flow):,}" if discrete_flow else ""),
         flush=True,
     )
 
@@ -228,6 +255,8 @@ def main() -> None:
     print(f"[train_aux_heads] train={len(train_ds):,}, val={len(val_ds):,}", flush=True)
 
     params = list(energy_head.parameters()) + list(flow_head.parameters())
+    if discrete_flow is not None:
+        params += list(discrete_flow.parameters())
     total_steps = max(1, (len(train_ds) // args.batch_size) * args.epochs)
     warmup = max(50, int(0.05 * total_steps))
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=1e-2)
@@ -248,32 +277,33 @@ def main() -> None:
         t0 = time.time()
         tr = run_epoch(
             backbone, energy_head, flow_head, train_ds, args.batch_size, device,
-            optimizer=opt, scheduler=sched, enc_loops=args.enc_loops,
+            optimizer=opt, scheduler=sched, enc_loops=args.enc_loops, discrete_flow=discrete_flow,
         )
         va = run_epoch(
             backbone, energy_head, flow_head, val_ds, args.batch_size, device,
-            optimizer=None, enc_loops=args.enc_loops,
+            optimizer=None, enc_loops=args.enc_loops, discrete_flow=discrete_flow,
         )
+        df_str = f" | dflow_acc={va['dflow_acc']:.3f}" if "dflow_acc" in va else ""
         print(
             f"Epoch {ep:02d}/{args.epochs} ({time.time()-t0:.1f}s) | "
             f"val_loss={va['loss']:.4f} (e={va['e_loss']:.3f}, flow={va['flow_loss']:.3f}) | "
             f"hard_neg_acc={va['hard_acc']:.3f} | "
-            f"flow_cos(z_a->z_best: {va['cos_before']:.3f} -> {va['cos_after']:.3f})",
+            f"flow_cos(z_a->z_best: {va['cos_before']:.3f} -> {va['cos_after']:.3f}){df_str}",
             flush=True,
         )
         hist.append({"epoch": ep, "train": tr, "val": va})
         if va["loss"] < best_val:
             best_val = va["loss"]
-            torch.save(
-                {
-                    "cfg": cfg.__dict__,
-                    "energy_head_state_dict": energy_head.state_dict(),
-                    "flow_head_state_dict": flow_head.state_dict(),
-                    "val_metrics": va,
-                    "history": hist,
-                },
-                out_path,
-            )
+            payload = {
+                "cfg": cfg.__dict__,
+                "energy_head_state_dict": energy_head.state_dict(),
+                "flow_head_state_dict": flow_head.state_dict(),
+                "val_metrics": va,
+                "history": hist,
+            }
+            if discrete_flow is not None:
+                payload["discrete_flow_state_dict"] = discrete_flow.state_dict()
+            torch.save(payload, out_path)
 
     print(f"[train_aux_heads] Saved best aux heads (val_loss={best_val:.4f}) -> {out_path}", flush=True)
 

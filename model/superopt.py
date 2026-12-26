@@ -30,6 +30,8 @@ from model.architecture import (
 )
 from model.dataset import ASTJepaDataset
 from model.decoding import type_masked_beam_search_batch
+from model.discrete_flow import DiscreteASTFlow
+from model.guided_egraph import select_neural_egraph_seeds
 from model.verifier_client import VerifierClient
 from model.vocab import ID_BOS, ID_EOS, ID_PAD, tokens_use_simd
 
@@ -238,6 +240,8 @@ def superoptimize_program(
     dup_weight: float = 0.20,
     energy_head: Optional[EquivEnergyHead] = None,
     flow_head: Optional[LatentFlowHead] = None,
+    discrete_flow: Optional[DiscreteASTFlow] = None,
+    guided_egraph: bool = False,
     max_perf: bool = False,
     rounds: int = 1,
 ) -> SuperoptResult:
@@ -291,6 +295,24 @@ def superoptimize_program(
                     if extra_t != backbone.encoder.last_loops_run:
                         z_t = backbone.encode(tok_t, num_loops=extra_t, dynamic_halt=False)[0].float()
                         extra_seeds.append(z_t)
+            if guided_egraph and r_idx == 0:
+                # Omelette/EqiForge ML-guided e-graph seed selection: pick diverse low-cost e-graph basins
+                _eg_toks, eg_z = select_neural_egraph_seeds(
+                    backbone,
+                    cost_head,
+                    verifier,
+                    current_seed,
+                    device,
+                    extended=True,
+                    k_extract=8,
+                    top_m=3,
+                    max_tokens=max_decode_steps,
+                    space_weight=space_weight,
+                    dup_weight=dup_weight,
+                    energy_head=energy_head,
+                )
+                for i_eg in range(eg_z.shape[0]):
+                    extra_seeds.append(eg_z[i_eg])
 
         search_latents = optimize_latents(
             backbone,
@@ -330,6 +352,25 @@ def superoptimize_program(
             max_expr_depth=max_expr_depth,
             length_penalty=0.08,
         )
+
+        # ASTRAL-style bidirectional typed-hole discrete flow proposals (parallel to autoregressive beam!)
+        if discrete_flow is not None:
+            top_k_df = min(6, all_latents.shape[0])
+            top_df_idx = torch.topk(
+                _scalar_cost(cost_head, all_latents, space_weight, dup_weight),
+                k=top_k_df,
+                largest=False,
+            ).indices
+            df_cands = discrete_flow.sample_shaped(
+                all_latents[top_df_idx],
+                type_tokens_raw,
+                all_costs[top_df_idx],
+                orig_tokens=current_seed,
+                max_steps=max_decode_steps,
+                max_expr_depth=max_expr_depth,
+                flow_steps=8,
+            )
+            decoded = decoded + df_cands
 
         ordered_cands = sorted(decoded, key=lambda kv: (len(kv[0]), -kv[1]))
         improved_this_round = False
@@ -487,7 +528,9 @@ def main() -> None:
 
     energy_head: Optional[EquivEnergyHead] = None
     flow_head: Optional[LatentFlowHead] = None
-    default_aux = Path(args.dec_ckpt).parent / "aux_heads_v3.pt"
+    discrete_flow: Optional[DiscreteASTFlow] = None
+    ckpt_dir = Path(args.dec_ckpt).parent
+    default_aux = ckpt_dir / "aux_heads_v4.pt" if (ckpt_dir / "aux_heads_v4.pt").exists() else ckpt_dir / "aux_heads_v3.pt"
     aux_path = args.aux_ckpt if args.aux_ckpt else (str(default_aux) if default_aux.exists() else None)
     aux_src = (
         torch.load(aux_path, map_location=device, weights_only=False)
@@ -504,6 +547,19 @@ def main() -> None:
         ).to(device)
         flow_head.load_state_dict(aux_src["flow_head_state_dict"])
         flow_head.eval()
+    if "discrete_flow_state_dict" in aux_src:
+        discrete_flow = DiscreteASTFlow(
+            latent_dim=enc_cfg.d_model,
+            d_model=256,
+            layers=3,
+            heads=4,
+            ff=768,
+            max_seq_len=max(144, enc_cfg.max_seq_len),
+            cost_dims=dec_cfg.cost_dims,
+            vocab_version=getattr(enc_cfg, "vocab_version", 4),
+        ).to(device)
+        discrete_flow.load_state_dict(aux_src["discrete_flow_state_dict"])
+        discrete_flow.eval()
 
     ds = ASTJepaDataset(
         args.data,
@@ -557,6 +613,7 @@ def main() -> None:
                 halt_eps=args.halt_eps,
                 energy_head=energy_head,
                 flow_head=flow_head,
+                discrete_flow=discrete_flow,
                 max_perf=args.max_perf,
             )
             jepa_rows.append(jr.__dict__)
@@ -636,6 +693,8 @@ def main() -> None:
                     halt_eps=args.halt_eps,
                     energy_head=energy_head,
                     flow_head=flow_head,
+                    discrete_flow=discrete_flow,
+                    guided_egraph=args.max_perf,
                     max_perf=args.max_perf,
                 )
                 e2j_ms += jr2.elapsed_ms

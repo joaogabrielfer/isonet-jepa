@@ -4,8 +4,9 @@ use data_gen::traces::{canonical_probes, run_execution_profile};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufWriter, Write};
 use verifier::{
-    check_equiv_z3_with_bounds, egg_superoptimize, emit_equiv_smt2_with_bounds,
-    fuzz_equiv_with_bounds, mcmc_superoptimize, BaselineResult, FuzzOutcome, SmtOutcome,
+    check_equiv_z3_with_bounds, egg_extract_candidates, egg_superoptimize,
+    emit_equiv_smt2_with_bounds, fuzz_equiv_with_bounds, mcmc_superoptimize, BaselineResult,
+    FuzzOutcome, SmtOutcome,
 };
 
 #[derive(Deserialize)]
@@ -45,6 +46,15 @@ enum Request {
         #[serde(default = "default_fuel")]
         fuel: usize,
     },
+    EggCands {
+        tokens: Vec<u8>,
+        #[serde(default)]
+        extended: bool,
+        #[serde(default = "default_max_tokens")]
+        max_tokens: usize,
+        #[serde(default = "default_egg_k")]
+        k: usize,
+    },
     Mcmc {
         tokens: Vec<u8>,
         #[serde(default = "default_budget")]
@@ -71,6 +81,9 @@ fn default_fuel() -> usize {
 }
 fn default_max_tokens() -> usize {
     80
+}
+fn default_egg_k() -> usize {
+    8
 }
 fn default_budget() -> usize {
     200
@@ -108,6 +121,9 @@ enum Response {
     },
     BaselineOk {
         result: BaselineResult,
+    },
+    EggCandsOk {
+        candidates: Vec<Vec<u8>>,
     },
     Error {
         message: String,
@@ -249,6 +265,28 @@ fn handle_request(req: Request) -> Response {
                 Some(result) => Response::BaselineOk { result },
                 None => Response::Error {
                     message: "egg_superoptimize failed".to_string(),
+                },
+            }
+        }
+        Request::EggCands {
+            tokens,
+            extended,
+            max_tokens,
+            k,
+        } => {
+            let expr = match detokenize_ids(&tokens) {
+                Ok(e) => e,
+                Err(e) => return Response::Error { message: format!("detokenize: {e}") },
+            };
+            let rule_set = if extended {
+                RuleSet::Extended
+            } else {
+                RuleSet::Core
+            };
+            match egg_extract_candidates(&expr, rule_set, max_tokens, k) {
+                Some(candidates) => Response::EggCandsOk { candidates },
+                None => Response::Error {
+                    message: "egg_extract_candidates failed".to_string(),
                 },
             }
         }

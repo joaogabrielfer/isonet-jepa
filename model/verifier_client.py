@@ -121,6 +121,24 @@ class VerifierClient:
             }
         )
 
+    def egg_candidates(
+        self,
+        tokens: List[int],
+        extended: bool = True,
+        max_tokens: int = 128,
+        k: int = 8,
+    ) -> List[List[int]]:
+        resp = self._rpc(
+            {
+                "op": "egg_cands",
+                "tokens": [int(t) for t in tokens],
+                "extended": extended,
+                "max_tokens": max_tokens,
+                "k": k,
+            }
+        )
+        return resp.get("candidates", [])
+
     def mcmc_baseline(
         self,
         tokens: List[int],

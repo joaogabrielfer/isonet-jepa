@@ -2,7 +2,7 @@ pub mod baseline;
 pub mod fuzz;
 pub mod smt;
 
-pub use baseline::{egg_superoptimize, mcmc_superoptimize, BaselineResult};
+pub use baseline::{egg_extract_candidates, egg_superoptimize, mcmc_superoptimize, BaselineResult};
 pub use fuzz::{build_fuzz_probes, fuzz_equiv, fuzz_equiv_with_bounds, FuzzError, FuzzOutcome};
 pub use smt::{
     check_equiv_z3, check_equiv_z3_with_bounds, check_equiv_z3_with_opts, emit_equiv_smt2,
