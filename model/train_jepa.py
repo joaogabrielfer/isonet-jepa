@@ -386,6 +386,8 @@ def main() -> None:
                 },
                 out_path,
             )
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     hist_path = out_path.with_suffix(".history.json")
     hist_path.write_text(json.dumps(history, indent=2))

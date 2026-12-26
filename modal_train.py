@@ -39,27 +39,28 @@ image = (
     image=image,
     gpu="L40S",
     volumes={"/vol": vol},
-    timeout=3300,  # 55 min hard cap (~$1.75 max)
+    timeout=7200,  # 120 min hard cap for 5-epoch 2M x L=120 5-view AC-JEPA + H-JEPA
     cpu=8,
     memory=32768,
 )
 def train_jepa_remote(
-    remote_dataset: str = "/vol/data/dataset_v4.parquet",
+    remote_dataset: str = "/vol/data/dataset_v4_2m.parquet",
     version: str = "v4",
     epochs: int = 5,
-    batch_size: int = 512,
+    batch_size: int = 384,
     lr: float = 3.5e-4,
     d_model: int = 384,
     enc_layers: int = 2,
     enc_min_loops: int = 3,
     enc_max_loops: int = 6,
-    enc_bptt_loops: int = 6,
+    enc_bptt_loops: int = 4,
     max_ast_len: int = 120,
     enable_v4_frontier: bool = True,
 ) -> dict:
     import torch
 
     os.chdir("/workspace")
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     print(
         f"[modal-stage1] GPU={torch.cuda.get_device_name(0)} "
         f"VRAM={torch.cuda.get_device_properties(0).total_memory / 1e9:.1f}GB "
@@ -104,14 +105,14 @@ def train_jepa_remote(
     image=image,
     gpu="L40S",
     volumes={"/vol": vol},
-    timeout=2700,  # 45 min hard cap (~$1.45 max)
+    timeout=4800,  # 80 min hard cap (~$2.50 max) for L=120 Decoder + Energy/LatentFlow/DiscreteFlow
     cpu=8,
     memory=32768,
 )
 def train_decoder_and_aux_remote(
     remote_dataset: str = "/vol/data/dataset_v4.parquet",
     version: str = "v4",
-    epochs: int = 4,
+    epochs: int = 3,
     aux_epochs: int = 3,
     batch_size: int = 512,
     lr: float = 1.6e-3,
@@ -125,6 +126,7 @@ def train_decoder_and_aux_remote(
     import torch
 
     os.chdir("/workspace")
+    os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     print(
         f"[modal-stage2] GPU={torch.cuda.get_device_name(0)} "
         f"version={version} dataset={remote_dataset}",
@@ -179,12 +181,12 @@ def train_decoder_and_aux_remote(
 
 @app.local_entrypoint()
 def main(
-    dataset: str = "data/dataset_v4.parquet",
+    dataset: str = "data/dataset_v4_2m.parquet",
     version: str = "v4",
     jepa_epochs: int = 5,
     dec_epochs: int = 4,
-    aux_epochs: int = 3,
-    batch_size: int = 512,
+    aux_epochs: int = 4,
+    batch_size: int = 384,
     max_ast_len: int = 120,
     skip_upload: bool = False,
     skip_jepa: bool = False,
