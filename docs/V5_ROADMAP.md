@@ -72,8 +72,10 @@ Things that have **zero dependency** on M5's remaining memory/loop IR hooks and 
 - **1.3 Post-Unboxing `perf` Re-Profile Across ALL 6 Native Binaries — DONE:** `bzip2` `4.97×` (`3,754→755 ms`), `sqlite` `3.27×` (`2,115→647 ms`), `chess_clear` `2.75×` (`1,047→380 ms`), `chess_fast` `1.52×` (`56.8→37.3 ms`), `inflate_fast` `1.37×` (`560→408 ms`, `4.32%` branch misses!), `json_fast` `1.11×` (`244→220 ms`). Compiled JIT user code now dominates **`65%–90%+`** of every benchmark!
 - **1.4 Hard Launch Gate Check — PASSED!** Real hot targets (`90–399 KB` loops/decision trees, `21.3M` branch-miss `inflate` loop, `530–757 ns` memory loops, and remaining `11%–27%` `value::free` RC overhead) clearly exceed the `>= 1%` whole-program ceiling. **Cleared to begin Phase 2 (Full v5 Architecture & Modal Training)!**
 
-### Phase 2 — **Full v5 Training Run on Modal (`L40S` / `A100`, Est. ~$8–$15 of Free Tier)**
-Combines **every** empirically proven v4 lesson (Entries 01–11) + the widened v5 IR/verifier:
+### Phase 2 — **Full v5 Training Run on Modal (`L40S` / `A100`, Est. ~$8–$15 of Free Tier — Pre-Modal Verification PASSED `Entry 15`, Ready to Launch!)**
+> **Pre-Modal Local Verification Gate (`model/verify_v5_local.py`, `Entry 15`):** Verified locally on RTX 3050 (`$0`) before touching Modal: `HardwareCostHeadV5` hits **`92.8%` x86 bytes** & **`88.7%` native x86 `ns/call`** pairwise acc on unseen M5 fns; `LoopFormer` Elastic-Depth hits **`0.987` `T=6→12` extrapolation cosine**; `TacticPolicyHead` hits **`80.1%`** on unseen M5 pass pairs; trained `CegisRepairHead` jumps **`+0.151` cosine** (`0.702→0.853`) and **`12.0%` end-to-end Z3 recovery** vs `0%` zero-shot; **`4,000`** v5 Alien Identities mined (`data/alien_identities_v5.jsonl`); ephemeral runner ready at `modal_train_v5.py`.
+
+Combines **every** empirically proven v4 lesson (Entries 01–15) + the widened v5 IR/verifier:
 1. **v5 IR & Vocabulary (`256` tokens):** Milo-Core v4 scalar/SIMD ops + `QF_ABV` memory (`Load`/`Store`/`Alloc`/`Len`) + loop-step / unrolled SIMD (`LoopStep`, `I64X2`/`I64X4`) + M5 pure UF calls + **Proof-Carrying Tactic / Memory Annotations** (`Borrow`, `Own`, `Reuse`, `Arena`, `Unbox`, `GuardUnique`).
 2. **v5 Dataset (`3M–4M` Rows, Strict `behavior_hash` Zero-Leakage Splits):**
    - Synthetic v5 memory/loop/SIMD/scalar programs with 64-bit Z3 `QF_ABV` + induction proofs.

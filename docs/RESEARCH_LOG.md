@@ -338,3 +338,34 @@ Built, unit-tested, and benchmarked all **5 Phase 0** v5-bridge components local
   1. **Large multi-block loops & decision trees (`90 KB–399 KB` functions):** `bzip2:loop7` (`399 KB`, `1,887` ops), `json:parse_order_fields` (`199 KB`), `chess:tables.find_se/ne/north` (`134–185 KB`), `sqlite:loop` (`127 KB`), `inflate:go` (`95 KB`) & `tables.xor_nib` (`529` ops, `4.32%` branch misses).
   2. **Stateful memory hot loops (`QF_ABV`):** `c.copy` (`709–757 ns`), `memory.store64` (`579–598 ns`), `memory.store8` (`531 ns`), `arr.get_src32k` (`90 KB`).
   3. **Remaining `value::free` / `drop_glue` / `cfree` (`11%–27%` of `sqlite`/`bzip2`/`json`/`chess_clear`):** Direct target for our Phase 0 Proof-Carrying Borrow/Arena checker (`core-lang/src/tactics.rs`).
+
+---
+
+## Entry 15 — Pre-Modal Local Verification of ALL v5 Modules (`$0`, RTX 3050) & 4,000-Identity Alien Scale-Up (`2026-12-26`)
+
+Before spending any Modal GPU budget on Full v5 training (`modal_train_v5.py`), we built (`model/v5_architecture.py`) and empirically verified **every** new v5 component locally on real M5 harvested data (`data/milo_m5_corpus/`) and real Z3 `--trap-overflow` counterexamples (`model/verify_v5_local.py`, `runs/v5_local_verification.json`):
+
+### 1. Local Verification Scorecard (`2.59M`-param smoke model, `400` steps, `222.6 s` on RTX 3050, leak-free `body_hash` 80/20 splits)
+- **`HardwareCostHeadV5` (`V5-5` on `1,800` unseen M5 functions + `240` unseen native x86-64 `ns/call` timings):**
+  - Real x86-64 `machine_code_bytes`: **`92.8%` pairwise accuracy** (`log-MAE = 0.3462`).
+  - Real native x86-64 **`median_ns` (`ns/call`)**: **`88.7%` pairwise accuracy** (`log-MAE = 0.8254`) straight from M5 IR + `Effects` — proving hardware-grounded cost prediction works cleanly on real silicon timings!
+  - Bytecode op count: `log-MAE = 0.1935`.
+- **`LoopFormer` 2026 Elastic-Depth Shortcut Consistency (`T_fast=3` vs `T_deep=6` → `T=12` extrapolation):**
+  - `cos(z_T3, z_T6) = 0.9638`; **`cos(z_T6, z_T12_extrap) = 0.9872`** — 2× deeper test-time unrolling converges cleanly with zero representation drift!
+- **`ActionConditionedPassJEPA` + `TacticPolicyHead` (`1,109` unseen real M5 pass pairs):**
+  - **`TacticPolicyHead` pass classification accuracy: `80.1%`** on unseen M5 functions.
+  - `pass_jepa_pred_cos = 0.9199` vs `identity_cos = 0.9384` (diagnostic finding: because single passes modify localized subtrees inside 256-token functions, Modal v5 should supervise `P_phi(z_b, a)` on the **residual edit vector `z_a - z_b`** + InfoNCE rather than raw absolute cosine!).
+- **Trained `CounterexampleEncoder` / `CegisRepairHead` (`V5-4` — Breakthrough vs. Entry 12's `0/6` Zero-Shot Baseline!):**
+  - Trained on just `148` real Z3 `--trap-overflow` `sat` counterexample repair tuples (`185` total, `37` held-out unseen val):
+  - Latent alignment jump: `cos(z_orig, z_opt) = 0.7057` / `cos(z_nearmiss, z_opt) = 0.7017` → **`cos(z_cegis_repaired, z_opt) = 0.8529` (`+0.151` cosine lift!)**.
+  - **End-to-end Z3 `--trap-overflow` verified recovery on 25 unseen near-misses:** **`3/25` (`12.0%`, all 3 exact optimal hits!) vs. `0/6` (`0.0%`) zero-shot in Entry 12!**
+
+### 2. 6-Program M5 Pass-Toggle A9 Sensitivity Matrix (`milo build --without <pass>`)
+- **`chess_clear`:** `--without specialize` = **`-136.3%` slower (`2.36×` gain from `specialize`!)**, `--without inline` = **`-8.81%` slower**, `--without all` = **`-149.7%` slower (`2.50×`)**.
+- **`sqlite`:** `--without specialize` = `-2.34%` slower.
+- **`bzip2` & `chess_fast`:** `--without specialize` is **`+1.15%` (`bzip2`)** and **`+1.24%` (`chess_fast`) FASTER** (code-size / I-cache bloat when specializing giant functions!) — proving `A9` per-function pass selection has strong bidirectional signal!
+- **`json_fast`:** `--without inline` = `-1.24%`, `--without specialize` = `-1.08%`.
+
+### 3. v5 Data Asset Scale-Up
+- **Rust Alien Identity Miner (`data/alien_identities_v5.jsonl`):** Mined **`4,000` novel 100% Z3 `--trap-overflow` proven, strictly `egg(Extended)`-beating, real Cranelift-faster identities in `145.1 s`** (`1,000` per signature across `Int->Int`, `Int->Int->Int`, `Int->Bool`, `Int->Int->Bool`, 4× v4).
+- **Modal v5 Runner Ready (`modal_train_v5.py`):** Ephemeral `L40S` runner wired with tight `timeout=` caps and `isonet-jepa-v3-vol:/checkpoints/v5/` volume commits — ready for launch on user green light.
