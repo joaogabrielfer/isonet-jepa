@@ -52,9 +52,11 @@ def run_epoch(
     train_num_loops: int | None = None,
     eval_num_loops: int | None = None,
     log_every: int = 500,
+    grad_accum: int = 1,
 ) -> Dict[str, float]:
     training = optimizer is not None
     model.train(training)
+    grad_accum = max(1, int(grad_accum))
 
     batches = _make_length_bucketed_batches(ds, batch_size, training)
     total_batches = len(batches)
@@ -69,7 +71,10 @@ def run_epoch(
     steps = 0
     t_start = time.time()
 
-    for idx in batches:
+    if training:
+        optimizer.zero_grad(set_to_none=True)
+
+    for b_idx, idx in enumerate(batches):
         B = len(idx)
         anchor = ds.anchor_tokens[idx].to(device=device, dtype=torch.long, non_blocking=True)
         equiv = ds.equiv_tokens[idx].to(device=device, dtype=torch.long, non_blocking=True)
@@ -113,9 +118,6 @@ def run_epoch(
             t_depths = torch.cat(d_list, dim=0)[:, :L_trim].to(device=device, dtype=torch.long, non_blocking=True)
             t_slots = torch.cat(s_list, dim=0)[:, :L_trim].to(device=device, dtype=torch.long, non_blocking=True)
         t_in = _trim_pad(t_in)
-
-        if training:
-            optimizer.zero_grad(set_to_none=True)
 
         with torch.set_grad_enabled(training):
             with torch.amp.autocast(
@@ -186,11 +188,13 @@ def run_epoch(
                     metrics["l_ac_trace"] = float(l_ac.item())
 
             if training:
-                loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-                optimizer.step()
-                if scheduler is not None:
-                    scheduler.step()
+                (loss / grad_accum).backward()
+                if ((b_idx + 1) % grad_accum == 0) or ((b_idx + 1) == total_batches):
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    optimizer.step()
+                    optimizer.zero_grad(set_to_none=True)
+                    if scheduler is not None:
+                        scheduler.step()
 
         for k, v in metrics.items():
             sums[k] = sums.get(k, 0.0) + v
@@ -234,6 +238,7 @@ def main(argv: list[str] | None = None, on_epoch_end=None) -> None:
     parser.add_argument("--out", type=str, default="checkpoints/v3/jepa_v3.pt")
     parser.add_argument("--epochs", type=int, default=6)
     parser.add_argument("--batch-size", type=int, default=512)
+    parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--lr", type=float, default=1.2e-3)
     parser.add_argument("--weight-decay", type=float, default=1e-2)
     parser.add_argument("--d-model", type=int, default=384)
@@ -312,7 +317,9 @@ def main(argv: list[str] | None = None, on_epoch_end=None) -> None:
         flush=True,
     )
 
-    steps_per_epoch = max(1, len(train_ds) // args.batch_size)
+    grad_accum = max(1, int(args.grad_accum))
+    micro_batches_per_epoch = max(1, len(train_ds) // args.batch_size)
+    steps_per_epoch = max(1, (micro_batches_per_epoch + grad_accum - 1) // grad_accum)
     total_steps = steps_per_epoch * args.epochs
     warmup_steps = max(100, int(0.05 * total_steps))
 
@@ -387,6 +394,7 @@ def main(argv: list[str] | None = None, on_epoch_end=None) -> None:
         tr = run_epoch(
             model, train_ds, args.batch_size, epoch_weights, device,
             optimizer=optimizer, scheduler=scheduler, train_num_loops=fixed_t,
+            grad_accum=grad_accum,
         )
         va = run_epoch(
             model, val_ds, args.batch_size, weights, device,
