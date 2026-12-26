@@ -50,6 +50,106 @@
         "milo_trap_60_beats_egg_ext": "16/60 (26.7%)",
         "real_milo_10_kernels_vm_ops_saved_pct": 35.9
       }
+    },
+    {
+      "version": "v4-frontier-milo-core",
+      "git_commit": "4ea562e",
+      "dataset": {
+        "name": "dataset_v4_2m.parquet",
+        "modal_volume_path": "isonet-jepa-v3-vol:/data/dataset_v4_2m.parquet",
+        "rows": 2000000,
+        "external_real_milo_and_llvm_rows": 178747,
+        "synthetic_v4_rows": 1821253,
+        "splits": {
+          "train": 1921905,
+          "val": 40515,
+          "test": 37580
+        },
+        "rules": "Milo-Core v4 (128 tokens: v3 0..107 + Div/Rem/Ne/Abs + 16 real-Milo constants 112..127), 100% Z3-sound, leak-free behavior_hash split"
+      },
+      "architecture": {
+        "encoder": "Dynamic Looped AST-JEPA + H-JEPA Hierarchical Pooling (shallow spine <=3 + deep subtree >3) + AC-JEPA TraceSignatureEncoder (d_model=384, 2 shared layers, T~U(3,6) T-BPTT=4, auto-halting eps=0.08)",
+        "decoder": "3-Axis Cost-Conditioned KV-Cached Transformer (dec_d_model=256, 2 layers, cost_dims=3, vocab_version=4)",
+        "cost_head": "3-Head MLP predicting [log1p(steps), log1p(peak_nodes), log1p(dup_count)]",
+        "aux_heads": "EquivEnergyHead (665K) + LatentFlowHead (2.10M, 6-8 step ODE) + ASTRAL DiscreteASTFlow (2.78M, bidirectional typed-hole span flow)",
+        "total_params": 16780169
+      },
+      "artifacts": {
+        "jepa_backbone": {
+          "local_path": "checkpoints/v4/jepa_v4.pt",
+          "modal_volume_path": "isonet-jepa-v3-vol:/checkpoints/v4/jepa_v4.pt",
+          "size_bytes": 32143073,
+          "sha256": "0a47a296d3ca9ee2bfb20281d06705ec1d3873e42949563ebfad93db5ed35cc7",
+          "params": 8027141,
+          "val_metrics": {
+            "dist_eq": 0.369,
+            "dist_neg": 1.201,
+            "margin": 0.831,
+            "cos_eq": 0.886,
+            "cos_gap": 0.444,
+            "halt_avg_T": 6.53,
+            "halt_margin": 0.862,
+            "halt_cos_gap": 0.472
+          }
+        },
+        "decoder_cost_and_full_aux": {
+          "local_path": "checkpoints/v4/decoder_v4.pt",
+          "modal_volume_path": "isonet-jepa-v3-vol:/checkpoints/v4/decoder_v4.pt",
+          "size_bytes": 23908661,
+          "sha256": "9ea2d786ce169eacb7f6f9a9f9f0d7adda763d5521bde566fbc53d863fd9c4ae",
+          "params": {
+            "decoder": 2907264,
+            "cost_head": 297603,
+            "energy_head": 665473,
+            "flow_head": 2098560
+          },
+          "note": "Trained on all 1.92M rows (val best_acc=83.7%, mae=[0.437, 0.333, 0.418]); includes full-1.92M-trained EquivEnergyHead & LatentFlowHead"
+        },
+        "aux_discrete_flow_heads": {
+          "local_path": "checkpoints/v4/aux_heads_v4.pt",
+          "modal_volume_path": "isonet-jepa-v3-vol:/checkpoints/v4/aux_heads_v4.pt",
+          "size_bytes": 22221729,
+          "sha256": "9f63a2ca442f2eee65c4e70c29ef0c7a611917fd130e839b975e2008a225d13d",
+          "params": {
+            "energy_head": 665473,
+            "flow_head": 2098560,
+            "discrete_flow": 2784128
+          },
+          "note": "Includes ASTRAL DiscreteASTFlow (bidirectional typed-hole span flow) + Energy (90.0% hard-neg acc) + Flow (cos=0.896)"
+        },
+        "jepa_history": {
+          "local_path": "checkpoints/v4/jepa_v4.history.json",
+          "modal_volume_path": "isonet-jepa-v3-vol:/checkpoints/v4/jepa_v4.history.json",
+          "size_bytes": 7977,
+          "sha256": "e4ba0e5ada81d9a09a7354083b95226864e9a9360550cf9e2ba45f136ec8d112"
+        }
+      },
+      "benchmarks": {
+        "all_verified_mode": "100% 64-bit Z3 QF_UFBV --trap-overflow (0 miscompilations)",
+        "real_milo_10_kernels_cranelift_saved_pct": 45.8,
+        "real_milo_10_kernels_egg_ext_saved_pct": 32.5,
+        "ood_big_150_trap_hybrid_time_saved_pct": 77.8,
+        "ood_big_150_trap_hybrid_space_saved_pct": 75.8,
+        "ood_big_150_trap_hybrid_dup_saved_pct": 79.8,
+        "ood_big_150_trap_beats_egg_ext": "73/150 (48.7%)",
+        "v4_test_150_trap_standalone_time_saved_pct": 57.8,
+        "v4_test_150_trap_hybrid_time_saved_pct": 74.7,
+        "v4_test_150_trap_hybrid_space_saved_pct": 70.2,
+        "v4_test_150_trap_hybrid_dup_saved_pct": 93.8,
+        "v4_test_150_trap_beats_egg_ext": "48/150 (32.0%)",
+        "real_milo_programs_v4_242_unbounded_egg_ext_dyn_pct": 0.39,
+        "real_milo_programs_v4_242_unbounded_jepa_max_dyn_pct": 3.75,
+        "real_milo_programs_v4_242_unbounded_hybrid_max_dyn_pct": 3.98,
+        "real_milo_programs_v4_242_unbounded_hybrid_improved": "44/242 (18.2%)",
+        "real_milo_programs_v4_242_bounded_egg_ext_dyn_pct": 0.49,
+        "real_milo_programs_v4_242_bounded_jepa_max_dyn_pct": 3.82,
+        "real_milo_programs_v4_242_bounded_hybrid_max_dyn_pct": 4.12,
+        "real_milo_programs_v4_242_bounded_hybrid_unwtd_pct": 4.31,
+        "real_milo_programs_v4_242_bounded_hybrid_improved": "55/242 (22.7%)",
+        "real_milo_bzip2_dyn_saved_pct": 6.29,
+        "real_milo_sqlite_dyn_saved_pct": 6.18,
+        "real_milo_chess_fast_dyn_saved_pct": 3.45
+      }
     }
   ]
 }

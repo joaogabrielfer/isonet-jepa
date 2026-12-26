@@ -12,6 +12,7 @@ Compares on the exact same real Milo programs (both unweighted and weighted by r
 from __future__ import annotations
 
 import argparse
+import gzip
 import json
 import statistics
 import time
@@ -29,8 +30,23 @@ from model.architecture import (
     LatentFlowHead,
     ModelConfig,
 )
+from model.discrete_flow import DiscreteASTFlow
 from model.superopt import superoptimize_program
 from model.verifier_client import VerifierClient
+
+
+def _normalize_bounds(raw_bounds) -> Optional[List[Optional[Tuple[int, int]]]]:
+    if not raw_bounds or not isinstance(raw_bounds, list):
+        return None
+    out: List[Optional[Tuple[int, int]]] = []
+    any_bound = False
+    for b in raw_bounds:
+        if isinstance(b, (list, tuple)) and len(b) == 2 and b[0] is not None and b[1] is not None:
+            out.append((int(b[0]), int(b[1])))
+            any_bound = True
+        else:
+            out.append(None)
+    return out if any_bound else None
 
 
 def main() -> None:
@@ -38,22 +54,33 @@ def main() -> None:
     parser.add_argument(
         "--programs-json",
         type=str,
-        default="/home/joaogabriel/.t3/worktrees/milo/superopt/superopt/data/programs.json",
+        default="data/milo_programs_v4.json",
     )
-    parser.add_argument("--jepa-ckpt", type=str, default="checkpoints/v3/jepa_v3.pt")
-    parser.add_argument("--dec-ckpt", type=str, default="checkpoints/v3/decoder_v3.pt")
-    parser.add_argument("--aux-ckpt", type=str, default="checkpoints/v3/aux_heads_v3.pt")
+    parser.add_argument("--jepa-ckpt", type=str, default="checkpoints/v4/jepa_v4.pt")
+    parser.add_argument("--dec-ckpt", type=str, default="checkpoints/v4/decoder_v4.pt")
+    parser.add_argument("--aux-ckpt", type=str, default="checkpoints/v4/aux_heads_v4.pt")
     parser.add_argument("--only-hot", action="store_true", help="Only evaluate regions with runs > 0")
+    parser.add_argument("--only-v4-ops", action="store_true", help="Only evaluate regions using v4 tokens (>= 108)")
+    parser.add_argument("--use-proven-ranges", action="store_true", help="Pass static proven_ranges as param_bounds to Z3")
+    parser.add_argument("--guided-egraph", action="store_true", help="Enable Omelette/EqiForge ML-guided e-graph seeds")
+    parser.add_argument("--prefer-dec-aux", action="store_true", help="Prefer Energy/Flow heads from decoder ckpt when present")
     parser.add_argument("--limit", type=int, default=0, help="0 = all matching regions")
     parser.add_argument("--out", type=str, default="runs/milo_real_cranelift_max.json")
     parser.add_argument("--ledger", type=str, default="data/selfplay_ledger.jsonl")
     args = parser.parse_args()
 
-    raw = json.loads(Path(args.programs_json).read_text())
+    p_path = Path(args.programs_json)
+    if p_path.suffix == ".gz":
+        with gzip.open(p_path, "rt", encoding="utf-8") as gz:
+            raw = json.load(gz)
+    else:
+        raw = json.loads(p_path.read_text())
     # Keep regions with core_tokens & type_tokens; prioritize by dynamic runs desc
     regions = [r for r in raw if r.get("core_tokens") and r.get("type_tokens")]
     if args.only_hot:
         regions = [r for r in regions if r.get("runs", 0) > 0]
+    if args.only_v4_ops:
+        regions = [r for r in regions if any(int(t) >= 108 for t in r["core_tokens"])]
     regions.sort(key=lambda r: (-int(r.get("runs", 0)), len(r["core_tokens"])))
     if args.limit > 0:
         regions = regions[: args.limit]
@@ -61,7 +88,11 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     jepa_ckpt = torch.load(args.jepa_ckpt, map_location=device, weights_only=False)
     dec_ckpt = torch.load(args.dec_ckpt, map_location=device, weights_only=False)
-    aux_ckpt = torch.load(args.aux_ckpt, map_location=device, weights_only=False)
+    aux_ckpt = (
+        torch.load(args.aux_ckpt, map_location=device, weights_only=False)
+        if args.aux_ckpt and Path(args.aux_ckpt).exists()
+        else None
+    )
 
     enc_cfg = ModelConfig.from_dict(jepa_ckpt["cfg"])
     dec_cfg = ModelConfig.from_dict(dec_ckpt["cfg"])
@@ -78,19 +109,52 @@ def main() -> None:
     cost_head.load_state_dict(dec_ckpt["cost_head_state_dict"])
     cost_head.eval()
 
-    energy_head = EquivEnergyHead(enc_cfg.d_model, hidden=enc_cfg.d_model).to(device)
-    energy_head.load_state_dict(aux_ckpt["energy_head_state_dict"])
-    energy_head.eval()
+    energy_src = (
+        dec_ckpt
+        if (args.prefer_dec_aux and "energy_head_state_dict" in dec_ckpt)
+        else (aux_ckpt if (aux_ckpt and "energy_head_state_dict" in aux_ckpt) else dec_ckpt)
+    )
+    flow_src = (
+        dec_ckpt
+        if (args.prefer_dec_aux and "flow_head_state_dict" in dec_ckpt)
+        else (aux_ckpt if (aux_ckpt and "flow_head_state_dict" in aux_ckpt) else dec_ckpt)
+    )
 
-    flow_head = LatentFlowHead(
-        enc_cfg.d_model, hidden=enc_cfg.d_model * 2, cost_dims=dec_cfg.cost_dims
-    ).to(device)
-    flow_head.load_state_dict(aux_ckpt["flow_head_state_dict"])
-    flow_head.eval()
+    energy_head: Optional[EquivEnergyHead] = None
+    if energy_src and "energy_head_state_dict" in energy_src:
+        energy_head = EquivEnergyHead(enc_cfg.d_model, hidden=enc_cfg.d_model).to(device)
+        energy_head.load_state_dict(energy_src["energy_head_state_dict"])
+        energy_head.eval()
+
+    flow_head: Optional[LatentFlowHead] = None
+    if flow_src and "flow_head_state_dict" in flow_src:
+        flow_head = LatentFlowHead(
+            enc_cfg.d_model, hidden=enc_cfg.d_model * 2, cost_dims=dec_cfg.cost_dims
+        ).to(device)
+        flow_head.load_state_dict(flow_src["flow_head_state_dict"])
+        flow_head.eval()
+
+    discrete_flow: Optional[DiscreteASTFlow] = None
+    if aux_ckpt and "discrete_flow_state_dict" in aux_ckpt:
+        discrete_flow = DiscreteASTFlow(
+            latent_dim=enc_cfg.d_model,
+            d_model=256,
+            layers=3,
+            heads=4,
+            ff=768,
+            max_seq_len=max(144, enc_cfg.max_seq_len),
+            cost_dims=dec_cfg.cost_dims,
+            vocab_version=getattr(enc_cfg, "vocab_version", 4),
+        ).to(device)
+        discrete_flow.load_state_dict(aux_ckpt["discrete_flow_state_dict"])
+        discrete_flow.eval()
 
     print(
         f"[milo-real-cranelift] Evaluating {len(regions)} real Milo regions "
-        f"(total dynamic runs={sum(int(r.get('runs', 0)) for r in regions):,}) "
+        f"(total dynamic runs={sum(int(r.get('runs', 0)) for r in regions):,}, "
+        f"vocab_v={dec_cfg.vocab_version}, energy={energy_head is not None}, "
+        f"flow={flow_head is not None}, discrete_flow={discrete_flow is not None}, "
+        f"proven_ranges={args.use_proven_ranges}, guided_egraph={args.guided_egraph}) "
         f"on {device} with Z3 --trap-overflow...",
         flush=True,
     )
@@ -103,6 +167,7 @@ def main() -> None:
             orig = [int(t) for t in r["core_tokens"]]
             ty = [int(t) for t in r["type_tokens"]]
             runs = int(r.get("runs", 0))
+            p_bounds = _normalize_bounds(r.get("proven_ranges")) if args.use_proven_ranges else None
             max_toks = min(128, max(84, len(orig) + 8))
 
             orig_info = verifier.cost(orig, probes=16)
@@ -112,12 +177,19 @@ def main() -> None:
             orig_peak = int(orig_info["peak_nodes"])
             orig_dup = int(orig_info.get("dup_count", 0))
             orig_cost = (orig_steps, orig_peak, orig_dup)
+            label_show = r.get("show") or (r.get("milo_fn", {}) or {}).get("name", "") or orig_info.get("pretty", "")
 
             def eval_proven(cand_toks: List[int]) -> Optional[Tuple[int, int, int, List[int]]]:
                 if cand_toks == orig:
                     return None
                 ver = verifier.verify(
-                    orig, cand_toks, probes=16, smt_prove=True, smt_timeout_ms=1500, trap_overflow=True
+                    orig,
+                    cand_toks,
+                    probes=16,
+                    smt_prove=True,
+                    smt_timeout_ms=1500,
+                    trap_overflow=True,
+                    param_bounds=p_bounds,
                 )
                 if ver.get("ok") and ver.get("smt_proven"):
                     return (
@@ -161,13 +233,14 @@ def main() -> None:
                     smt_prove=True,
                     trap_overflow=True,
                     max_perf=False,
+                    param_bounds=p_bounds,
                 )
                 if (jb.best_steps, jb.best_peak_nodes, jb.best_dup_count) < jb_best[:3]:
                     jb_best = (jb.best_steps, jb.best_peak_nodes, jb.best_dup_count, jb.best_tokens)
             except Exception:
                 pass
 
-            # 4. JEPA v3 Max (Flow + Energy + Multi-Loop + Multi-Round + beam=10)
+            # 4. JEPA Max (Flow + Energy + DiscreteASTFlow + Multi-Loop + Multi-Round + beam=10)
             jm_best = (orig_steps, orig_peak, orig_dup, orig)
             jm_ms = 0.0
             try:
@@ -186,7 +259,10 @@ def main() -> None:
                     trap_overflow=True,
                     energy_head=energy_head,
                     flow_head=flow_head,
+                    discrete_flow=discrete_flow,
+                    guided_egraph=args.guided_egraph,
                     max_perf=True,
+                    param_bounds=p_bounds,
                 )
                 jm_ms = jm.elapsed_ms
                 if (jm.best_steps, jm.best_peak_nodes, jm.best_dup_count) < jm_best[:3]:
@@ -213,8 +289,11 @@ def main() -> None:
                         trap_overflow=True,
                         energy_head=energy_head,
                         flow_head=flow_head,
+                        discrete_flow=discrete_flow,
+                        guided_egraph=args.guided_egraph,
                         max_perf=True,
                         rounds=1,
+                        param_bounds=p_bounds,
                     )
                     cand = eval_proven(j_after_e.best_tokens)
                     if cand is not None and cand[:3] < hyb_best[:3]:
@@ -232,9 +311,11 @@ def main() -> None:
 
             rows.append(
                 {
-                    "show": r.get("show", ""),
+                    "show": label_show,
                     "programs": r.get("programs", []),
                     "runs": runs,
+                    "has_v4_ops": any(t >= 108 for t in orig),
+                    "used_bounds": p_bounds is not None,
                     "tok_len": len(orig),
                     "orig_steps": orig_steps,
                     "orig_peak": orig_peak,
@@ -271,7 +352,8 @@ def main() -> None:
                                 "opt_steps": hyb_best[0],
                                 "beats_egg_ext": True,
                                 "trap_overflow": True,
-                                "show": r.get("show", ""),
+                                "used_bounds": p_bounds is not None,
+                                "show": label_show,
                             }
                         )
                         + "\n"

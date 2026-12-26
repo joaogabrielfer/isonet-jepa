@@ -1,7 +1,7 @@
 # Milo Compiler ↔ `isonet-jepa` Integration Status & Contract
 
 > **Audience:** Milo compiler agents (`milo` repo at `/home/joaogabriel/personal/programming/projects/milo`).  
-> **Last Updated:** Milo-Core v4 IR + Range-Conditioned Z3 (`param_bounds`) + `Div`/`Rem`/`Ne`/`Abs` + `pairs_json` ingestion ready (100% backwards-compatible with v3 token IDs `0..=107`).
+> **Last Updated:** **v4 Frontier (`16.8M` params) trained & benchmarked** — AC-JEPA + H-JEPA + ASTRAL `DiscreteASTFlow` + Range-Conditioned Z3 (`param_bounds`) + full Milo-Core v4 (`Div`/`Rem`/`Ne`/`Abs` + 16 real-Milo constants), 100% backwards-compatible with v3 token IDs `0..=107`.
 
 ---
 
@@ -11,15 +11,47 @@
 | :--- | :--- | :--- |
 | **Milo-Core v4 IR & Runtime** | **Ready** | Backwards-compatible 128-token vocab: v3 IDs `0..=107` unchanged; v4 adds `Div` (`108`), `Rem` (`109`), `Ne` (`110`), `Abs` (`111`), and 16 real-Milo constants (`112..=127`: `24, 48, 57, 65, 90, 97, 122, 2048, 16384, 32767, 32768, 16777216, 2^31-1, 2^31, 2^32-1, 2^32`) |
 | **Range-Conditioned 64-bit Z3 Verifier** | **Ready** | `target/release/verifier` JSONL RPC supports `trap_overflow: true` (exact `Add`/`Sub`/`Mul`/`Div`/`Rem`/`Neg`/`Abs` trapping) **AND** optional `param_bounds: [[lo, hi] \| null, ...]` emitting `(assert (and (bvsge arg_i lo) (bvsle arg_i hi)))` |
-| **Trained v3 + Flow/Energy Model (`~13M` params)** | **Ready** | `checkpoints/v3/jepa_v3.pt` + `decoder_v3.pt` + `aux_heads_v3.pt` (`EquivEnergyHead` + `LatentFlowHead`; auto-loaded in `superopt.py --max-perf`; v4 weights pending Milo's widened Cranelift data harvest) |
+| **Trained v4 Frontier Model (`16.8M` params)** | **Ready** | `checkpoints/v4/{jepa_v4.pt, decoder_v4.pt, aux_heads_v4.pt}` (trained on 2.0M v4 tuples including 178.7k real Milo + Z3-proven LLVM pairs). Use `decoder_v4.pt`'s 1.92M-trained `EquivEnergyHead` + `LatentFlowHead` alongside `aux_heads_v4.pt`'s `DiscreteASTFlow`. |
 | **Bidirectional `milo-bridge` Crate** | **Ready** | `milo-bridge/`: supports `Div`, `Rem`, `Ne`, `Abs`, `Min`, `Max` (native on `CraneliftNative`), arbitrary N-tuples (`>=2` via nested `Pair`), constant-pool lifting, and opaque-call lifting |
-| **Real-Data & LLVM-Pair Ingestion (`data-gen`)** | **Ready** | `target/release/data-gen --milo-kernels <programs.json> --pairs-json <llvm.pairs.json> --replay-ledger data/selfplay_ledger.jsonl` |
+| **Real-Data & LLVM-Pair Ingestion (`data-gen`)** | **Ready** | `target/release/data-gen --milo-kernels <programs.json> --pairs-json <pairs_v4.json> --external-repeat 10 --replay-ledger data/selfplay_ledger.jsonl` |
 | **Content-Addressed Proof Cache** | **Ready** | `milo-bridge/src/cache.rs`: 128-bit hash keyed by `(orig_tokens, trap_overflow, target)` → `< 0.01 ms` on repeat builds |
 
-### Proven Benchmark Numbers (100% Z3 `QF_UFBV`)
-- **OOD Depth 6–9 (150 unseen programs):** `Hybrid (egg(Core) + JEPA v3)` saves **`-78.3%` time**, **`-76.2%` peak space**, **`-81.9%` `dup_count`** (vs `egg(Extended)` `-68.1% / -66.8% / -70.9%`), strictly beating `egg(Extended)` on **`73/150` (`48.7%`)** in **`77.8 ms`** median (RTX 3050, Python).
-- **Milo Strict `--trap-overflow` (60 unseen test programs):** `Hybrid` saves **`-71.7%` time**, **`-67.6%` space**, **`-73.3%` dup**, strictly beating `egg(Extended)` on **`16/60` (`26.7%`)** with **0 miscompilations**.
-- **10 Hand-Written Real Milo Kernels (measured in actual Milo VM ops under `--trap-overflow`):** `Hybrid` saves **`-35.9%` VM ops** vs `egg(Extended)` **`-29.4%`**, while Z3 cleanly rejected all 4 subtle overflow traps (`(v+1)-1`, `--a`, `(a+b)+c`, `(x+4)-4`) and unsafe `x * 8 → x << 3`.
+### Proven v4 Frontier Benchmark Numbers (100% 64-bit Z3 `QF_UFBV --trap-overflow`, 0 Miscompilations)
+
+| Benchmark Suite | `egg(Extended)` + Z3 | **JEPA v4 Standalone** | **Hybrid v4 Max** | Highlight |
+| :--- | :---: | :---: | :---: | :--- |
+| **Real Milo `programs_v4.json` (242 hot regions, `158.9M` runs, unbounded Z3)** | `-0.39%` dyn (`26/242`) | **`-3.75%` dyn** (`34/242`) | **`-3.98%` dyn** (`44/242`) | **10.2× `egg`** in dynamic-run steps! |
+| **Real Milo `programs_v4.json` (242 hot regions, `+ proven_ranges` bounded Z3)** | `-0.49%` dyn (`36/242`) | **`-3.82%` dyn** (`40/242`) | **`-4.12%` dyn / `-4.31%` unwtd** (`55/242`) | `bzip2 -6.29%`, `sqlite -6.18%`, `chess/fast -3.45%` |
+| **10 Real Milo Kernels (`CraneliftNative`)** | `-32.5%` | — | **`-45.8%`** (`989 → 536`) | **+13.3 pp** over `egg(Ext)`, **+6.9 pp** over v3 |
+| **150 Unseen OOD Depth 6–9 (`bench_v3_big.parquet`)** | `-68.1%` time | `-51.7%` time | **`-77.8%` time / `-75.8%` space / `-79.8%` dup** | Strictly beats `egg(Ext)` on **`73/150 (48.7%)`** |
+| **150 Unseen v4 Test Split (`dataset_v4_2m.parquet`)** | `-67.3%` time | `-57.8%` time (`90.7%` imp) | **`-74.7%` time / `-70.2%` space / `-93.8%` dup** | Strictly beats `egg(Ext)` on **`48/150 (32.0%)`** |
+
+Notable real-Milo Z3-proven discoveries that `egg(Extended)` missed:
+- `memory.load32` (`12.8M` runs, `bzip2`/`sqlite`, unbounded): `(x % 4) == 0` → **`(x & 3) == 0`** (`-68.2%`, eliminates 64-bit `idiv`)
+- `word.ctz64` (`143k` runs, unbounded): `(let r = x % 2^32 in if r < 0 then r + 2^32 else r)` → **`x & 0xFFFFFFFF`** (`-85.3%`)
+- `word.ctz64` high-word (`54k` runs, unbounded): 1040-step floor-div by `2^32` → **`(x >> 32) & 0xFFFFFFFF`** (`-90.8%`)
+- `crc.step` (`442k` runs, `inflate`, unbounded): `(x / 2^24) * 2^24` → **`(x / 2^24) << 24`** (overflow-free proven!)
+- `tables.find_north` (`94k` runs, `chess/fast`, `proven_ranges`): `if y == 0 then 0 else ((y / x) % 16)` → **`(y / x) % 16`** (`-14.9%`, non-zero divisor proven!)
+
+### Switching Milo's `superopt/optimize.py` to v4 Checkpoints
+
+Load `checkpoints/v4/` instead of `checkpoints/v3/` (preferring `dec`'s 1.92M-trained `energy_head_state_dict`/`flow_head_state_dict` and optionally enabling `DiscreteASTFlow` + `param_bounds=proven_ranges`):
+
+```python
+enc = torch.load(HOME / "checkpoints/v4/jepa_v4.pt", map_location=device, weights_only=False)
+dec = torch.load(HOME / "checkpoints/v4/decoder_v4.pt", map_location=device, weights_only=False)
+aux = torch.load(HOME / "checkpoints/v4/aux_heads_v4.pt", map_location=device, weights_only=False)
+# Energy + Flow from `dec` (trained on all 1.92M rows); DiscreteASTFlow from `aux`:
+energy.load_state_dict(dec["energy_head_state_dict"])
+flow.load_state_dict(dec["flow_head_state_dict"])
+discrete_flow = DiscreteASTFlow(
+    latent_dim=enc_cfg.d_model, d_model=256, layers=3, heads=4, ff=768,
+    max_seq_len=max(144, enc_cfg.max_seq_len), cost_dims=dec_cfg.cost_dims,
+    vocab_version=getattr(enc_cfg, "vocab_version", 4),
+).to(device).eval()
+discrete_flow.load_state_dict(aux["discrete_flow_state_dict"])
+# Pass `discrete_flow=discrete_flow, param_bounds=proven_ranges` to `superoptimize_program(...)`!
+```
 
 ---
 
@@ -38,8 +70,7 @@ Milo does **not** need to wait for full M5 to hook into `--superopt` and start b
      - `MiloTarget::MiloVm` — emits strictly `milo-vm`-native ops (desugars `Min`/`Max`, rejects raw bitwise/SIMD).
      - `MiloTarget::CraneliftNative` — preserves bitwise, shift, min/max, and future `Vec2` SIMD ops.
 3. **Important Milo Semantic Guardrails (Already Enforced):**
-   - **64-bit signed trapping overflow:** ALWAYS pass `--trap-overflow` to `verifier` / `model.superopt_milo`. Never use wrapping mode for Milo codegen unless Milo adds explicit wrapping ops (`+%`, `-%`, `*%`).
-   - **Division/Remainder (`Div`/`Rem`):** Currently excluded from `Milo-Core v3` (avoiding div-by-zero & `i64::MIN / -1` traps); keep `Div`/`Rem` outside pure sub-DAGs or lift as `OpaqueCall` until v4 adds checked `Div`/`Rem`.
+   - **64-bit signed trapping overflow & division (`Div`/`Rem`/`Abs`):** ALWAYS pass `--trap-overflow` to `verifier` / `model.superopt_milo` (and optionally `param_bounds` from Milo's static range pass). `Milo-Core v4` natively includes `Div` (`108`), `Rem` (`109`), `Ne` (`110`), and `Abs` (`111`) with exact Z3 trapping semantics for division-by-zero, `i64::MIN / -1`, `i64::MIN % -1`, and `abs(i64::MIN)`.
    - **Opaque recursive calls:** Export recursive calls as `MiloExpr::OpaqueCall { callee, arg, ret_ty }` — `milo-bridge` lifts them as uninterpreted functions in Z3 `QF_UFBV` so outer algebraic/ADT cleanup is still 100% sound.
 
 ---

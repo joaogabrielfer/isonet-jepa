@@ -244,6 +244,7 @@ def superoptimize_program(
     guided_egraph: bool = False,
     max_perf: bool = False,
     rounds: int = 1,
+    param_bounds: Optional[List[Optional[Tuple[int, int]]]] = None,
 ) -> SuperoptResult:
     """Run batched KV-cached latent-space superoptimization + 64-bit Z3 verification.
 
@@ -388,6 +389,7 @@ def superoptimize_program(
                 smt_prove=smt_prove,
                 smt_timeout_ms=1200 if max_perf else 1000,
                 trap_overflow=trap_overflow,
+                param_bounds=param_bounds,
             )
             if not res.get("ok") or not res.get("fuzz_equiv"):
                 continue
