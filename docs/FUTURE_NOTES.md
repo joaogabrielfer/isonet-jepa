@@ -94,3 +94,37 @@ Synthesized from recent literature on *Latent Program Networks (LPN)*, *LoopForm
    - Use our frozen JEPA `CostHead` + `EquivEnergyHead` (and Cranelift CLIF cost model) to **schedule e-graph rewrites and guide extraction** inside `egg`, combining high-level algebraic/ADT rules and low-level Cranelift/SIMD ops in one unified e-graph without combinatorial blowup.
 7. **Cross-Modal Execution-Trace Grounding (`AC-JEPA`, `H-JEPA`, 2025–2026):**
    - Jointly anchor JEPA's symbolic AST latent against **real runtime `(input, output)` behavioral sample embeddings** harvested from Milo's `programs.json` (up to 32 real dynamic samples per region), plus hierarchical macro-region (allocation/control-flow) vs micro-expression (arithmetic/SIMD) latent scales.
+
+---
+
+## 6. Proof-Carrying Neural Compilation & Dynamic → Manual Memory Management (`v5+`)
+
+Real x86-64 `perf` profiling across 6 native Milo binaries (`docs/RESEARCH_LOG.md` Entry 11) proved that **33%–73% of all CPU cycles** sit inside `milo_native::runtime::unpack`, `tuple_get`, `Value::clone`, `value::free`, `drop_glue`, and heap `cells`/`malloc`/`cfree` — while pure scalar leaf expressions are already saturated (`+2.6%–3.2%` on `chess_fast`).
+
+To unlock **2×–5× whole-program speedups** without ever weakening our **Zero Miscompilations** invariant, we shift from *"AI invents raw AST tokens → Z3 proves end-to-end equivalence from scratch"* to **Proof-Carrying Neural Compilation**: *AI searches over structured transformations, invariants, guards, or memory plans, and a fast deterministic checker (Z3, type checker, or linear/region verifier) certifies 100% safety.*
+
+### A. Optimizing Beyond Monolithic Z3 Equivalence
+1. **Sound-by-Construction Rewrite Schedules / Tactics *(100% Sound — Highest Scale)***
+   - Train AST-JEPA policy heads to emit a **sequence of individually verified compiler passes/tactics** (e.g., `unbox(arg0) → worker_wrapper → inline(f) → fuse_loop → drop_rc(x) → vectorize(4)`). Because each primitive pass is proven sound once in the compiler, arbitrary multi-pass schedules over entire functions/modules are 100% sound by construction without end-to-end monolithic SMT proofs.
+2. **Neural Loop Invariants & Lock-Step Bisimulation *(100% Sound for Unbounded Loops)***
+   - The model proposes **both** the rewritten loop **and** a lock-step simulation invariant $I$ tying original and rewritten loop state together. Z3 only checks two fast loop-free obligations: **Base Case** ($i=0$) and **Inductive Step** ($I_k \implies I_{k+1}$).
+3. **Guarded / Speculative Optimization with Runtime Deoptimization *(100% Sound via 1 Check)***
+   - When a rewrite is valid under precondition $P$ (non-aliasing buffers, `rc == 1`, non-overflowing loop trip count `n < 2^30`, finite non-NaN floats), Z3 proves `P(inputs) => (orig == cand)`. The compiler emits a single fast guard outside the hot loop (`if P { fast_path() } else { fallback() }`).
+4. **Domain-Relaxed Equivalence Contracts *(Opt-In Soundness)***
+   - Explicit compiler/effect flags (`--fast-math`, M5 `!Panics` pure regions allowing reorder without preserving exact panic order) widen legal rewrites cleanly under user-declared contracts.
+5. **Bounded Model Checking (`k <= 16`) + Differential Fuzzing *(Advisory / Opt-In Only)***
+   - Never enabled silently under sound `--superopt`; reserved for `--superopt-suggest` human-reviewable refactors or offline research discovery.
+
+### B. Turning Dynamic Memory Management (RC) Into Static / Manual Memory Management
+Deciding optimal global memory layout, borrowing, reuse, and arena boundaries across a call graph is an **NP-hard optimization problem** (ideal for AST-JEPA + `perf` hardware rewards), whereas **verifying** memory safety of a proposed plan is a fast, deterministic $O(N)$ check:
+
+1. **Tier 1 — Neural Borrow / Ownership & Reuse Inference (Perceus++: Killing `Value::clone` & `value::free`):**
+   - AST-JEPA proposes per-parameter borrow/own and cell-reuse annotations across functions to minimize measured RC traffic (`17%–36%` of CPU in `chess_fast`/`bzip2`/`sqlite`).
+   - Milo's deterministic linear/ownership checker verifies zero use-after-free, zero double-free, and zero leaks before accepting.
+2. **Tier 2 — Learned Escape Analysis & Scoped Arena / Stack Promotion (`malloc`/`cfree` → Stack / Bump Arena):**
+   - Groups short-lived allocations (`cells::make_other`, `realloc`, `cfree`) into stack frames or scoped bump arenas (1-instruction pointer-bump allocation, zero per-object RC, 1-instruction bulk free at scope exit — integrating directly with Milo's `experiments/memory/examples/arena_types.milo`).
+   - Verified by a deterministic region/lifetime type checker (MLKit / Rust-style lifetimes) proving zero escaping pointers.
+3. **Tier 3 — Guarded In-Place Mutation (Functional Update → Imperative Loop):**
+   - Hoists a single `if is_unique(buf)` check outside hot functional update loops (`array.put`, board/tree updates), clones once only if shared, then runs raw unboxed in-place mutation with zero RC overhead inside the loop.
+4. **Tier 4 — Learned Representation Unboxing (Killing `milo_native::runtime::unpack` & `tuple_get` — `35%–49.5%` CPU):**
+   - Treats boxed `milo_vm::Value` vs. flat unboxed registers/structs/typed-arrays as an ML-guided worker-wrapper / layout optimization certified by Milo's own type checker — directly targeting the largest single runtime cost measured in Entry 11.
