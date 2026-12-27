@@ -13,14 +13,20 @@ except ImportError:
     z3 = None
 
 
-DEFAULT_VERIFIER_BIN = Path(__file__).resolve().parent.parent / "target" / "release" / "verifier"
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+RELEASE_VERIFIER_BIN = _REPO_ROOT / "target" / "release" / "verifier"
+DEBUG_VERIFIER_BIN = _REPO_ROOT / "target" / "debug" / "verifier"
+DEFAULT_VERIFIER_BIN = RELEASE_VERIFIER_BIN
 
 
 class VerifierClient:
-    """Maintains a persistent `target/release/verifier` subprocess over line-delimited JSON."""
+    """Maintains a persistent `target/release/verifier` (or debug fallback) JSONL subprocess."""
 
     def __init__(self, binary_path: str | Path = DEFAULT_VERIFIER_BIN):
-        self.binary_path = Path(binary_path)
+        resolved = Path(binary_path)
+        if not resolved.exists() and resolved == DEFAULT_VERIFIER_BIN and DEBUG_VERIFIER_BIN.exists():
+            resolved = DEBUG_VERIFIER_BIN
+        self.binary_path = resolved
         if not self.binary_path.exists():
             raise FileNotFoundError(
                 f"Verifier binary not found at {self.binary_path}. "
@@ -195,6 +201,122 @@ class VerifierClient:
                 "seed": seed,
             }
         )
+
+    def verify_memory_plan(
+        self,
+        num_params: int,
+        ops: List[Dict[str, Any]],
+        plan: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Certify a Phase B per-function ownership / Perceus-reuse / stack plan via Rust RPC.
+
+        Returns ``{"ok": True, "safe": bool[, "error": ...]}``.
+        """
+        resp = self._rpc(
+            {
+                "cmd": "verify_memory_plan",
+                "num_params": int(num_params),
+                "ops": ops,
+                "plan": plan,
+            }
+        )
+        if "ok" not in resp:
+            return {
+                "ok": False,
+                "safe": False,
+                "error": resp.get("message", "unknown error"),
+            }
+        return resp
+
+    def verify_array_equiv(
+        self,
+        orig: Dict[str, Any],
+        cand: Dict[str, Any],
+        guards: Optional[List[Dict[str, Any]]] = None,
+        timeout_ms: int = 1500,
+        trap_overflow: bool = True,
+        z3_bin: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Prove two symbolic array/scalar `ArrExpr`s equivalent via Z3 `QF_ABV`.
+
+        Returns ``{"ok": bool, "smt_proven": bool, "status": "unsat"|"sat"|"unknown"}``.
+        """
+        payload: Dict[str, Any] = {
+            "cmd": "verify_array_equiv",
+            "orig": orig,
+            "cand": cand,
+            "timeout_ms": int(timeout_ms),
+            "trap_overflow": bool(trap_overflow),
+        }
+        if guards is not None:
+            payload["guards"] = guards
+        if z3_bin is not None:
+            payload["z3_bin"] = z3_bin
+        resp = self._rpc(payload)
+        if "ok" not in resp:
+            return {
+                "ok": False,
+                "smt_proven": False,
+                "status": "unknown",
+                "error": resp.get("message", "unknown error"),
+            }
+        return resp
+
+    def verify_loop_bisim(
+        self,
+        spec: Optional[Dict[str, Any]] = None,
+        *,
+        orig: Optional[Dict[str, Any]] = None,
+        cand: Optional[Dict[str, Any]] = None,
+        invariant: Optional[Dict[str, Any]] = None,
+        params: Optional[List[str]] = None,
+        guards: Optional[List[Dict[str, Any]]] = None,
+        orig_loop: Optional[Dict[str, Any]] = None,
+        cand_loop: Optional[Dict[str, Any]] = None,
+        timeout_ms: int = 1500,
+        trap_overflow: bool = True,
+        z3_bin: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Prove two unbounded loops bisimilar via Z3 `QF_ABV` (base + step + exit).
+
+        Accepts either a full `LoopBisimulationSpec` dict via ``spec`` or flattened
+        ``orig``/``cand``/``invariant`` (aliases ``orig_loop``/``cand_loop``) plus
+        optional ``params``/``guards``. Returns
+        ``{"ok": bool, "smt_proven": bool, "base_ok": bool, "step_ok": bool, "exit_ok": bool}``.
+        """
+        payload: Dict[str, Any] = {
+            "cmd": "verify_loop_bisim",
+            "timeout_ms": int(timeout_ms),
+            "trap_overflow": bool(trap_overflow),
+        }
+        if spec is not None:
+            payload["spec"] = spec
+        else:
+            orig = orig if orig is not None else orig_loop
+            cand = cand if cand is not None else cand_loop
+            if orig is not None:
+                payload["orig"] = orig
+            if cand is not None:
+                payload["cand"] = cand
+            if invariant is not None:
+                payload["invariant"] = invariant
+            if params is not None:
+                payload["params"] = params
+            if guards is not None:
+                payload["guards"] = guards
+        if z3_bin is not None:
+            payload["z3_bin"] = z3_bin
+        resp = self._rpc(payload)
+        if "ok" not in resp:
+            return {
+                "ok": False,
+                "smt_proven": False,
+                "base_ok": False,
+                "step_ok": False,
+                "exit_ok": False,
+                "error": resp.get("message", "unknown error"),
+            }
+        return resp
 
     def close(self) -> None:
         if self._proc.poll() is None:

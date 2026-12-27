@@ -1,12 +1,13 @@
-use core_lang::{check_closed, detokenize_ids};
+use core_lang::{check_closed, detokenize_ids, verify_fn_memory_plan, FnMemoryPlan, MemoryOp};
 use data_gen::egraph::RuleSet;
 use data_gen::traces::{canonical_probes, run_execution_profile};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufWriter, Write};
 use verifier::{
     check_equiv_z3_with_bounds, compile_clif_cost, egg_extract_candidates, egg_superoptimize,
-    emit_equiv_smt2_with_bounds, fuzz_equiv_with_bounds, mcmc_superoptimize, BaselineResult,
-    ClifCost, FuzzOutcome, SmtOutcome,
+    emit_equiv_smt2_with_bounds, fuzz_equiv_with_bounds, mcmc_superoptimize,
+    verify_guarded_array_equiv_with_opts, verify_loop_bisim, ArrExpr, ArrGuard, BaselineResult,
+    ClifCost, FuzzOutcome, LoopBisimulationSpec, LoopSpec, SmtOutcome, V5BoolExpr,
 };
 
 #[derive(Deserialize)]
@@ -77,6 +78,43 @@ enum Request {
         #[serde(default = "default_seed")]
         seed: u64,
     },
+    VerifyMemoryPlan {
+        num_params: usize,
+        ops: Vec<MemoryOp>,
+        plan: FnMemoryPlan,
+    },
+    VerifyArrayEquiv {
+        orig: ArrExpr,
+        cand: ArrExpr,
+        #[serde(default)]
+        guards: Vec<ArrGuard>,
+        #[serde(default = "default_timeout_ms")]
+        timeout_ms: u64,
+        #[serde(default = "default_trap_true")]
+        trap_overflow: bool,
+        #[serde(default)]
+        z3_bin: Option<String>,
+    },
+    VerifyLoopBisim {
+        #[serde(default)]
+        spec: Option<LoopBisimulationSpec>,
+        #[serde(default)]
+        params: Vec<String>,
+        #[serde(default)]
+        guards: Vec<V5BoolExpr>,
+        #[serde(default, alias = "orig_loop")]
+        orig: Option<LoopSpec>,
+        #[serde(default, alias = "cand_loop")]
+        cand: Option<LoopSpec>,
+        #[serde(default)]
+        invariant: Option<V5BoolExpr>,
+        #[serde(default = "default_timeout_ms")]
+        timeout_ms: u64,
+        #[serde(default = "default_trap_true")]
+        trap_overflow: bool,
+        #[serde(default)]
+        z3_bin: Option<String>,
+    },
 }
 
 fn default_probes() -> usize {
@@ -102,6 +140,9 @@ fn default_seed() -> u64 {
 }
 fn default_trap_true() -> bool {
     true
+}
+fn default_timeout_ms() -> u64 {
+    1500
 }
 
 #[derive(Serialize)]
@@ -158,7 +199,87 @@ enum Response {
     },
 }
 
-fn handle_request(req: Request) -> Response {
+#[derive(Serialize)]
+#[serde(untagged)]
+enum WireResponse {
+    Legacy(Response),
+    VerifyMemoryPlan {
+        ok: bool,
+        safe: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    VerifyArrayEquiv {
+        ok: bool,
+        smt_proven: bool,
+        status: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    VerifyLoopBisim {
+        ok: bool,
+        smt_proven: bool,
+        base_ok: bool,
+        step_ok: bool,
+        exit_ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+fn legacy_error(message: impl Into<String>) -> WireResponse {
+    WireResponse::Legacy(Response::Error {
+        message: message.into(),
+    })
+}
+
+fn resolve_z3_bin(z3_bin: Option<String>) -> String {
+    if let Some(bin) = z3_bin {
+        if !bin.is_empty() {
+            return bin;
+        }
+    }
+    if let Ok(bin) = std::env::var("Z3_BIN") {
+        if !bin.is_empty() {
+            return bin;
+        }
+    }
+    let venv_z3 = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map(|p| p.join(".venv/bin/z3"));
+    if let Some(path) = venv_z3 {
+        if path.exists() {
+            return path.to_string_lossy().into_owned();
+        }
+    }
+    "z3".to_string()
+}
+
+fn parse_request_line(line: &str) -> Result<Request, serde_json::Error> {
+    // Fast path preserves exact legacy `"op"` behavior (including numeric map keys).
+    let first_err = match serde_json::from_str::<Request>(line) {
+        Ok(req) => return Ok(req),
+        Err(err) => err,
+    };
+    let mut value: serde_json::Value = match serde_json::from_str(line) {
+        Ok(value) => value,
+        Err(_) => return Err(first_err),
+    };
+    let Some(obj) = value.as_object_mut() else {
+        return Err(first_err);
+    };
+    if obj.contains_key("op") {
+        return Err(first_err);
+    }
+    let Some(cmd) = obj.remove("cmd") else {
+        return Err(first_err);
+    };
+    obj.insert("op".to_string(), cmd);
+    let mapped = serde_json::to_string(&value)?;
+    serde_json::from_str::<Request>(&mapped)
+}
+
+fn handle_request(req: Request) -> WireResponse {
     match req {
         Request::Verify {
             orig_tokens,
@@ -172,22 +293,22 @@ fn handle_request(req: Request) -> Response {
         } => {
             let orig = match detokenize_ids(&orig_tokens) {
                 Ok(e) => e,
-                Err(e) => return Response::Error { message: format!("orig detokenize: {e}") },
+                Err(e) => return legacy_error(format!("orig detokenize: {e}")),
             };
             let cand = match detokenize_ids(&cand_tokens) {
                 Ok(e) => e,
-                Err(e) => return Response::Error { message: format!("cand detokenize: {e}") },
+                Err(e) => return legacy_error(format!("cand detokenize: {e}")),
             };
             let cand_uses_simd = cand.uses_simd();
             let bounds_slice = param_bounds.as_deref();
 
             let fuzz = match fuzz_equiv_with_bounds(&orig, &cand, probes, fuel, bounds_slice) {
                 Ok(f) => f,
-                Err(e) => return Response::Error { message: format!("fuzz_equiv: {e}") },
+                Err(e) => return legacy_error(format!("fuzz_equiv: {e}")),
             };
 
             match fuzz {
-                FuzzOutcome::Counterexample { .. } => Response::VerifyOk {
+                FuzzOutcome::Counterexample { .. } => WireResponse::Legacy(Response::VerifyOk {
                     fuzz_equiv: false,
                     orig_steps: None,
                     cand_steps: None,
@@ -202,7 +323,7 @@ fn handle_request(req: Request) -> Response {
                     smt_outcome: None,
                     orig_pretty: orig.to_string(),
                     cand_pretty: cand.to_string(),
-                },
+                }),
                 FuzzOutcome::Equivalent {
                     orig_total_steps,
                     cand_total_steps,
@@ -232,7 +353,7 @@ fn handle_request(req: Request) -> Response {
                     } else {
                         None
                     };
-                    Response::VerifyOk {
+                    WireResponse::Legacy(Response::VerifyOk {
                         fuzz_equiv: true,
                         orig_steps: Some(orig_total_steps),
                         cand_steps: Some(cand_total_steps),
@@ -247,7 +368,7 @@ fn handle_request(req: Request) -> Response {
                         smt_outcome,
                         orig_pretty: orig.to_string(),
                         cand_pretty: cand.to_string(),
-                    }
+                    })
                 }
             }
         }
@@ -260,11 +381,11 @@ fn handle_request(req: Request) -> Response {
         } => {
             let expr = match detokenize_ids(&tokens) {
                 Ok(e) => e,
-                Err(e) => return Response::Error { message: format!("detokenize: {e}") },
+                Err(e) => return legacy_error(format!("detokenize: {e}")),
             };
             let ty = match check_closed(&expr) {
                 Ok(t) => t,
-                Err(e) => return Response::Error { message: format!("type_check: {e}") },
+                Err(e) => return legacy_error(format!("type_check: {e}")),
             };
             let clif = compile_clif_cost(&expr, trap_overflow).ok();
             let probe_list = canonical_probes(&ty, probes);
@@ -288,7 +409,7 @@ fn handle_request(req: Request) -> Response {
                     } else {
                         None
                     };
-                    Response::CostOk {
+                    WireResponse::Legacy(Response::CostOk {
                         static_steps: prof.static_steps,
                         total_trace_steps: prof.total_trace_steps,
                         peak_nodes: prof.max_peak_nodes,
@@ -299,9 +420,9 @@ fn handle_request(req: Request) -> Response {
                         size: expr.size(),
                         depth: expr.depth(),
                         pretty: expr.to_string(),
-                    }
+                    })
                 }
-                Err(e) => Response::Error { message: format!("eval: {e}") },
+                Err(e) => legacy_error(format!("eval: {e}")),
             }
         }
         Request::ClifCostBatch {
@@ -315,7 +436,7 @@ fn handle_request(req: Request) -> Response {
                     compile_clif_cost(&expr, trap_overflow).ok()
                 })
                 .collect();
-            Response::ClifCostBatchOk { costs }
+            WireResponse::Legacy(Response::ClifCostBatchOk { costs })
         }
         Request::Egg {
             tokens,
@@ -326,7 +447,7 @@ fn handle_request(req: Request) -> Response {
         } => {
             let expr = match detokenize_ids(&tokens) {
                 Ok(e) => e,
-                Err(e) => return Response::Error { message: format!("detokenize: {e}") },
+                Err(e) => return legacy_error(format!("detokenize: {e}")),
             };
             let rule_set = if extended {
                 RuleSet::Extended
@@ -334,10 +455,8 @@ fn handle_request(req: Request) -> Response {
                 RuleSet::Core
             };
             match egg_superoptimize(&expr, rule_set, probes, max_tokens, fuel) {
-                Some(result) => Response::BaselineOk { result },
-                None => Response::Error {
-                    message: "egg_superoptimize failed".to_string(),
-                },
+                Some(result) => WireResponse::Legacy(Response::BaselineOk { result }),
+                None => legacy_error("egg_superoptimize failed"),
             }
         }
         Request::EggCands {
@@ -348,7 +467,7 @@ fn handle_request(req: Request) -> Response {
         } => {
             let expr = match detokenize_ids(&tokens) {
                 Ok(e) => e,
-                Err(e) => return Response::Error { message: format!("detokenize: {e}") },
+                Err(e) => return legacy_error(format!("detokenize: {e}")),
             };
             let rule_set = if extended {
                 RuleSet::Extended
@@ -356,10 +475,8 @@ fn handle_request(req: Request) -> Response {
                 RuleSet::Core
             };
             match egg_extract_candidates(&expr, rule_set, max_tokens, k) {
-                Some(candidates) => Response::EggCandsOk { candidates },
-                None => Response::Error {
-                    message: "egg_extract_candidates failed".to_string(),
-                },
+                Some(candidates) => WireResponse::Legacy(Response::EggCandsOk { candidates }),
+                None => legacy_error("egg_extract_candidates failed"),
             }
         }
         Request::Mcmc {
@@ -372,12 +489,115 @@ fn handle_request(req: Request) -> Response {
         } => {
             let expr = match detokenize_ids(&tokens) {
                 Ok(e) => e,
-                Err(e) => return Response::Error { message: format!("detokenize: {e}") },
+                Err(e) => return legacy_error(format!("detokenize: {e}")),
             };
             match mcmc_superoptimize(&expr, budget, probes, max_tokens, fuel, seed) {
-                Some(result) => Response::BaselineOk { result },
-                None => Response::Error {
-                    message: "mcmc_superoptimize failed".to_string(),
+                Some(result) => WireResponse::Legacy(Response::BaselineOk { result }),
+                None => legacy_error("mcmc_superoptimize failed"),
+            }
+        }
+        Request::VerifyMemoryPlan {
+            num_params,
+            ops,
+            plan,
+        } => match verify_fn_memory_plan(num_params, &ops, &plan) {
+            Ok(()) => WireResponse::VerifyMemoryPlan {
+                ok: true,
+                safe: true,
+                error: None,
+            },
+            Err(error) => WireResponse::VerifyMemoryPlan {
+                ok: true,
+                safe: false,
+                error: Some(error),
+            },
+        },
+        Request::VerifyArrayEquiv {
+            orig,
+            cand,
+            guards,
+            timeout_ms,
+            trap_overflow,
+            z3_bin,
+        } => {
+            let z3 = resolve_z3_bin(z3_bin);
+            let timeout_ms = timeout_ms.min(u32::MAX as u64) as u32;
+            match verify_guarded_array_equiv_with_opts(
+                &orig,
+                &cand,
+                &guards,
+                &z3,
+                timeout_ms,
+                trap_overflow,
+            ) {
+                Ok(outcome) => WireResponse::VerifyArrayEquiv {
+                    ok: true,
+                    smt_proven: outcome.is_proven(),
+                    status: outcome.status_str().to_string(),
+                    error: None,
+                },
+                Err(e) => WireResponse::VerifyArrayEquiv {
+                    ok: false,
+                    smt_proven: false,
+                    status: "unknown".to_string(),
+                    error: Some(e.to_string()),
+                },
+            }
+        }
+        Request::VerifyLoopBisim {
+            spec,
+            params,
+            guards,
+            orig,
+            cand,
+            invariant,
+            timeout_ms,
+            trap_overflow,
+            z3_bin,
+        } => {
+            let spec = match spec {
+                Some(spec) => spec,
+                None => match (orig, cand, invariant) {
+                    (Some(orig), Some(cand), Some(invariant)) => LoopBisimulationSpec {
+                        params,
+                        guards,
+                        orig,
+                        cand,
+                        invariant,
+                    },
+                    _ => {
+                        return WireResponse::VerifyLoopBisim {
+                            ok: false,
+                            smt_proven: false,
+                            base_ok: false,
+                            step_ok: false,
+                            exit_ok: false,
+                            error: Some(
+                                "verify_loop_bisim requires `spec` or `orig`/`cand`/`invariant`"
+                                    .to_string(),
+                            ),
+                        };
+                    }
+                },
+            };
+            let z3 = resolve_z3_bin(z3_bin);
+            let timeout_ms = timeout_ms.min(u32::MAX as u64) as u32;
+            match verify_loop_bisim(&spec, &z3, timeout_ms, trap_overflow) {
+                Ok(proof) => WireResponse::VerifyLoopBisim {
+                    ok: true,
+                    smt_proven: proof.proven,
+                    base_ok: matches!(proof.base, SmtOutcome::ProvenEquivalent),
+                    step_ok: matches!(proof.step, SmtOutcome::ProvenEquivalent),
+                    exit_ok: matches!(proof.exit, SmtOutcome::ProvenEquivalent),
+                    error: None,
+                },
+                Err(e) => WireResponse::VerifyLoopBisim {
+                    ok: false,
+                    smt_proven: false,
+                    base_ok: false,
+                    step_ok: false,
+                    exit_ok: false,
+                    error: Some(e.to_string()),
                 },
             }
         }
@@ -395,11 +615,9 @@ fn main() -> io::Result<()> {
         if trimmed.is_empty() {
             continue;
         }
-        let resp = match serde_json::from_str::<Request>(trimmed) {
+        let resp = match parse_request_line(trimmed) {
             Ok(req) => handle_request(req),
-            Err(e) => Response::Error {
-                message: format!("invalid JSON request: {e}"),
-            },
+            Err(e) => legacy_error(format!("invalid JSON request: {e}")),
         };
         serde_json::to_writer(&mut out, &resp)?;
         out.write_all(b"\n")?;

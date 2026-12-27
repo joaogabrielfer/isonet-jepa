@@ -12,6 +12,8 @@ pub enum SmtError {
     Type(#[from] core_lang::TypeError),
     #[error("type mismatch between original ({orig}) and candidate ({cand})")]
     TypeMismatch { orig: Type, cand: Type },
+    #[error("sort mismatch between original ({orig}) and candidate ({cand})")]
+    SortMismatch { orig: String, cand: String },
     #[error("unsupported higher-order signature for QF_UFBV SMT encoding: {0}")]
     UnsupportedSignature(Type),
     #[error("symbolic normalization exceeded step budget")]
@@ -30,6 +32,22 @@ pub enum SmtOutcome {
     Disproven { model: String },
     /// Solver returned `unknown` or timed out.
     Unknown { detail: String },
+}
+
+impl SmtOutcome {
+    /// Whether Z3 discharged the query as `unsat` (equivalence proven).
+    pub fn is_proven(&self) -> bool {
+        matches!(self, Self::ProvenEquivalent)
+    }
+
+    /// Canonical SMT-LIB2 solver status label (`"unsat"`, `"sat"`, or `"unknown"`).
+    pub fn status_str(&self) -> &'static str {
+        match self {
+            Self::ProvenEquivalent => "unsat",
+            Self::Disproven { .. } => "sat",
+            Self::Unknown { .. } => "unknown",
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

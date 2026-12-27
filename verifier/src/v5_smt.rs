@@ -831,3 +831,279 @@ pub fn check_loop_bisimulation_z3(
         proven,
     })
 }
+
+/// Prove two unbounded loops equivalent via a lock-step invariant ([`verify_loop_bisim`] alias
+/// over [`check_loop_bisimulation_z3`] with the same `base`/`step`/`exit` obligations).
+pub fn verify_loop_bisim(
+    spec: &LoopBisimulationSpec,
+    z3_bin: &str,
+    timeout_ms: u32,
+    trap_overflow: bool,
+) -> Result<LoopProofResult, SmtError> {
+    check_loop_bisimulation_z3(spec, z3_bin, timeout_ms, trap_overflow)
+}
+
+/// Symbolic array-equivalence expression: either a 64-bit integer term (which may load from
+/// arrays) or a 64-bit array term (which may store into arrays).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "sort", rename_all = "snake_case")]
+pub enum ArrExpr {
+    Int { expr: V5IntExpr },
+    Mem { expr: V5MemExpr },
+}
+
+impl ArrExpr {
+    pub fn int(expr: V5IntExpr) -> Self {
+        Self::Int { expr }
+    }
+
+    pub fn mem(expr: V5MemExpr) -> Self {
+        Self::Mem { expr }
+    }
+
+    pub fn sort_name(&self) -> &'static str {
+        match self {
+            Self::Int { .. } => "int",
+            Self::Mem { .. } => "mem",
+        }
+    }
+}
+
+impl From<V5IntExpr> for ArrExpr {
+    fn from(expr: V5IntExpr) -> Self {
+        Self::int(expr)
+    }
+}
+
+impl From<V5MemExpr> for ArrExpr {
+    fn from(expr: V5MemExpr) -> Self {
+        Self::mem(expr)
+    }
+}
+
+/// Runtime guard `P(inputs)` for guarded array equivalence (`P => orig == cand`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "guard", rename_all = "snake_case")]
+pub enum ArrGuard {
+    Eq { a: V5IntExpr, b: V5IntExpr },
+    Ne { a: V5IntExpr, b: V5IntExpr },
+    Lt { a: V5IntExpr, b: V5IntExpr },
+    Le { a: V5IntExpr, b: V5IntExpr },
+    InBounds { idx: V5IntExpr, len: V5IntExpr },
+    NoAlias {
+        base_a: V5IntExpr,
+        len_a: V5IntExpr,
+        base_b: V5IntExpr,
+        len_b: V5IntExpr,
+    },
+    MemEq { a: V5MemExpr, b: V5MemExpr },
+    /// Arbitrary boolean predicate escape hatch.
+    Bool { expr: V5BoolExpr },
+}
+
+impl From<ArrGuard> for V5BoolExpr {
+    fn from(guard: ArrGuard) -> Self {
+        match guard {
+            ArrGuard::Eq { a, b } => V5BoolExpr::eq(a, b),
+            ArrGuard::Ne { a, b } => V5BoolExpr::ne(a, b),
+            ArrGuard::Lt { a, b } => V5BoolExpr::lt(a, b),
+            ArrGuard::Le { a, b } => V5BoolExpr::le(a, b),
+            ArrGuard::InBounds { idx, len } => V5BoolExpr::in_bounds(idx, len),
+            ArrGuard::NoAlias {
+                base_a,
+                len_a,
+                base_b,
+                len_b,
+            } => V5BoolExpr::NoAlias {
+                base_a: Box::new(base_a),
+                len_a: Box::new(len_a),
+                base_b: Box::new(base_b),
+                len_b: Box::new(len_b),
+            },
+            ArrGuard::MemEq { a, b } => V5BoolExpr::MemEq(Box::new(a), Box::new(b)),
+            ArrGuard::Bool { expr } => expr,
+        }
+    }
+}
+
+impl From<V5BoolExpr> for ArrGuard {
+    fn from(expr: V5BoolExpr) -> Self {
+        Self::Bool { expr }
+    }
+}
+
+fn collect_int_vars(
+    expr: &V5IntExpr,
+    int_vars: &mut std::collections::BTreeSet<String>,
+    mem_vars: &mut std::collections::BTreeSet<String>,
+) {
+    match expr {
+        V5IntExpr::Var(v) => {
+            int_vars.insert(v.clone());
+        }
+        V5IntExpr::Int(_) => {}
+        V5IntExpr::Add(a, b)
+        | V5IntExpr::Sub(a, b)
+        | V5IntExpr::Mul(a, b)
+        | V5IntExpr::BitAnd(a, b)
+        | V5IntExpr::BitOr(a, b)
+        | V5IntExpr::BitXor(a, b)
+        | V5IntExpr::Shl(a, b)
+        | V5IntExpr::Shr(a, b) => {
+            collect_int_vars(a, int_vars, mem_vars);
+            collect_int_vars(b, int_vars, mem_vars);
+        }
+        V5IntExpr::Ite(c, t, f) => {
+            collect_bool_vars(c, int_vars, mem_vars);
+            collect_int_vars(t, int_vars, mem_vars);
+            collect_int_vars(f, int_vars, mem_vars);
+        }
+        V5IntExpr::Load { mem, idx } => {
+            collect_mem_vars(mem, int_vars, mem_vars);
+            collect_int_vars(idx, int_vars, mem_vars);
+        }
+        V5IntExpr::CheckedLoad { mem, len, idx } => {
+            collect_mem_vars(mem, int_vars, mem_vars);
+            collect_int_vars(len, int_vars, mem_vars);
+            collect_int_vars(idx, int_vars, mem_vars);
+        }
+    }
+}
+
+fn collect_mem_vars(
+    expr: &V5MemExpr,
+    int_vars: &mut std::collections::BTreeSet<String>,
+    mem_vars: &mut std::collections::BTreeSet<String>,
+) {
+    match expr {
+        V5MemExpr::Var(m) => {
+            mem_vars.insert(m.clone());
+        }
+        V5MemExpr::Store { mem, idx, val } => {
+            collect_mem_vars(mem, int_vars, mem_vars);
+            collect_int_vars(idx, int_vars, mem_vars);
+            collect_int_vars(val, int_vars, mem_vars);
+        }
+        V5MemExpr::CheckedStore { mem, len, idx, val } => {
+            collect_mem_vars(mem, int_vars, mem_vars);
+            collect_int_vars(len, int_vars, mem_vars);
+            collect_int_vars(idx, int_vars, mem_vars);
+            collect_int_vars(val, int_vars, mem_vars);
+        }
+        V5MemExpr::Ite(c, t, f) => {
+            collect_bool_vars(c, int_vars, mem_vars);
+            collect_mem_vars(t, int_vars, mem_vars);
+            collect_mem_vars(f, int_vars, mem_vars);
+        }
+    }
+}
+
+fn collect_bool_vars(
+    expr: &V5BoolExpr,
+    int_vars: &mut std::collections::BTreeSet<String>,
+    mem_vars: &mut std::collections::BTreeSet<String>,
+) {
+    match expr {
+        V5BoolExpr::Bool(_) => {}
+        V5BoolExpr::Eq(a, b)
+        | V5BoolExpr::Ne(a, b)
+        | V5BoolExpr::Lt(a, b)
+        | V5BoolExpr::Le(a, b) => {
+            collect_int_vars(a, int_vars, mem_vars);
+            collect_int_vars(b, int_vars, mem_vars);
+        }
+        V5BoolExpr::MemEq(a, b) => {
+            collect_mem_vars(a, int_vars, mem_vars);
+            collect_mem_vars(b, int_vars, mem_vars);
+        }
+        V5BoolExpr::And(a, b) | V5BoolExpr::Or(a, b) => {
+            collect_bool_vars(a, int_vars, mem_vars);
+            collect_bool_vars(b, int_vars, mem_vars);
+        }
+        V5BoolExpr::Not(a) => collect_bool_vars(a, int_vars, mem_vars),
+        V5BoolExpr::InBounds { idx, len } => {
+            collect_int_vars(idx, int_vars, mem_vars);
+            collect_int_vars(len, int_vars, mem_vars);
+        }
+        V5BoolExpr::NoAlias {
+            base_a,
+            len_a,
+            base_b,
+            len_b,
+        } => {
+            collect_int_vars(base_a, int_vars, mem_vars);
+            collect_int_vars(len_a, int_vars, mem_vars);
+            collect_int_vars(base_b, int_vars, mem_vars);
+            collect_int_vars(len_b, int_vars, mem_vars);
+        }
+    }
+}
+
+fn arr_expr_to_v5_program(expr: &ArrExpr, guards: &[V5BoolExpr]) -> V5Program {
+    let mut int_vars = std::collections::BTreeSet::new();
+    let mut mem_vars = std::collections::BTreeSet::new();
+    let (ret_int, ret_mem) = match expr {
+        ArrExpr::Int { expr } => {
+            collect_int_vars(expr, &mut int_vars, &mut mem_vars);
+            (Some(expr.clone()), None)
+        }
+        ArrExpr::Mem { expr } => {
+            collect_mem_vars(expr, &mut int_vars, &mut mem_vars);
+            (None, Some(expr.clone()))
+        }
+    };
+    for guard in guards {
+        collect_bool_vars(guard, &mut int_vars, &mut mem_vars);
+    }
+    V5Program {
+        int_params: int_vars.into_iter().collect(),
+        mem_params: mem_vars.into_iter().collect(),
+        guards: guards.to_vec(),
+        ret_int,
+        ret_mem,
+    }
+}
+
+/// Prove `orig == cand` for two symbolic array/scalar expressions under Z3 `QF_ABV`,
+/// with optional trapping-overflow semantics (defaults to `true` via [`verify_array_equiv`]).
+pub fn verify_guarded_array_equiv_with_opts(
+    orig: &ArrExpr,
+    cand: &ArrExpr,
+    guards: &[ArrGuard],
+    z3_bin: &str,
+    timeout_ms: u32,
+    trap_overflow: bool,
+) -> Result<SmtOutcome, SmtError> {
+    if orig.sort_name() != cand.sort_name() {
+        return Err(SmtError::SortMismatch {
+            orig: orig.sort_name().to_string(),
+            cand: cand.sort_name().to_string(),
+        });
+    }
+    let bool_guards: Vec<V5BoolExpr> = guards.iter().cloned().map(V5BoolExpr::from).collect();
+    let orig_prog = arr_expr_to_v5_program(orig, &bool_guards);
+    let cand_prog = arr_expr_to_v5_program(cand, &[]);
+    let smt2 = emit_v5_abv_smt2(&orig_prog, &cand_prog, trap_overflow);
+    run_z3_smt2(&smt2, z3_bin, timeout_ms)
+}
+
+/// Prove guarded array equivalence `P(guards) => (orig == cand)` with Z3 `QF_ABV`.
+pub fn verify_guarded_array_equiv(
+    orig: &ArrExpr,
+    cand: &ArrExpr,
+    guards: &[ArrGuard],
+    z3_bin: &str,
+    timeout_ms: u32,
+) -> Result<SmtOutcome, SmtError> {
+    verify_guarded_array_equiv_with_opts(orig, cand, guards, z3_bin, timeout_ms, true)
+}
+
+/// Prove unguarded array equivalence `orig == cand` with Z3 `QF_ABV`.
+pub fn verify_array_equiv(
+    orig: &ArrExpr,
+    cand: &ArrExpr,
+    z3_bin: &str,
+    timeout_ms: u32,
+) -> Result<SmtOutcome, SmtError> {
+    verify_guarded_array_equiv(orig, cand, &[], z3_bin, timeout_ms)
+}

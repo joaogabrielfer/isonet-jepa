@@ -12,6 +12,8 @@ pub use smt::{
     emit_equiv_smt2_with_bounds, emit_equiv_smt2_with_opts, SmtError, SmtOutcome,
 };
 pub use v5_smt::{
-    check_loop_bisimulation_z3, check_v5_abv_z3, emit_v5_abv_smt2, LoopBisimulationSpec,
-    LoopProofResult, LoopSpec, V5BoolExpr, V5IntExpr, V5MemExpr, V5Program,
+    check_loop_bisimulation_z3, check_v5_abv_z3, emit_v5_abv_smt2, verify_array_equiv,
+    verify_guarded_array_equiv, verify_guarded_array_equiv_with_opts, verify_loop_bisim, ArrExpr,
+    ArrGuard, LoopBisimulationSpec, LoopProofResult, LoopSpec, V5BoolExpr, V5IntExpr, V5MemExpr,
+    V5Program,
 };

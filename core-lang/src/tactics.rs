@@ -283,6 +283,63 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// Local-index map key accepting both JSON integer keys and stringified integer keys
+/// (serde's internally-tagged enum buffering represents numeric map keys as strings).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct UsizeMapKey(usize);
+
+impl<'de> Deserialize<'de> for UsizeMapKey {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct KeyVisitor;
+        impl<'de> serde::de::Visitor<'de> for KeyVisitor {
+            type Value = UsizeMapKey;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "a local index (integer or stringified integer)")
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                usize::try_from(v)
+                    .map(UsizeMapKey)
+                    .map_err(|_| E::custom("local index out of range"))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                usize::try_from(v)
+                    .map(UsizeMapKey)
+                    .map_err(|_| E::custom("local index out of range"))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+                s.parse::<usize>()
+                    .map(UsizeMapKey)
+                    .map_err(|_| E::custom(format!("invalid local index '{s}'")))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, s: String) -> Result<Self::Value, E> {
+                self.visit_str(&s)
+            }
+        }
+        deserializer.deserialize_any(KeyVisitor)
+    }
+}
+
+fn deserialize_usize_keyed_map<'de, D, V>(
+    deserializer: D,
+) -> Result<BTreeMap<usize, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    V: Deserialize<'de>,
+{
+    let raw: Option<BTreeMap<UsizeMapKey, V>> = Option::deserialize(deserializer)?;
+    Ok(raw
+        .map(|map| map.into_iter().map(|(key, val)| (key.0, val)).collect())
+        .unwrap_or_default())
+}
+
 /// Ownership convention for a function parameter in a [`FnMemoryPlan`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -314,13 +371,13 @@ pub struct FnMemoryPlan {
     #[serde(default)]
     pub param_modes: Vec<ParamMode>,
     /// Storage/allocation strategy for each allocated local (`Heap` if omitted).
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_usize_keyed_map")]
     pub alloc_modes: BTreeMap<usize, AllocMode>,
     /// Whether the return value should be unboxed to flat registers.
     #[serde(default)]
     pub unbox_return: Option<bool>,
     /// Mapping `local -> drop_after_stmt` (drop the local after executing that op index).
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default, deserialize_with = "deserialize_usize_keyed_map")]
     pub drop_points: BTreeMap<usize, usize>,
 }
 
