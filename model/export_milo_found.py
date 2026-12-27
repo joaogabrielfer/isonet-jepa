@@ -61,6 +61,9 @@ def main() -> None:
     parser.add_argument("--programs-json", type=str, default="data/milo_programs_v4.json")
     parser.add_argument("--out", type=str, default="runs/found_v4_beast.jsonl.gz")
     parser.add_argument("--limit", type=int, default=150)
+    parser.add_argument("--ab-files", type=str, nargs="*", default=None)
+    parser.add_argument("--include-selfplay", action="store_true", default=True)
+    parser.add_argument("--no-selfplay", dest="include_selfplay", action="store_false")
     args = parser.parse_args()
 
     raw = json.loads(Path(args.programs_json).read_text())
@@ -105,12 +108,15 @@ def main() -> None:
             if info.get("clif"):
                 valid_hot.append(r)
 
-        ab_files = [
-            ("runs/milo_clif_phase1_ab.json", "phase1"),
-            ("runs/milo_clif_creative_rest_ab.json", "creative_rest"),
-            ("runs/milo_clif_dpo_aliens_ab.json", "dpo_aliens"),
-            ("runs/milo_clif_full_beast_ab.json", "full_beast_trace_qd"),
-        ]
+        if args.ab_files:
+            ab_files = [(p, Path(p).stem) for p in args.ab_files]
+        else:
+            ab_files = [
+                ("runs/milo_clif_phase1_ab.json", "phase1"),
+                ("runs/milo_clif_creative_rest_ab.json", "creative_rest"),
+                ("runs/milo_clif_dpo_aliens_ab.json", "dpo_aliens"),
+                ("runs/milo_clif_full_beast_ab.json", "full_beast_trace_qd"),
+            ]
         for path_str, label in ab_files:
             p = Path(path_str)
             if not p.exists():
@@ -130,10 +136,11 @@ def main() -> None:
                             register_cand(entry, pc["tokens"], f"{label}_cand")
 
         # Also harvest self-play wins across the broader 1,200 leak-free Milo regions
-        for sp_path, label in [
+        sp_sources = [
             ("data/grpo_clif_wins.jsonl", "selfplay_grpo"),
             ("data/grpo_clif_wins_kl.jsonl", "selfplay_grpo_kl"),
-        ]:
+        ] if args.include_selfplay else []
+        for sp_path, label in sp_sources:
             p = Path(sp_path)
             if not p.exists():
                 continue

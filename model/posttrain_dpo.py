@@ -161,9 +161,9 @@ def main() -> None:
     parser.add_argument("--replay-limit", type=int, default=30000)
     parser.add_argument("--jepa-ckpt", type=str, default="checkpoints/v4/jepa_v4.pt")
     parser.add_argument("--dec-ckpt", type=str, default="checkpoints/v4/decoder_v4.pt")
-    parser.add_argument("--clif-heads-ckpt", type=str, default="checkpoints/v4/clif_heads_v4.pt")
+    parser.add_argument("--clif-heads-ckpt", type=str, default="")
     parser.add_argument("--out-dec", type=str, default="checkpoints/v4/decoder_v4_dpo.pt")
-    parser.add_argument("--out-clif", type=str, default="checkpoints/v4/clif_heads_v4_dpo.pt")
+    parser.add_argument("--out-clif", type=str, default="")
     parser.add_argument("--genius-ratio", type=float, default=0.35)
     parser.add_argument("--steps", type=int, default=800)
     parser.add_argument("--batch-size", type=int, default=64)
@@ -219,7 +219,7 @@ def main() -> None:
 
     jepa_ckpt = torch.load(args.jepa_ckpt, map_location=device, weights_only=False)
     dec_ckpt = torch.load(args.dec_ckpt, map_location=device, weights_only=False)
-    clif_ckpt = torch.load(args.clif_heads_ckpt, map_location=device, weights_only=False)
+    clif_ckpt = torch.load(args.clif_heads_ckpt, map_location=device, weights_only=False) if args.clif_heads_ckpt else None
     enc_cfg = ModelConfig.from_dict(jepa_ckpt["cfg"])
     dec_cfg = ModelConfig.from_dict(dec_ckpt["cfg"])
 
@@ -237,11 +237,16 @@ def main() -> None:
     cost_head = CostHead(dec_cfg.d_model, hidden=dec_cfg.d_model, cost_dims=dec_cfg.cost_dims).to(device).eval()
     cost_head.load_state_dict(dec_ckpt["cost_head_state_dict"])
 
-    clif_cost_head = CostHead(enc_cfg.d_model, hidden=enc_cfg.d_model, cost_dims=3).to(device).eval()
-    clif_cost_head.load_state_dict(clif_ckpt["clif_cost_head_state_dict"])
-
-    clif_flow_head = LatentFlowHead(enc_cfg.d_model, hidden=enc_cfg.d_model * 2, cost_dims=3).to(device)
-    clif_flow_head.load_state_dict(clif_ckpt["clif_flow_head_state_dict"])
+    if clif_ckpt is not None:
+        clif_cost_head = CostHead(enc_cfg.d_model, hidden=enc_cfg.d_model, cost_dims=3).to(device).eval()
+        clif_cost_head.load_state_dict(clif_ckpt["clif_cost_head_state_dict"])
+        clif_flow_head = LatentFlowHead(enc_cfg.d_model, hidden=enc_cfg.d_model * 2, cost_dims=3).to(device)
+        clif_flow_head.load_state_dict(clif_ckpt["clif_flow_head_state_dict"])
+    else:
+        # Native Cranelift-aligned v5 checkpoint: cost_head & flow_head live directly inside dec_ckpt!
+        clif_cost_head = cost_head
+        clif_flow_head = LatentFlowHead(enc_cfg.d_model, hidden=enc_cfg.d_model * 2, cost_dims=dec_cfg.cost_dims).to(device)
+        clif_flow_head.load_state_dict(dec_ckpt["flow_head_state_dict"])
 
     # Pre-encode deduplicated ASTs once on CUDA
     all_origs = [x[0] for x in genius_pairs] + [x[0] for x in replay_items]
@@ -357,6 +362,8 @@ def main() -> None:
 
     out_dec_ckpt = dict(dec_ckpt)
     out_dec_ckpt["decoder_state_dict"] = {k: v.cpu() for k, v in decoder.state_dict().items()}
+    if clif_ckpt is None:
+        out_dec_ckpt["flow_head_state_dict"] = {k: v.cpu() for k, v in clif_flow_head.state_dict().items()}
     out_dec_ckpt["dpo_meta"] = {
         "expert_pairs": len(exp_pairs),
         "alien_pairs": len(alien_pairs),
@@ -368,12 +375,18 @@ def main() -> None:
         "final_pref_acc": round(dpo_acc_sum / args.steps, 4),
         "final_kl": round(kl_sum / args.steps, 4),
     }
+    Path(args.out_dec).parent.mkdir(parents=True, exist_ok=True)
     torch.save(out_dec_ckpt, args.out_dec)
 
-    out_clif_ckpt = dict(clif_ckpt)
-    out_clif_ckpt["clif_flow_head_state_dict"] = {k: v.cpu() for k, v in clif_flow_head.state_dict().items()}
-    torch.save(out_clif_ckpt, args.out_clif)
-    print(f"[dpo-rest] Saved -> {args.out_dec} & {args.out_clif} in {time.perf_counter() - t0:.1f}s", flush=True)
+    if args.out_clif:
+        out_clif_ckpt = dict(clif_ckpt) if clif_ckpt is not None else {
+            "cfg": enc_cfg.__dict__,
+            "clif_cost_head_state_dict": {k: v.cpu() for k, v in clif_cost_head.state_dict().items()},
+        }
+        out_clif_ckpt["clif_flow_head_state_dict"] = {k: v.cpu() for k, v in clif_flow_head.state_dict().items()}
+        Path(args.out_clif).parent.mkdir(parents=True, exist_ok=True)
+        torch.save(out_clif_ckpt, args.out_clif)
+    print(f"[dpo-rest] Saved -> {args.out_dec} (out_clif={args.out_clif or 'inlined'}) in {time.perf_counter() - t0:.1f}s", flush=True)
 
 
 if __name__ == "__main__":

@@ -44,8 +44,8 @@ def main() -> None:
     parser.add_argument("--baseline-ab", type=str, default="runs/milo_clif_phase1_ab.json")
     parser.add_argument("--jepa-ckpt", type=str, default="checkpoints/v4/jepa_v4.pt")
     parser.add_argument("--dec-ckpt", type=str, required=True)
-    parser.add_argument("--aux-ckpt", type=str, default="checkpoints/v4/aux_heads_v4.pt")
-    parser.add_argument("--clif-heads-ckpt", type=str, default="checkpoints/v4/clif_heads_v4.pt")
+    parser.add_argument("--aux-ckpt", type=str, default="")
+    parser.add_argument("--clif-heads-ckpt", type=str, default="")
     parser.add_argument("--label", type=str, default="v4 Phase1+GRPO")
     parser.add_argument("--creative-search", action="store_true", help="Enable A5 trace seeds + A6 stepping-stone search")
     parser.add_argument("--limit", type=int, default=150)
@@ -63,8 +63,8 @@ def main() -> None:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     jepa_ckpt = torch.load(args.jepa_ckpt, map_location=device, weights_only=False)
     dec_ckpt = torch.load(args.dec_ckpt, map_location=device, weights_only=False)
-    aux_ckpt = torch.load(args.aux_ckpt, map_location=device, weights_only=False)
-    clif_ckpt = torch.load(args.clif_heads_ckpt, map_location=device, weights_only=False)
+    aux_ckpt = torch.load(args.aux_ckpt, map_location=device, weights_only=False) if args.aux_ckpt else None
+    clif_ckpt = torch.load(args.clif_heads_ckpt, map_location=device, weights_only=False) if args.clif_heads_ckpt else None
 
     enc_cfg = ModelConfig.from_dict(jepa_ckpt["cfg"])
     dec_cfg = ModelConfig.from_dict(dec_ckpt["cfg"])
@@ -84,23 +84,28 @@ def main() -> None:
     flow_head = LatentFlowHead(enc_cfg.d_model, hidden=enc_cfg.d_model * 2, cost_dims=dec_cfg.cost_dims).to(device).eval()
     flow_head.load_state_dict(dec_ckpt["flow_head_state_dict"])
 
-    clif_cost_head = CostHead(enc_cfg.d_model, hidden=enc_cfg.d_model, cost_dims=3).to(device).eval()
-    clif_cost_head.load_state_dict(clif_ckpt["clif_cost_head_state_dict"])
+    if clif_ckpt is not None:
+        clif_cost_head = CostHead(enc_cfg.d_model, hidden=enc_cfg.d_model, cost_dims=3).to(device).eval()
+        clif_cost_head.load_state_dict(clif_ckpt["clif_cost_head_state_dict"])
+        clif_flow_head = LatentFlowHead(enc_cfg.d_model, hidden=enc_cfg.d_model * 2, cost_dims=3).to(device).eval()
+        clif_flow_head.load_state_dict(clif_ckpt["clif_flow_head_state_dict"])
+    else:
+        clif_cost_head = cost_head
+        clif_flow_head = flow_head
 
-    clif_flow_head = LatentFlowHead(enc_cfg.d_model, hidden=enc_cfg.d_model * 2, cost_dims=3).to(device).eval()
-    clif_flow_head.load_state_dict(clif_ckpt["clif_flow_head_state_dict"])
-
-    discrete_flow = DiscreteASTFlow(
-        latent_dim=enc_cfg.d_model,
-        d_model=256,
-        layers=3,
-        heads=4,
-        ff=768,
-        max_seq_len=max(144, enc_cfg.max_seq_len),
-        cost_dims=dec_cfg.cost_dims,
-        vocab_version=getattr(enc_cfg, "vocab_version", 4),
-    ).to(device).eval()
-    discrete_flow.load_state_dict(aux_ckpt["discrete_flow_state_dict"])
+    discrete_flow = None
+    if aux_ckpt is not None and "discrete_flow_state_dict" in aux_ckpt:
+        discrete_flow = DiscreteASTFlow(
+            latent_dim=enc_cfg.d_model,
+            d_model=256,
+            layers=3,
+            heads=4,
+            ff=768,
+            max_seq_len=max(144, enc_cfg.max_seq_len),
+            cost_dims=dec_cfg.cost_dims,
+            vocab_version=getattr(enc_cfg, "vocab_version", 4),
+        ).to(device).eval()
+        discrete_flow.load_state_dict(aux_ckpt["discrete_flow_state_dict"])
 
     t0 = time.perf_counter()
     rows = []

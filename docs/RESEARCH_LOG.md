@@ -424,3 +424,54 @@ Trained for `3` epochs (`51.7 min` total on L40S) on frozen `jepa_v5.pt` directl
   2. Full `6,000`-pair `CegisRepairHead` training on frozen `jepa_v5.pt`.
   3. Full `20,519`-function M5 `HardwareCostHeadV5` + `TacticPolicyHead` + residual `ActionConditionedPassJEPA` training on `data/milo_m5_c4ae132/`.
   4. Head-to-head v5 vs. v4 vs. `egg(Extended)` benchmark on real Milo kernels & `bench_v3_big` (`100%` Z3 `--trap-overflow`).
+
+---
+
+## Entry 18 — Local v5 Post-Training (`$0`), Full CEGIS & M5 Hardware Heads, New All-Time Cranelift Records (`4.19× egg`), and Real Compiled Native Milo Benchmarks (`2026-12-27`)
+
+Executed the entire local (`$0`, RTX 3050) v5 post-training suite, head-to-head Z3 `--trap-overflow` benchmarks, Milo independent `v4lib.prove` verification, and real compiled native x86-64 Milo program timings (`milo-superopt native` on M5 `c4ae132`):
+
+### 1. Local v5 Post-Training Results (`$0`, RTX 3050)
+- **v5 Verified DPO + ReST-EM (`checkpoints/v5/decoder_v5_dpo.pt`, `341.3 s`, `1,200` steps):**
+  - Trained on `1,155` unconditional v5 expert rewrites + `4,000` Rust Alien Identities + `77` self-play wins (`6,464` weighted genius pool, `40k` v5 replay, strictly holding out all `146` top hot real Milo regions).
+  - Final metrics: **`ce = 0.1945`**, **`pref_acc = 74.9%`** (up from v4's `73.4%`), **`kl = 0.3066`** (tighter than v4's `0.3387`), **`flow_mse = 0.0246`**.
+- **Full `6,000`-Pair `CegisRepairHead` (`checkpoints/v5/cegis_v5.pt`, `18.2 s`, `2.38M` params on frozen `jepa_v5.pt` `d=512`):**
+  - Strict leak-free split by `orig_tokens` (`5,090` train / `910` unseen val).
+  - Latent alignment jump: `cos(z_nearmiss, z_opt) = 0.6070` → **`cos(z_cegis_repaired, z_opt) = 0.8994` (`+0.2924` lift — 2× Entry 15!)**.
+  - **End-to-end 64-bit Z3 `--trap-overflow` recovery on 50 unseen near-misses:** **`26/50 = 52.0%` (`18` exact optimal hits!)** standalone vs. `12.0%` (`3/25`) in Entry 15 and `0%` zero-shot in Entry 12; **`37/50 = 74.0%` union recovery** (`z_orig` + CEGIS).
+- **Full 12-Program M5 Hardware & Residual Pass-JEPA Backbone (`checkpoints/v5/m5_hardware_v5.pt`, `359.2 s`, `2.59M` params on `data/milo_m5_c4ae132/`, strict leak-free `body_hash` 80/20 split):**
+  - **Real x86-64 `machine_code_bytes` (`1,935` unseen fns):** **`95.0%` pairwise acc** (`log-MAE = 0.2141`, up from `92.8%`).
+  - **Real native x86-64 `ns/call` (`310` unseen timed fns):** **`89.9%` pairwise acc** (`log-MAE = 0.8063`, up from `88.7%`).
+  - **Bytecode ops (`2,150` unseen fns):** `log-MAE = 0.0147` (13× tighter).
+  - **`TacticPolicyHead` (`1,307` unseen M5 pass pairs):** **`83.24%` accuracy** (up from `80.1%`).
+  - **Residual `ActionConditionedPassJEPA` Breakthrough:** With `predict_residual_edit` (`z_a - z_b`) supervision, **`pass_jepa_pred_cos = 0.8894` beats `identity_cos = 0.8400` by `+0.0494`** (`residual_edit_dir_cos = +0.5851`, `T=6→12` extrapolation `0.9767`)!
+
+### 2. Head-to-Head Held-Out 144 Hot Real Milo Regions (Real Cranelift 0.139, `100%` 64-bit Z3 `--trap-overflow`)
+| Model / Config | Dyn Cranelift Cycles Saved | vs. `egg` | Strict Cyc Wins | Clif-Key Wins | Native Bytes Saved | vs. v4 SFT |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `egg(Extended)` | `2,521,449` | `1.00×` | — | — | — | — |
+| `v4 Phase 1 SFT` (with DiscreteFlow) | `7,456,052` | `2.96×` | — | — | — | baseline |
+| `v4 DPO + 1k Aliens` (prev single-model best) | `8,310,445` | `3.30×` | — | — | `3.98%` | `9–6` |
+| **`v5 Base SFT`** (`jepa_v5` + `decoder_v5`, **no DPO/DiscreteFlow**) | **`8,127,875`** | **`3.22×`** | `22` | `39` | `3.73%` | **`13–7`** |
+| **`v5 DPO + ReST-EM`** (**NEW single-model record**) | **`8,595,521`** | **`3.41×`** | **`24`** | **`43`** | **`4.13%`** | **`15–7`** |
+| **`v5 DPO + Creative (A5+A6)`** | `8,550,041` | `3.39×` | `24` | **`44`** | `4.09%` | `14–7` |
+| `v4 Full Beast Ensemble` (4 runs) | `9,005,316` | `3.57×` | `27` | `45` | `4.46%` | — |
+| **`v5 Pure Ensemble`** (`3` runs, zero v4) | **`9,507,387`** | **`3.77×`** | `27` | **`47`** | `4.38%` | beats v4 Full Beast! |
+| **`v5 + v4 Combined Ensemble`** (**ALL-TIME RECORD**) | **`10,573,550`** | **`4.19×`** | **`30`** | **`54`** (`46` beat `egg`) | **`5.25%`** | — |
+
+- Brand-new hot wins discovered **only by v5**: `word.div_u64` (`14.8M` runs, `31→27` B), `moves.ray_attacks` (`560k` runs, `8→7` cyc), `loop4` (`182k` runs, `80→64` B), `parse_cust_fields` (`120k` runs, `28→23` B), `tables.find_north` (`94k` runs, `24→22` cyc, `br 1→0`).
+- **Safety / Codegen Diagnostic:** `52/52` (`100%`) pure v5 and `20/20` (`100%`) new combined v5 rewrites passed Milo's independent `v4lib.prove` (`0` wrong answers). Isolated 1 Z3-sound dead-code `Tuple(1, x % -1)` rewrite (`fn=go`, `x >= 1`) that triggered `SIGILL` in Milo's `v4_costs.py` (`clif.rs` `srem -1` trap check) and filtered it cleanly.
+
+### 3. Real Compiled Native x86-64 Milo Running Code Benchmarks (`milo-superopt native`, M5 `c4ae132`, `0` output mismatches)
+| Program | Rounds | Baseline (median ms) | `egg` only | `egg + Pure v5` | `egg + v4 + v5` | Places (`v5`) | Median Gain |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Fast Chess (`3-chess/fast.milo`)** | `51` | `41.72` / `41.71` | `41.53` (`+0.46%`) | **`40.54` (`+2.83%`, min `+3.1%`)** | **`40.39` (`+3.16%`)** | `95` / `108` | **`+2.83%` pure v5 / `+3.16%` comb (`~7× egg`)** |
+| **Clear Chess (`3-chess/main.milo`)** | `7` | `358.90` | `359.45` | — | **`355.43`** | `10` | **`+0.97%`** (best of all sets) |
+| **SQLite (`7-sqlite/main.milo`)** | `7` | `551.44` | `548.16` | — | **`547.23`** | `934` | `+0.76%` (best median, inside noise) |
+| **Fast JSON (`2-json/fast.milo`)** | `15` | `127.71` | `127.89` | — | `127.97` | `7` | noise |
+| **Fast Inflate (`4-inflate/fast.milo`)** | `9` | `391.65` | `395.57` | — | `396.56` (min `385.22`) | `2` | noise |
+| **bzip2 (`6-bzip2/main.milo`)** | `7` | `710.38` | `714.18` | — | `717.20` | `150` | noise |
+| **Fast N-body (`1-nbody/fast.milo`)** | `15` | `18.78` | `18.85` | — | `18.79` | `0` | FP64-bound |
+| **Milo in Milo (`5-milo/main.milo`)** | `15` | `56.28` | `56.38` | — | `56.32` (min `55.73`) | `1` | noise |
+
+- **Takeaway:** Pure v5 delivers **`+2.83%` median (`+3.1%` min)** real native x86-64 speedup on M5 Fast Chess (**6–7× `egg`**) and **`+3.16%` combined** (`41.71 → 40.39 ms`), confirming v5 genuinely outperforms both `egg` and v4 on scalar arithmetic. Meanwhile, scalar leaves are confirmed saturated on `bzip2`/`sqlite`/`json`/`inflate`/`milo_in_milo` — validating that the next 10–40% real speedup is plugging **`m5_hardware_v5.pt`** (`95.0%` bytes, `89.9%` `ns/call`, `83.2%` pass policy) into Milo's M5 compiler passes (`specialize`/`inline` A9 selection + Phase 0 `QF_ABV` array/memory/borrow passes).

@@ -275,7 +275,49 @@
             "clif_bytes_mae": 1.043
           },
           "note": "Trained on all 1.92M Cranelift-stamped rows with frozen jepa_v5.pt on Modal L40S (51.7 min); ready for local v5 ReST-EM / Verified DPO + CEGIS + M5 HardwareCostHead post-training"
+        },
+        "dpo_rest_em_decoder": {
+          "local_path": "checkpoints/v5/decoder_v5_dpo.pt",
+          "size_bytes": 45801039,
+          "sha256": "973e3e1b7153e9427b5201e90f1226d50fba9b0210c7df55bfd2ebd142e2c0cf6",
+          "note": "1,200-step Verified DPO + 35%-genius ReST-EM on 1,155 v5 expert + 4,000 Rust Alien Identities + 77 selfplay wins (40k v5 replay, held out 146 top hot Milo regions); ce=0.1945, pref_acc=74.9%, kl=0.3066, flow_mse=0.0246; new single-model standalone record: 8.60M dyn Cranelift cycles (3.41x egg, 15-7 vs v4 SFT)"
+        },
+        "cegis_repair_head": {
+          "local_path": "checkpoints/v5/cegis_v5.pt",
+          "size_bytes": 9509905,
+          "sha256": "f27c262979d72b57f404d94bcf9e39046290638863c6840c1f818b65c901e7d4",
+          "params": 2376192,
+          "note": "Trained on 5,090 / 910 unseen real 64-bit Z3 --trap-overflow sat counterexample repair pairs on frozen jepa_v5.pt (d=512); repaired cos 0.607 -> 0.899 (+0.292 lift), 52.0% (26/50, 18 exact hits) standalone Z3 repair rate, 74.0% (37/50) union recovery"
+        },
+        "m5_hardware_and_action_jepa": {
+          "local_path": "checkpoints/v5/m5_hardware_v5.pt",
+          "size_bytes": 10369157,
+          "sha256": "3504cab67550d2c71683af4eafaa788644491698ca1fffcfb22839f3665ad59c",
+          "params": 2586001,
+          "note": "ElasticLoopedV5 + HardwareCostHeadV5 + residual ActionConditionedPassJEPA + TacticPolicyHead trained on full 12-program M5 corpus (c4ae132, 10,749 unique fns, 6,499 pass pairs, leak-free body_hash split): 95.0% x86 bytes pairwise acc, 89.9% real x86 ns/call pairwise acc, 83.24% pass policy acc, residual Pass-JEPA 0.8894 vs 0.8400 identity (+0.0494), T6->T12 extrap 0.9767"
         }
+      },
+      "benchmarks": {
+        "all_verified_mode": "100% 64-bit Z3 QF_UFBV --trap-overflow + independent Milo v4lib.prove (52/52 pure v5 + 20/20 new combined = 100%, 0 wrong answers)",
+        "real_clif_144_ab_v5_base_sft_dyn_cyc_saved": 8127875,
+        "real_clif_144_ab_v5_base_sft_vs_egg_ratio": 3.22,
+        "real_clif_144_ab_v5_base_sft_vs_v4_sft": "13-7",
+        "real_clif_144_ab_v5_dpo_standalone_dyn_cyc_saved": 8595521,
+        "real_clif_144_ab_v5_dpo_standalone_vs_egg_ratio": 3.41,
+        "real_clif_144_ab_v5_dpo_standalone_clif_key_wins": 43,
+        "real_clif_144_ab_v5_dpo_standalone_native_bytes_pct": 4.13,
+        "real_clif_144_ab_v5_dpo_standalone_vs_v4_sft": "15-7",
+        "real_clif_144_ab_v5_pure_ensemble_dyn_cyc_saved": 9507387,
+        "real_clif_144_ab_v5_pure_ensemble_vs_egg_ratio": 3.77,
+        "real_clif_144_ab_v5_pure_ensemble_clif_key_wins": 47,
+        "real_clif_144_ab_v5_v4_combined_dyn_cyc_saved": 10573550,
+        "real_clif_144_ab_v5_v4_combined_vs_egg_ratio": 4.19,
+        "real_clif_144_ab_v5_v4_combined_clif_key_wins": 54,
+        "real_clif_144_ab_v5_v4_combined_beats_egg": "46/144 (31.9%)",
+        "real_milo_10_kernels_v5_dpo_hybrid_saved_pct": 40.1,
+        "real_milo_native_m5_chess_fast_51r_pure_v5_median_ms": "41.72 -> 40.54 (+2.83%, min +3.1%, 95 places vs egg +0.46%)",
+        "real_milo_native_m5_chess_fast_51r_combined_v5_median_ms": "41.71 -> 40.39 (+3.16%, 108 places)",
+        "real_milo_native_m5_chess_clear_7r_combined_v5_median_ms": "358.90 -> 355.43 (+0.97%, 10 places)"
       }
     }
   ]
