@@ -208,6 +208,75 @@
         "real_milo_sqlite_dyn_saved_pct": 6.18,
         "real_milo_chess_fast_dyn_saved_pct": 3.45
       }
+    },
+    {
+      "version": "v5-cranelift-loopformer",
+      "git_commit": "927a92a",
+      "dataset": {
+        "name": "dataset_v5_2m.parquet",
+        "modal_volume_path": "isonet-jepa-v3-vol:/data/v5/dataset_v5_2m.parquet",
+        "rows": 2000000,
+        "splits": {
+          "train": 1921905,
+          "val": 40515,
+          "test": 37580
+        },
+        "rules": "Milo-Core v4/v5 (128 tokens), 100% Z3-sound, leak-free behavior_hash split, all 3.03M unique ASTs stamped with real Cranelift 0.139 [clif_cycles, clif_cells+branches, native_bytes]"
+      },
+      "architecture": {
+        "encoder": "Scaled LoopFormer Elastic-Depth Looped AST-JEPA + H-JEPA Hierarchical Pooling + AC-JEPA TraceSignatureEncoder + TreePos (d_model=512, 2 shared layers, T~U(4,8) T-BPTT=4, auto-halting eps=0.08)",
+        "decoder": "Cranelift-Aligned 3-Axis Cost-Conditioned KV-Cached Transformer (dec_d_model=320, 3 layers, cost_dims=3, use_clif_costs=True)",
+        "cost_head": "3-Head MLP predicting Cranelift 0.139 [log1p(clif_cycles), log1p(clif_cells+branches), log1p(native_bytes)]",
+        "aux_heads": "EquivEnergyHead (1.18M) + LatentFlowHead (3.72M)",
+        "total_params": 25617417
+      },
+      "artifacts": {
+        "jepa_backbone": {
+          "local_path": "checkpoints/v5/jepa_v5.pt",
+          "modal_volume_path": "isonet-jepa-v3-vol:/checkpoints/v5/jepa_v5.pt",
+          "size_bytes": 56740853,
+          "sha256": "36e2e584a38a9aff78dfd2c1f4e8d3af6aa0f19ef2dd8c135c88949b02ded0e5",
+          "params": 14176261,
+          "epochs": 5,
+          "val_metrics": {
+            "val_loss": 4.214,
+            "dist_eq": 0.359,
+            "dist_best": 0.364,
+            "dist_neg": 1.221,
+            "margin": 0.862,
+            "cos_eq": 0.867,
+            "cos_neg": 0.385,
+            "cos_gap": 0.482,
+            "std": 0.965,
+            "halt_avg_T": 7.0,
+            "halt_loss": 4.315,
+            "halt_std": 0.977,
+            "best_score": 0.913
+          }
+        },
+        "decoder_cost_and_aux": {
+          "local_path": "checkpoints/v5/decoder_v5.pt",
+          "modal_volume_path": "isonet-jepa-v3-vol:/checkpoints/v5/decoder_v5.pt",
+          "size_bytes": 45804635,
+          "sha256": "14a9c0253c0da47b0570b3d85a11ae8a2c8ca32da389857f2ddb5b497b525d38",
+          "params": {
+            "decoder": 6015488,
+            "cost_head": 527875,
+            "energy_head": 1182209,
+            "flow_head": 3715584
+          },
+          "epochs": 3,
+          "use_clif_costs": true,
+          "val_metrics": {
+            "dec_loss": 0.7391,
+            "best_acc": 0.837,
+            "clif_time_mae": 0.907,
+            "clif_space_mae": 0.770,
+            "clif_bytes_mae": 1.043
+          },
+          "note": "Trained on all 1.92M Cranelift-stamped rows with frozen jepa_v5.pt on Modal L40S (51.7 min); ready for local v5 ReST-EM / Verified DPO + CEGIS + M5 HardwareCostHead post-training"
+        }
+      }
     }
   ]
 }

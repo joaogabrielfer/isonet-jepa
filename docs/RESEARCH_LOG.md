@@ -390,3 +390,37 @@ Completed all 5 Pre-Modal local (`$0`) data & trainer upgrades and uploaded the 
    - Key diagnostic finding: out of `633,981` rows where both `anchor` and `best` lower to Cranelift, **`391,980` (`61.8%`) are strictly faster** and **`215,201` (`33.9%`) were exact Cranelift no-ops** — now eliminated from Epoch 1 via `--use-clif-costs` in `model/dataset.py` & `model/train_decoder.py`!
 5. **Residual `ActionConditionedPassJEPA` + `std.*` Builtins:**
    - Added `predict_residual_edit` (`z_a - z_b` edit-vector supervision) in `model/v5_architecture.py` & `model/verify_v5_local.py`, plus explicit `STD_BUILTIN` tokenization for `c4ae132`'s 21 pure `std.*` builtins.
+
+---
+
+## Entry 17 — Full v5 Cloud Pre-Training Complete on Modal L40S (`25.6M` Params, Cranelift-Aligned, New Best Val Separation) (`2026-12-27`)
+
+Trained and verified the full **v5** 2-stage cloud backbone on **Modal NVIDIA L40S** (`modal_train_v5.py`, `isonet-jepa-v3-vol:/checkpoints/v5/`) with per-epoch atomic checkpoints, immediate `vol.commit()` persistence, `--resume` recovery, and `--grad-accum 2` (`batch_size=192`, `384` effective):
+
+### 1. Stage 1A — Scaled LoopFormer AST-JEPA (`checkpoints/v5/jepa_v5.pt`, `14.18M` params, `d_model=512`, `T~U(4,8)`, `T-BPTT=4`)
+Trained for `5` full epochs across all `1,921,905` leak-free training rows (`12,000` val, `tree_pos + ac_jepa + hier_pool + LoopFormer shortcut`). Monotonic validation improvement across every single epoch:
+| Epoch | Val Loss (`T=4`) | Val `dist_eq` | Val `dist_neg` | **Val `dist_gap`** | Val `cos_eq` | Val `cos_neg` | **Val `cos_gap`** | Val `std` (`halt_std`) |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 1 | `6.540` | `0.484` | `0.741` | `+0.256` | `0.822` | `0.677` | `+0.145` | `0.899` (`0.848`) |
+| 2 | `5.212` | `0.448` | `1.012` | `+0.564` | `0.830` | `0.544` | `+0.286` | `0.945` (`0.936`) |
+| 3 | `4.459` | `0.394` | `1.103` | `+0.709` | `0.843` | `0.459` | `+0.384` | `0.936` (`0.954`) |
+| 4 | `4.366` | `0.379` | `1.202` | `+0.823` | `0.860` | `0.403` | `+0.457` | `0.963` (`0.980`) |
+| **5** | **`4.214`** | **`0.359`** | **`1.221`** | **`+0.862`** | **`0.867`** | **`0.385`** | **`+0.482`** | **`0.965` (`0.977`)** |
+
+- **vs. v4 (`d_model=384`, `8.03M` params):** Beat v4 on every validation separation metric (`dist_eq: 0.369 → 0.359`, `dist_gap: +0.831 → +0.862`, `cos_gap: +0.444 → +0.482`, `best_score = +0.913`) while preserving `std=0.965` / `halt_std=0.977` isotropy!
+- **Resilience proved in production:** Mid-Epoch-5 Modal spot preemption lost zero completed epochs thanks to per-epoch `vol.commit()` + `--resume`, resuming cleanly from Epoch 4 (`jepa_v5.latest.pt`) to finish Epoch 5 + Stage 2 unattended.
+
+### 2. Stage 2 — Cranelift-Aligned 3-Axis Decoder + Aux Heads (`checkpoints/v5/decoder_v5.pt`, `11.44M` params, `use_clif_costs=True`)
+Trained for `3` epochs (`51.7 min` total on L40S) on frozen `jepa_v5.pt` directly against real **Cranelift 0.139 `[clif_cycles, clif_cells+branches, native_bytes]`** targets (`D_psi=6.02M`, `C_omega=528K`, `E_equiv=1.18M`, `Flow=3.72M`):
+| Epoch | Train `dec_loss` | **Val `dec_loss`** | Train `best_acc` | **Val `best_acc`** | Val Cranelift `time_mae` | Val `space_mae` | Val `bytes_mae` |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| 1 | `0.9339` | `0.8309` | `79.2%` | `80.4%` | `0.981` | `0.789` | `1.139` |
+| 2 | `0.7133` | `0.7676` | `83.8%` | `82.9%` | `0.961` | `0.800` | `1.099` |
+| **3** | **`0.6597`** | **`0.7391`** | **`85.1%`** | **`83.7%`** | **`0.907`** | **`0.770`** | **`1.043`** |
+
+- Both `jepa_v5.pt` (`54.1 MiB`, SHA-256 `36e2e584...`) and `decoder_v5.pt` (`43.7 MiB`, SHA-256 `14a9c025...`) downloaded locally, load-verified, and registered in `checkpoints/MANIFEST.json`.
+- **Ready for local (`$0`, RTX 3050) v5 post-training & evaluation:**
+  1. v5 Verified DPO + ReST-EM on the expanded `1,426` expert rewrites + `4,000` Alien Identities (`5,426` total Z3+Cranelift wins, `3.3×` v4!).
+  2. Full `6,000`-pair `CegisRepairHead` training on frozen `jepa_v5.pt`.
+  3. Full `20,519`-function M5 `HardwareCostHeadV5` + `TacticPolicyHead` + residual `ActionConditionedPassJEPA` training on `data/milo_m5_c4ae132/`.
+  4. Head-to-head v5 vs. v4 vs. `egg(Extended)` benchmark on real Milo kernels & `bench_v3_big` (`100%` Z3 `--trap-overflow`).
