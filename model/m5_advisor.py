@@ -48,6 +48,7 @@ def generate_pass_plan(
     inline_boost_prob: float = 0.45,
     inline_boost_limit: int = 36,
     default_small: int = 12,
+    inline_max_added: int = 400,
 ) -> Dict[str, object]:
     t0 = time.perf_counter()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -178,7 +179,7 @@ def generate_pass_plan(
         },
         "defaults": {
             "inline_small_limit": default_small,
-            "inline_max_added": 400,
+            "inline_max_added": inline_max_added,
             "allow_specialize": True,
         },
         "by_hash": plan_fns,
@@ -199,7 +200,10 @@ def main() -> None:
     parser.add_argument("--max-spec-bytes", type=float, default=480.0)
     parser.add_argument("--min-spec-prob", type=float, default=0.30)
     parser.add_argument("--inline-boost-bytes", type=float, default=180.0)
+    parser.add_argument("--inline-boost-prob", type=float, default=0.45)
     parser.add_argument("--inline-boost-limit", type=int, default=36)
+    parser.add_argument("--default-small", type=int, default=12)
+    parser.add_argument("--inline-max-added", type=int, default=400)
     args = parser.parse_args()
 
     generate_pass_plan(
@@ -210,7 +214,10 @@ def main() -> None:
         max_spec_bytes=args.max_spec_bytes,
         min_spec_prob=args.min_spec_prob,
         inline_boost_bytes=args.inline_boost_bytes,
+        inline_boost_prob=args.inline_boost_prob,
         inline_boost_limit=args.inline_boost_limit,
+        default_small=args.default_small,
+        inline_max_added=args.inline_max_added,
     )
 
 

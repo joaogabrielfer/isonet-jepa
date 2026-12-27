@@ -475,3 +475,23 @@ Executed the entire local (`$0`, RTX 3050) v5 post-training suite, head-to-head 
 | **Milo in Milo (`5-milo/main.milo`)** | `15` | `56.28` | `56.38` | — | `56.32` (min `55.73`) | `1` | noise |
 
 - **Takeaway:** Pure v5 delivers **`+2.83%` median (`+3.1%` min)** real native x86-64 speedup on M5 Fast Chess (**6–7× `egg`**) and **`+3.16%` combined** (`41.71 → 40.39 ms`), confirming v5 genuinely outperforms both `egg` and v4 on scalar arithmetic. Meanwhile, scalar leaves are confirmed saturated on `bzip2`/`sqlite`/`json`/`inflate`/`milo_in_milo` — validating that the next 10–40% real speedup is plugging **`m5_hardware_v5.pt`** (`95.0%` bytes, `89.9%` `ns/call`, `83.2%` pass policy) into Milo's M5 compiler passes (`specialize`/`inline` A9 selection + Phase 0 `QF_ABV` array/memory/borrow passes).
+
+---
+
+## Entry 19 — First End-to-End M5 `--pass-plan` Native Benchmarks on Milo `eeb6425` (`+2.2%` on `bzip2` & `chess_clear`, I-Cache Bloat Fix on `sqlite`) (`2026-12-27`)
+
+Following our Section 4 handoff, Milo landed commit `eeb6425` (`Add --pass-plan for inline/specialize and fix clif srem -1 trap check`), matching our exact `model/m5_advisor.py` JSON schema (`defaults`, `by_hash`, `by_name`, `inline_limit`, `allow_specialize`). We benchmarked real compiled native x86-64 binaries (`milo build --pass-plan`, `100%` identical stdout verified on every variant) across all 6 big Milo benchmarks using two independent interleaved suites (`tools/bench_m5_pass_plan.py` & budget-capped MLGO `tools/tune_m5_pass_plan.py`):
+
+| Program | Interleaved Rounds | Baseline (med ms) | Best `--pass-plan` Variant | Best (med / min ms) | **Wall-Clock Gain (med / min)** | Binary Delta |
+| :--- | :---: | :---: | :--- | :---: | :---: | :---: |
+| **`bzip2`** (`6-bzip2/main.milo`) | `7` × 2 runs | `723.36` / `725.55` | `m5_inline_boost` / `mlgo_pgo_deep80` | **`707.53`** / **`709.69`** (`697.22` min) | **`+2.19%` / `+2.58%`** *(reproduced `+2.18%`)* | `+208 KiB` (`mlgo_pgo_deep80`) |
+| **`chess_clear`** (`3-chess/main.milo`) | `9` × 2 runs | `367.03` / `359.98` | `m5_aggressive` / `mlgo_static_top35` | **`358.61`** / **`354.76`** (`347.66` min) | **`+2.29%`** *(static `+1.45%` med / `+2.34%` min)* | **`-3 KiB` smaller** (`mlgo_static_top35`) |
+| **`chess_fast`** (`3-chess/fast.milo`) | `25` × 2 runs | `37.32` / `37.36` | `m5_aggressive` / `mlgo_pgo_deep80` | **`36.98`** / **`37.14`** (`35.29` min) | **`+0.91%` / `+1.76%`** *(+`2.15%` min)* | `+2–11 KiB` |
+| **`inflate_fast`** (`4-inflate/fast.milo`) | `9` × 2 runs | `387.92` / `381.63` | `m5_aggressive` / `mlgo_static_top60` | `383.01` / `384.36` | `+1.27%` run 1 / `-0.72%` run 2 (noise) | `+26 KiB` |
+| **`json_fast`** (`2-json/fast.milo`) | `15` × 2 runs | `209.96` / `213.32` | `mlgo_static_top60` / `mlgo_icache_lean` | `212.83` / `212.43` | `+0.23%` to `+0.42%` (noise) | `-0.7 KiB` |
+| **`sqlite`** (`7-sqlite/main.milo`) | `7` × 2 runs | `587.93` / `598.22` | `mlgo_static_top60` (capped) | `598.56` *(vs `603.20` uncapped)* | `0.0%` *(fixed `-2.60%` `+4.84 MiB` bloat!)* | `+33 KiB` *(vs `+4.84 MiB`)* |
+
+### Key Architectural Findings
+1. **First-ever real native speedup on `bzip2` (`+2.2%`, reproduced twice) and `+1.5%–2.3%` on `chess_clear` (with a smaller binary!)** — directly from `m5_hardware_v5.pt` lifting Milo's hardcoded `SMALL=12` inline gate selectively while pruning bloated specializations.
+2. **I-cache budgeting matters on large programs:** Uncapped `default_small=24` bloated `sqlite` (`7,579` fns) by `+4.84 MiB` (`-2.60%` regression); capping boosted callees to top-$K$ (`mlgo_static_top60`, `default_small=12`) shrank growth to `+33 KiB` and completely eliminated the regression.
+3. **Clear empirical ceiling of `inline` + `specialize` alone (~`2–3%`):** Even with deep selective inlining (`limit=200`, `max_added=3000`), `inline` + `specialize` alone cannot touch the remaining **`11%–27%` `value::free`/`drop_glue` allocation overhead** or **array/loop bounds checks** — proving that the next real `10%–30%+` jump requires new transform passes in `milo-opt`/`milo-native` (escape/borrow/drop elision + array/loop lowering), where our Phase 0 verifiers (`core-lang/src/tactics.rs` & `verifier/src/v5_smt.rs`) are ready.
