@@ -48,7 +48,7 @@ image = (
     image=image,
     gpu="L40S",
     volumes={"/vol": vol},
-    timeout=6600,  # 110 min hard cap on L40S
+    timeout=10800,  # 180 min hard cap on L40S
     cpu=8,
     memory=32768,
 )
@@ -122,7 +122,7 @@ def train_v5_jepa_remote(
     image=image,
     gpu="L40S",
     volumes={"/vol": vol},
-    timeout=4800,  # 80 min hard cap on L40S
+    timeout=7200,  # 120 min hard cap on L40S
     cpu=8,
     memory=32768,
 )
@@ -178,7 +178,7 @@ def train_v5_decoder_remote(
     image=image,
     cpu=1,
     memory=512,
-    timeout=12000,  # 200 min pipeline coordinator (CPU-only, ~$0.01 total)
+    timeout=18000,  # 300 min pipeline coordinator (CPU-only, ~$0.01 total)
 )
 def run_v5_pipeline_remote(
     run_stage1a: bool = True,
