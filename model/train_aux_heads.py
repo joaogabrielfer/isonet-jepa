@@ -227,6 +227,7 @@ def main() -> None:
     parser.add_argument("--enc-loops", type=int, default=4)
     parser.add_argument("--max-ast-len", type=int, default=84)
     parser.add_argument("--train-discrete-flow", action="store_true", default=False)
+    parser.add_argument("--use-clif-costs", action="store_true", default=False)
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -269,12 +270,14 @@ def main() -> None:
 
     need_tree = bool(cfg.tree_pos or cfg.hier_pool)
     train_ds = ASTJepaDataset(
-        args.data, split="train", max_ast_len=args.max_ast_len, limit=args.limit, precompute_tree_pos=need_tree
+        args.data, split="train", max_ast_len=args.max_ast_len, limit=args.limit,
+        precompute_tree_pos=need_tree, use_clif_costs=args.use_clif_costs,
     )
     val_ds = ASTJepaDataset(
-        args.data, split="val", max_ast_len=args.max_ast_len, limit=args.val_limit, precompute_tree_pos=need_tree
+        args.data, split="val", max_ast_len=args.max_ast_len, limit=args.val_limit,
+        precompute_tree_pos=need_tree, use_clif_costs=args.use_clif_costs,
     )
-    print(f"[train_aux_heads] train={len(train_ds):,}, val={len(val_ds):,}", flush=True)
+    print(f"[train_aux_heads] train={len(train_ds):,}, val={len(val_ds):,}, use_clif_costs={train_ds.has_clif_costs}", flush=True)
 
     params = list(energy_head.parameters()) + list(flow_head.parameters())
     if discrete_flow is not None:
@@ -292,7 +295,13 @@ def main() -> None:
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
     out_path = Path(args.out)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    best_val = float("inf")
+    best_e_loss = float("inf")
+    best_flow_loss = float("inf")
+    best_dflow_acc = -1.0
+    best_energy_sd = None
+    best_flow_sd = None
+    best_dflow_sd = None
+    best_metrics = {}
     hist = []
 
     for ep in range(1, args.epochs + 1):
@@ -314,20 +323,42 @@ def main() -> None:
             flush=True,
         )
         hist.append({"epoch": ep, "train": tr, "val": va})
-        if va["loss"] < best_val:
-            best_val = va["loss"]
+        updated = False
+        if va["e_loss"] < best_e_loss:
+            best_e_loss = va["e_loss"]
+            best_energy_sd = {k: v.detach().cpu().clone() for k, v in energy_head.state_dict().items()}
+            best_metrics["e_loss"] = va["e_loss"]
+            best_metrics["hard_acc"] = va["hard_acc"]
+            updated = True
+        if va["flow_loss"] < best_flow_loss:
+            best_flow_loss = va["flow_loss"]
+            best_flow_sd = {k: v.detach().cpu().clone() for k, v in flow_head.state_dict().items()}
+            best_metrics["flow_loss"] = va["flow_loss"]
+            best_metrics["cos_before"] = va["cos_before"]
+            best_metrics["cos_after"] = va["cos_after"]
+            updated = True
+        if discrete_flow is not None and va.get("dflow_acc", -1.0) > best_dflow_acc:
+            best_dflow_acc = va["dflow_acc"]
+            best_dflow_sd = {k: v.detach().cpu().clone() for k, v in discrete_flow.state_dict().items()}
+            best_metrics["dflow_acc"] = va["dflow_acc"]
+            updated = True
+        if updated:
             payload = {
                 "cfg": cfg.__dict__,
-                "energy_head_state_dict": energy_head.state_dict(),
-                "flow_head_state_dict": flow_head.state_dict(),
-                "val_metrics": va,
+                "energy_head_state_dict": best_energy_sd,
+                "flow_head_state_dict": best_flow_sd,
+                "val_metrics": best_metrics,
                 "history": hist,
             }
-            if discrete_flow is not None:
-                payload["discrete_flow_state_dict"] = discrete_flow.state_dict()
+            if best_dflow_sd is not None:
+                payload["discrete_flow_state_dict"] = best_dflow_sd
             torch.save(payload, out_path)
 
-    print(f"[train_aux_heads] Saved best aux heads (val_loss={best_val:.4f}) -> {out_path}", flush=True)
+    print(
+        f"[train_aux_heads] Saved per-head best aux heads "
+        f"(e={best_e_loss:.4f}, flow={best_flow_loss:.4f}, dflow_acc={best_dflow_acc:.3f}) -> {out_path}",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

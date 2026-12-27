@@ -295,6 +295,18 @@
           "sha256": "3504cab67550d2c71683af4eafaa788644491698ca1fffcfb22839f3665ad59c",
           "params": 2586001,
           "note": "ElasticLoopedV5 + HardwareCostHeadV5 + residual ActionConditionedPassJEPA + TacticPolicyHead trained on full 12-program M5 corpus (c4ae132, 10,749 unique fns, 6,499 pass pairs, leak-free body_hash split): 95.0% x86 bytes pairwise acc, 89.9% real x86 ns/call pairwise acc, 83.24% pass policy acc, residual Pass-JEPA 0.8894 vs 0.8400 identity (+0.0494), T6->T12 extrap 0.9767"
+        },
+        "aux_discrete_flow_heads": {
+          "local_path": "checkpoints/v5/aux_heads_v5.pt",
+          "size_bytes": 31018913,
+          "sha256": "c949bd7e544bdba8abbb2d8a6c9ea7f66b7c63cde8da8616db011456395c563a",
+          "params": {
+            "energy_head": 1182209,
+            "flow_head": 3715584,
+            "discrete_flow": 2849664
+          },
+          "use_clif_costs": true,
+          "note": "Trained locally ($0, RTX 3050, 11m7s) on 120k rows of dataset_v5_2m.parquet on frozen jepa_v5.pt (d=512); hard_neg_acc=84.9%, dflow_acc up to 61.1%; adds 2 unique real-Milo Cranelift wins (word.and64 26B->22B, copy_short) raising v5 Pure Ensemble native code reduction 4.38% -> 4.40%"
         }
       },
       "benchmarks": {

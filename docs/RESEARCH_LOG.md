@@ -536,3 +536,35 @@ Flow: **Step 1 (`--pass-plan`) → Step 2 (`milo-opt` passes) → Step 3 (`--dum
 | **JEPA v5 Pure Ensemble** *(3 runs)* | **`9,507,387`** | **`3.77×`** | **`27`** | **`47`** | **`4.38%`** |
 
 - **Scientific conclusion:** JEPA beats the matched genius-trained No-JEPA `Seq2Seq` baseline by **`+40.9%` more dynamic Cranelift cycles (`8.60M` vs `6.10M`)**, **`+65%` more Cranelift-key wins (`43` vs `26`)**, and **`+71%` more native machine code bytes saved (`4.13%` vs `2.41%`)** — and even **un-post-trained JEPA v5 SFT (`8.13M`) beats genius-trained No-JEPA `Seq2Seq` (`6.10M`) by `+33.2%`**! On M5 whole-function hardware prediction, JEPA adds **`+1.01 pp`** on both real x86 code size (`95.00%`) and native x86 `ns/call` (`89.90%`).
+
+---
+
+## Entry 21 — `$0` Local Post-Training (`DiscreteASTFlow` + Live CEGIS), Phase B/C Verifier RPC, Callsite `inline_calls` & Safe `-Oz` on Milo `644d2b7` (`2026-12-27`)
+
+Zero cloud GPU spend (`$0` local RTX 3050 + Rust + Z3 + DeepSeek V4.1 Flash delegated engineering sprint).
+
+### 1. Local `$0` `aux_heads_v5.pt` (`DiscreteASTFlow`) + Live CEGIS Repair Loop (`model/superopt.py`, `runs/milo_clif_v5_full_stack_ab.json`)
+- Trained **`checkpoints/v5/aux_heads_v5.pt`** (`DiscreteASTFlow=2.85M` + `EquivEnergyHead=1.18M` + `LatentFlowHead=3.72M`) locally on frozen `jepa_v5.pt` (`d=512`, `120k` rows of `dataset_v5_2m.parquet`, `--use-clif-costs`, `11m7s`): `hard_neg_acc=84.9%`, `dflow_acc` climbed `0.557 → 0.597 → 0.611` across 3 epochs.
+- Fixed `model/train_aux_heads.py` to track **per-head best weights** (previously `EquivEnergyHead` early-peaking at Epoch 1 discarded Epoch 3's higher `DiscreteASTFlow`/`LatentFlowHead` weights).
+- Wired `cegis_v5.pt` live Z3-counterexample repair into `superoptimize_program(...)`. On the 144 held-out hot Milo regions, `v5 DPO + DiscreteASTFlow + Live CEGIS` scored `8,369,055` dyn cycles standalone (`41` wins, `11–6` vs v4 SFT) and added **2 unique new wins** (`word.and64` `26B → 22B`, `copy_short`) on top of `v5 Pure Ensemble` (`9,507,387` dyn cycles, `47` wins, `4.40%` native bytes saved). Lesson for v6: live CEGIS rarely triggers on already-clean DPO beams (most non-equivs fail fast in fuzzing before hitting Z3); CEGIS delivers its highest leverage (`52%` standalone / `74%` union recovery) as an offline targeted repair pass on Z3-`sat` near-misses.
+
+### 2. Phase B `MemoryPlan` Schema + $O(N)$ Verifier & Cross-Crate Phase B/C JSONL RPC (`eece4f6`, `2c47e78`)
+- Added `ParamMode`, `AllocMode` (`Heap`/`Stack`/`Arena`/`Reuse`), `FnMemoryPlan`, `MemoryPlan` (`by_hash` > `by_name`), `MemoryOp`, and single-pass $O(N)$ `verify_fn_memory_plan` in `core-lang/src/tactics.rs` (including Perceus `Reuse` storage inheritance and borrowed-container escape checks; 8 unit tests in `core-lang/tests/tactics_tests.rs`).
+- Wired all three Phase B/C verifiers into persistent JSONL RPC in `verifier/src/main.rs` + `verifier/src/v5_smt.rs` + `model/verifier_client.py`: `verify_memory_plan`, `verify_array_equiv` (`QF_ABV`, default `trap_overflow=true`, `SmtError::SortMismatch`), and `verify_loop_bisim` (base/step/exit obligations), with full legacy `"op"` + `"cmd"` compatibility. Verified across all **28/28 Rust workspace tests** (`v5_rpc_tests` + `v5_smt_tests` + `tactics_tests`) + **`model.test_v5_rpc`** + **`model.test_python_stack`**.
+
+### 3. Callsite-Level `inline_calls` (`-O2`) & Safe `-Oz` on New Milo `644d2b7` (`fuse` + `unbox` + Small `1.3–3.8 MiB` Binaries)
+- Harvested fresh `by_hash` IR from Milo `644d2b7` (`17,244` pure fns, `4,053` pass pairs across 7 programs in `44s`).
+- Added static call-edge extraction (`extract_call_edges` with cached `milo dump optimized-ir` global-slot resolution) and `score_inline_calls` emitting Milo `plan.rs` `"inline_calls"` JSON in `model/m5_advisor.py` (`9c6e905`, refined after A/B diagnostics so `-O2` only denies massive `>=768B`, `p_inl < 0.25` callees in `>=640B` callers rather than untimed `num_calls=0` callers).
+- **4-Way Interleaved Native A/B on Milo `644d2b7` (`runs/m5_callsites_oz_644d2b7_ab.json`, `100%` identical stdout):**
+
+| Program (`644d2b7` bin size) | Rounds | Baseline (med / min ms) | `m5_fn_only` (med) | **`m5_callsites` `-O2` (med / min)** | **`m5_oz` Safe (`keepspec`, size / time)** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`chess_fast`** (`1.51 MiB`) | `25` | `33.54` / `30.02` | `+0.67%` | **`+3.79%` / `+0.66%`** (`32.27 ms`) | `+0.8 KiB` (`+0.17%` min) |
+| **`chess_clear`** (`1.26 MiB`) | `9` | `305.95` / `263.13` | `+6.82%` | **`+2.34%` / `+1.85%`** (`-5.4 KiB`!) | **`-4.5 KiB`** *(fixed `-353%` / `+58 KiB`!)* |
+| **`json_fast`** (`11.08 MiB`) | `15` | `198.65` / `172.75` | `+4.70%` | **`+3.51%`** (`191.68 ms`) | `-1.3 KiB` (`+7.23%` med) |
+| **`inflate_fast`** (`4.37 MiB`) | `9` | `402.67` / `390.64` | `+1.70%` | **`+0.90%` / `+0.89%`** *(fixed `-4.86%`!)* | `+1.19%` med |
+| **`bzip2`** (`3.75 MiB`) | `7` | `825.61` / `787.94` | `-1.34%` | **`+0.03%` / `+12.07%` min** (`692.82 ms`) | **`-150.7 KiB` (`-4.0%`), `+5.7%` faster!** |
+| **`sqlite`** (`30.95 MiB`) | `7` | `931.58` / `825.39` | `+1.97%` | **`+6.95%` / `+0.49%`** (`866.85 ms`) | **`-923.4 KiB` (`-3.0%`), `+10.3%` faster!** |
+
+- **Key Compiler Insight (`specialize -> fuse -> unbox`):** On Milo `644d2b7`, denying `specialize` in `-Oz` broke downstream loop fusion and unboxing on `chess_clear` (`-353%` slower AND `+58 KiB` larger!). Keeping `allow_specialize = True` in `-Oz` and cutting code size purely via `inline_limit = 0` (except `<= 48B` wrappers) + `inline_calls = false` eliminated the regression completely (`chess_clear` `-4.5 KiB`) while preserving **100% of the binary-size wins AND speeding up large programs via L1 I-cache reduction** (`bzip2` `-150.7 KiB` / `+5.7%` faster; `sqlite` `-923.4 KiB` / `+10.3%` faster!).
+- **Zero `-O2` `m5_callsites` median regressions across all 6 real Milo `644d2b7` benchmarks.**

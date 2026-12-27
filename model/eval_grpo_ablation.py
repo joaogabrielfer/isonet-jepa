@@ -46,6 +46,7 @@ def main() -> None:
     parser.add_argument("--dec-ckpt", type=str, required=True)
     parser.add_argument("--aux-ckpt", type=str, default="")
     parser.add_argument("--clif-heads-ckpt", type=str, default="")
+    parser.add_argument("--cegis-ckpt", type=str, default="")
     parser.add_argument("--label", type=str, default="v4 Phase1+GRPO")
     parser.add_argument("--creative-search", action="store_true", help="Enable A5 trace seeds + A6 stepping-stone search")
     parser.add_argument("--limit", type=int, default=150)
@@ -107,6 +108,16 @@ def main() -> None:
         ).to(device).eval()
         discrete_flow.load_state_dict(aux_ckpt["discrete_flow_state_dict"])
 
+    cegis_head = None
+    cegis_norm = 22.5
+    if args.cegis_ckpt:
+        from model.v5_architecture import CegisRepairHead
+
+        cg_ck = torch.load(args.cegis_ckpt, map_location=device, weights_only=False)
+        cegis_head = CegisRepairHead(d_model=int(cg_ck["d_model"])).to(device).eval()
+        cegis_head.load_state_dict(cg_ck["state_dict"])
+        cegis_norm = float(cg_ck.get("raw_opt_norm", 22.5))
+
     t0 = time.perf_counter()
     rows = []
     b_idx = 0
@@ -152,6 +163,8 @@ def main() -> None:
                     creative_search=args.creative_search,
                     max_perf=True,
                     param_bounds=p_bounds,
+                    cegis_head=cegis_head,
+                    cegis_norm=cegis_norm,
                 )
                 checked = res.candidates_checked
                 proven = len(res.proven_clif_candidates or [])

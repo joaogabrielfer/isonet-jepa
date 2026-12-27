@@ -344,6 +344,8 @@ def superoptimize_program(
     max_perf: bool = False,
     rounds: int = 1,
     param_bounds: Optional[List[Optional[Tuple[int, int]]]] = None,
+    cegis_head=None,
+    cegis_norm: float = 22.5,
 ) -> SuperoptResult:
     """Run batched KV-cached latent-space superoptimization + 64-bit Z3 verification.
 
@@ -531,26 +533,10 @@ def superoptimize_program(
 
         ordered_cands = sorted(decoded, key=lambda kv: (len(kv[0]), -kv[1]))
         improved_this_round = False
+        cegis_nearmisses: List[Tuple[List[int], dict]] = []
 
-        for cand_toks, _sc in ordered_cands:
-            key = tuple(cand_toks)
-            if key in seen_cands:
-                continue
-            seen_cands.add(key)
-            checked += 1
-            res = verifier.verify(
-                orig_tokens,
-                cand_toks,
-                probes=probes,
-                smt_prove=smt_prove,
-                smt_timeout_ms=1200 if max_perf else 1000,
-                trap_overflow=trap_overflow,
-                param_bounds=param_bounds,
-            )
-            if not res.get("ok") or not res.get("fuzz_equiv"):
-                continue
-            if smt_prove and not res.get("smt_proven"):
-                continue
+        def _accept_verified(cand_toks: List[int], res: dict) -> None:
+            nonlocal best_steps, best_peak, best_dup, best_clif, best_simd, best_tokens, best_pretty, best_smt, improved_this_round
             cand_steps = int(res["cand_steps"])
             cand_peak = int(res["cand_peak_nodes"])
             cand_dup = int(res.get("cand_dup_count", 0))
@@ -595,6 +581,73 @@ def superoptimize_program(
                 )
                 if p_bkt not in qd_archive or c_key < qd_archive[p_bkt][0]:
                     qd_archive[p_bkt] = (c_key, cand_toks)
+
+        for cand_toks, _sc in ordered_cands:
+            key = tuple(cand_toks)
+            if key in seen_cands:
+                continue
+            seen_cands.add(key)
+            checked += 1
+            res = verifier.verify(
+                orig_tokens,
+                cand_toks,
+                probes=probes,
+                smt_prove=smt_prove,
+                smt_timeout_ms=1200 if max_perf else 1000,
+                trap_overflow=trap_overflow,
+                param_bounds=param_bounds,
+                return_counterexample=(cegis_head is not None and smt_prove),
+            )
+            if not res.get("ok") or not res.get("fuzz_equiv"):
+                continue
+            if smt_prove and not res.get("smt_proven"):
+                ce = res.get("counterexample")
+                if cegis_head is not None and ce is not None and len(cegis_nearmisses) < 2:
+                    cegis_nearmisses.append((cand_toks, ce))
+                continue
+            _accept_verified(cand_toks, res)
+
+        # Live CEGIS Z3-Counterexample Latent Repair pass on near-misses that passed fuzzing but hit Z3 sat!
+        if cegis_head is not None and cegis_nearmisses:
+            try:
+                from model.v5_architecture import featurize_counterexample
+
+                with torch.no_grad():
+                    z_o_u = F.normalize(z0.unsqueeze(0).float(), dim=-1)
+                    z_reps = []
+                    for bug_toks, ce_dict in cegis_nearmisses:
+                        b_len = min(backbone.cfg.max_seq_len, max(84, len(bug_toks) + 4))
+                        b_t = _pad_single(bug_toks, max_len=b_len, device=device)
+                        z_b = backbone.encode(b_t, num_loops=backbone.cfg.enc_min_loops, dynamic_halt=False).float()
+                        z_b_u = F.normalize(z_b, dim=-1)
+                        ce_t = torch.tensor([featurize_counterexample(ce_dict)], dtype=torch.float32, device=device)
+                        z_rep = cegis_head(z_o_u, z_b_u, ce_t) * cegis_norm
+                        z_reps.append(z_rep)
+                    z_rep_cat = torch.cat(z_reps, dim=0)
+                    c_rep = cost_head(z_rep_cat).clamp(min=0.0)
+                    rep_decoded = type_masked_beam_search_batch(
+                        decoder, z_rep_cat, type_tokens_raw, target_costs=c_rep,
+                        beam_size=4, max_steps=max_decode_steps, max_expr_depth=max_expr_depth,
+                    )
+                for r_toks, _rsc in rep_decoded:
+                    rkey = tuple(r_toks)
+                    if rkey in seen_cands:
+                        continue
+                    seen_cands.add(rkey)
+                    checked += 1
+                    rres = verifier.verify(
+                        orig_tokens,
+                        r_toks,
+                        probes=probes,
+                        smt_prove=smt_prove,
+                        smt_timeout_ms=1200 if max_perf else 1000,
+                        trap_overflow=trap_overflow,
+                        param_bounds=param_bounds,
+                    )
+                    if rres.get("ok") and rres.get("fuzz_equiv") and (not smt_prove or rres.get("smt_proven")):
+                        _accept_verified(r_toks, rres)
+            except Exception:
+                pass
 
         if improved_this_round and tuple(best_tokens) not in used_seeds:
             current_seed = best_tokens

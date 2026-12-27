@@ -51,6 +51,11 @@ def main() -> None:
     parser.add_argument("--input", type=str, default="data/milo_m5_c4ae132/pure_costs.jsonl")
     parser.add_argument("--ckpt", type=str, default="checkpoints/v5/m5_hardware_v5.pt")
     parser.add_argument("--out", type=str, default="runs/m5_pass_plan_bench.json")
+    parser.add_argument(
+        "--ab-callsites-oz",
+        action="store_true",
+        help="Run clean 4-way A/B: baseline vs fn-only vs callsite inline_calls vs safe -Oz",
+    )
     args = parser.parse_args()
 
     inp = Path(args.input)
@@ -67,45 +72,83 @@ def main() -> None:
             bin_base = tmp / f"{label}_base"
             sz_base = _build_bin(prog, bin_base, None)
 
-            # Variant B: Zero-shot M5 Advisor (balanced: block bloaty specialize, boost compact inline -> 36)
-            plan_bal = tmp / f"{label}_plan_bal.json"
-            generate_pass_plan(
-                inp, ckpt, plan_bal, program_filter=rel,
-                max_spec_bytes=480.0, min_spec_prob=0.30,
-                inline_boost_bytes=180.0, inline_boost_prob=0.45,
-                inline_boost_limit=36, default_small=12, inline_max_added=600,
-            )
-            bin_bal = tmp / f"{label}_bal"
-            sz_bal = _build_bin(prog, bin_bal, plan_bal)
+            if args.ab_callsites_oz:
+                plan_fn = tmp / f"{label}_plan_fn.json"
+                generate_pass_plan(
+                    inp, ckpt, plan_fn, program_filter=rel,
+                    max_spec_bytes=480.0, min_spec_prob=0.30,
+                    inline_boost_bytes=180.0, inline_boost_prob=0.45,
+                    inline_boost_limit=36, default_small=12, inline_max_added=600,
+                    emit_callsites=False,
+                )
+                bin_fn = tmp / f"{label}_fn"
+                sz_fn = _build_bin(prog, bin_fn, plan_fn)
 
-            # Variant C: Aggressive M5 Advisor (stronger inline boost -> 64, max_added=1200, tighter bloat spec filter)
-            plan_agg = tmp / f"{label}_plan_agg.json"
-            generate_pass_plan(
-                inp, ckpt, plan_agg, program_filter=rel,
-                max_spec_bytes=360.0, min_spec_prob=0.35,
-                inline_boost_bytes=260.0, inline_boost_prob=0.25,
-                inline_boost_limit=64, default_small=24, inline_max_added=1200,
-            )
-            bin_agg = tmp / f"{label}_agg"
-            sz_agg = _build_bin(prog, bin_agg, plan_agg)
+                plan_cs = tmp / f"{label}_plan_cs.json"
+                generate_pass_plan(
+                    inp, ckpt, plan_cs, program_filter=rel,
+                    max_spec_bytes=480.0, min_spec_prob=0.30,
+                    inline_boost_bytes=180.0, inline_boost_prob=0.45,
+                    inline_boost_limit=36, default_small=12, inline_max_added=600,
+                    emit_callsites=True,
+                )
+                bin_cs = tmp / f"{label}_cs"
+                sz_cs = _build_bin(prog, bin_cs, plan_cs)
 
-            # Variant D: High-inline only (keep all specialize=true, lift inline guided by m5_hardware_v5)
-            plan_inl = tmp / f"{label}_plan_inl.json"
-            generate_pass_plan(
-                inp, ckpt, plan_inl, program_filter=rel,
-                max_spec_bytes=1e9, min_spec_prob=0.0,
-                inline_boost_bytes=320.0, inline_boost_prob=0.20,
-                inline_boost_limit=80, default_small=20, inline_max_added=1600,
-            )
-            bin_inl = tmp / f"{label}_inl"
-            sz_inl = _build_bin(prog, bin_inl, plan_inl)
+                plan_oz = tmp / f"{label}_plan_oz.json"
+                generate_pass_plan(
+                    inp, ckpt, plan_oz, program_filter=rel,
+                    opt_size=True, emit_callsites=True,
+                )
+                bin_oz = tmp / f"{label}_oz"
+                sz_oz = _build_bin(prog, bin_oz, plan_oz)
 
-            variants = [
-                ("baseline", bin_base, sz_base),
-                ("m5_balanced", bin_bal, sz_bal),
-                ("m5_aggressive", bin_agg, sz_agg),
-                ("m5_inline_boost", bin_inl, sz_inl),
-            ]
+                variants = [
+                    ("baseline", bin_base, sz_base),
+                    ("m5_fn_only", bin_fn, sz_fn),
+                    ("m5_callsites", bin_cs, sz_cs),
+                    ("m5_oz_safe", bin_oz, sz_oz),
+                ]
+            else:
+                # Variant B: Zero-shot M5 Advisor (balanced: block bloaty specialize, boost compact inline -> 36)
+                plan_bal = tmp / f"{label}_plan_bal.json"
+                generate_pass_plan(
+                    inp, ckpt, plan_bal, program_filter=rel,
+                    max_spec_bytes=480.0, min_spec_prob=0.30,
+                    inline_boost_bytes=180.0, inline_boost_prob=0.45,
+                    inline_boost_limit=36, default_small=12, inline_max_added=600,
+                )
+                bin_bal = tmp / f"{label}_bal"
+                sz_bal = _build_bin(prog, bin_bal, plan_bal)
+
+                # Variant C: Aggressive M5 Advisor (stronger inline boost -> 64, max_added=1200, tighter bloat spec filter)
+                plan_agg = tmp / f"{label}_plan_agg.json"
+                generate_pass_plan(
+                    inp, ckpt, plan_agg, program_filter=rel,
+                    max_spec_bytes=360.0, min_spec_prob=0.35,
+                    inline_boost_bytes=260.0, inline_boost_prob=0.25,
+                    inline_boost_limit=64, default_small=24, inline_max_added=1200,
+                )
+                bin_agg = tmp / f"{label}_agg"
+                sz_agg = _build_bin(prog, bin_agg, plan_agg)
+
+                # Variant D: High-inline only (keep all specialize=true, lift inline guided by m5_hardware_v5)
+                plan_inl = tmp / f"{label}_plan_inl.json"
+                generate_pass_plan(
+                    inp, ckpt, plan_inl, program_filter=rel,
+                    max_spec_bytes=1e9, min_spec_prob=0.0,
+                    inline_boost_bytes=320.0, inline_boost_prob=0.20,
+                    inline_boost_limit=80, default_small=20, inline_max_added=1600,
+                )
+                bin_inl = tmp / f"{label}_inl"
+                sz_inl = _build_bin(prog, bin_inl, plan_inl)
+
+                variants = [
+                    ("baseline", bin_base, sz_base),
+                    ("m5_balanced", bin_bal, sz_bal),
+                    ("m5_aggressive", bin_agg, sz_agg),
+                    ("m5_inline_boost", bin_inl, sz_inl),
+                ]
 
             # Warmup + strict output equivalence check
             ref_out = None

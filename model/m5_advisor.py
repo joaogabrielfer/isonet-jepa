@@ -356,7 +356,7 @@ def score_inline_calls(
     inline_call_min_caller_calls: int = 1,
     inline_call_max_per_caller: int = 4,
     inline_call_max_added_bytes: float = 512.0,
-    bloated_inline_bytes: float = 320.0,
+    bloated_inline_bytes: float = 768.0,
     emit_callsites: bool = True,
 ) -> Tuple[Dict[str, Dict[str, bool]], Dict[str, int]]:
     """Score caller->callee edges into Milo `inline_calls` hints (`true`/`false`).
@@ -438,12 +438,17 @@ def score_inline_calls(
         callee_bytes = float(callee.get("pred_bytes", 0.0))
         callee_p_inl = float((callee.get("pass_probs") or {}).get("inline", 0.0))
 
-        # 1. Bloated callee inside cold/large caller (or non-wrapper in -Oz) -> false.
+        # 1. Bloated callee inside large caller (or non-wrapper in -Oz) -> false.
+        # Note: untimed functions in pure_costs.jsonl have num_calls == 0, so do not
+        # blanket-deny medium callees based solely on missing PGO call counts.
         if opt_size:
             deny = callee_bytes > 48.0
         else:
-            cold_or_large_caller = caller_bytes >= 320.0 or caller_calls < 4
-            deny = callee_bytes >= bloated_inline_bytes and cold_or_large_caller
+            deny = (
+                callee_bytes >= bloated_inline_bytes
+                and callee_p_inl < 0.25
+                and caller_bytes >= 640.0
+            )
 
         # 2. Compact high-value callee inside hot/medium caller -> candidates for true.
         caller_hot_medium = caller_calls >= inline_call_min_caller_calls or caller_ns >= 20.0
@@ -619,12 +624,13 @@ def generate_pass_plan(
                 # Profitability gates:
                 if opt_size:
                     # -Oz Binary-Size mode:
-                    # Protect small polymorphic/dictionary/closure specialization sites
-                    # (<= 220B OR p_spec >= 0.40) from the observed -144% chess_clear regression.
-                    # Only deny specialize/inline bloat on genuinely large cold functions.
-                    allow_spec = bool(pred_bytes <= 220.0 or p_dict["specialize"] >= 0.40)
-                    if not allow_spec:
-                        n_spec_deny += 1
+                    # Always preserve `specialize` so Milo's `specialize -> fuse -> unbox`
+                    # pipeline stays intact (denying specialize broke fusion/unboxing on
+                    # chess_clear: -353% slower AND +58 KiB larger!). Cut binary size
+                    # cleanly via `inline_limit = 0` (except tiny <= 48B wrappers) +
+                    # callsite `inline_calls = false`: saves -923 KiB on sqlite (+10.3%
+                    # faster!), -151 KiB on bzip2 (+5.7% faster!), and -4.5 KiB on chess_clear.
+                    allow_spec = True
                     if pred_bytes <= 48.0 and pred_ops <= 6:
                         inline_limit = min(default_small, 8)
                     else:

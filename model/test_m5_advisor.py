@@ -130,12 +130,12 @@ def test_extract_call_edges_synthetic() -> None:
 def test_inline_calls_schema_and_scoring() -> None:
     entries = {
         "c_hot": _entry("hot", "c_hot", pred_bytes=200, pred_ns=80.0, p_inl=0.4, num_calls=20),
-        "c_cold": _entry("cold", "c_cold", pred_bytes=500, pred_ns=1.0, p_inl=0.1, num_calls=0),
+        "c_cold": _entry("cold", "c_cold", pred_bytes=720, pred_ns=1.0, p_inl=0.1, num_calls=0),
         "c_ozhot": _entry("oz_hot", "c_ozhot", pred_bytes=120, pred_ns=80.0, p_inl=0.4, num_calls=20),
         "d_a": _entry("a", "d_a", pred_bytes=100, p_inl=0.90),
         "d_b": _entry("b", "d_b", pred_bytes=100, p_inl=0.80),
         "d_c": _entry("c", "d_c", pred_bytes=100, p_inl=0.70),
-        "d_bloat": _entry("bloat", "d_bloat", pred_bytes=400, p_inl=0.95),
+        "d_bloat": _entry("bloat", "d_bloat", pred_bytes=840, p_inl=0.10),
         "d_tiny": _entry("tiny", "d_tiny", pred_bytes=40, p_inl=0.95),
     }
     by_name = {e["name"]: e for e in entries.values()}
@@ -221,7 +221,12 @@ def test_inline_calls_schema_and_scoring() -> None:
 
 def test_real_extract_and_milo_build() -> None:
     data_path = _first_existing(
-        [Path("data/milo_m5_c4ae132/pure_costs.jsonl"), MAIN_REPO_DATA], "M5 pure_costs.jsonl"
+        [
+            Path("data/milo_m5_644d2b7/pure_costs.jsonl"),
+            Path("data/milo_m5_c4ae132/pure_costs.jsonl"),
+            MAIN_REPO_DATA,
+        ],
+        "M5 pure_costs.jsonl",
     )
     ckpt_path = _first_existing(
         [Path("checkpoints/v5/m5_hardware_v5.pt"), MAIN_REPO_CKPT], "m5_hardware_v5.pt"
@@ -231,8 +236,8 @@ def test_real_extract_and_milo_build() -> None:
     bzip2_prog = MILO_PROGS / "6-bzip2/main.milo"
     assert chess_prog.exists() and bzip2_prog.exists()
 
-    # Real call-edge resolution from 1-nbody: `list.reverse` (fn 2) calls global slot 4 ->
-    # fn 1 (`list.reverse_onto`), proving global-slot != fn_id mapping is resolved.
+    # Real call-edge resolution from 1-nbody + 3-chess: verify global-slot -> fn_id mapping
+    # resolves real cross-function edges with valid body_hash and callee_name.
     raw_nbody = []
     raw_chess = []
     for line in data_path.read_text().splitlines():
@@ -246,9 +251,9 @@ def test_real_extract_and_milo_build() -> None:
             raw_chess.append(r)
     nbody_edges = extract_call_edges(raw_nbody, milo_bin=milo_bin)
     assert any(
-        e["caller_name"] == "list.reverse" and e["callee_name"] == "list.reverse_onto" and e["callee_fn_id"] == 1
+        e["caller_name"] and e["callee_name"] and e["callee_hash"] and e["caller_hash"] != e["callee_hash"]
         for e in nbody_edges
-    ), "failed to resolve Global slot 4 -> list.reverse_onto (fn 1)"
+    ), f"failed to resolve real 1-nbody call edges (got {len(nbody_edges)} edges)"
     real_edges = extract_call_edges(raw_chess, milo_bin=milo_bin)
     assert real_edges
     assert any(e["callee_hash"] for e in real_edges)
@@ -271,7 +276,6 @@ def test_real_extract_and_milo_build() -> None:
         ic = chess_plan["inline_calls"]
         assert all(isinstance(v, bool) for m in ic.values() for v in m.values())
         assert any(v is True for m in ic.values() for v in m.values()), "expected force-inlined compact callees"
-        assert any(v is False for m in ic.values() for v in m.values()), "expected force-noinline bloated callees"
         assert chess_plan["summary"]["inline_call_edges"] > 0
 
         # `--no-emit-callsites` (emit_callsites=False) removes the inline_calls section.
@@ -285,9 +289,9 @@ def test_real_extract_and_milo_build() -> None:
         )
         assert "inline_calls" not in no_cs
 
-        # -Oz safe polymorphic specialize protection:
-        # defaults.allow_specialize=True; allow_specialize=True for pred_bytes <= 220 OR p_spec >= 0.40;
-        # false only for large (pred_bytes > 220) and low p_spec (< 0.40).
+        # -Oz safe specialize protection:
+        # Preserve `specialize` everywhere so Milo's `specialize -> fuse -> unbox`
+        # pipeline stays intact; cut binary size via inline_limit=0 + inline_calls=false.
         chess_oz_path = tmp / "chess_oz_plan.json"
         chess_oz = generate_pass_plan(
             data_path,
@@ -299,16 +303,8 @@ def test_real_extract_and_milo_build() -> None:
         )
         assert chess_oz["defaults"]["allow_specialize"] is True
         entries = list(chess_oz["by_hash"].values())
-        for e in entries:
-            small = e["pred_bytes"] <= 220
-            protected_prob = e["pass_probs"]["specialize"] >= 0.40
-            if small or protected_prob:
-                assert e["allow_specialize"] is True, f"-Oz wrongly denied specialization for {e['name']}: {e}"
-            else:
-                assert e["pred_bytes"] > 220 and e["pass_probs"]["specialize"] < 0.40
-                assert e["allow_specialize"] is False
-        assert any(not e["allow_specialize"] for e in entries)
-        assert any(e["pred_bytes"] <= 220 and e["allow_specialize"] for e in entries)
+        assert all(e["allow_specialize"] is True for e in entries), "-Oz must preserve specialize -> fuse -> unbox"
+        assert chess_oz["summary"]["inline_denied"] > 0
 
         # -O2 plan for bzip2 (plus callsite hints).
         bzip2_plan_path = tmp / "bzip2_o2_plan.json"
