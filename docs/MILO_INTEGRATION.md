@@ -86,3 +86,39 @@ To make v4 train on **real Milo programs** (and eventually the self-hosted Milo 
      --output data/dataset_v4.parquet
    ```
 3. **Shipping Bar (Always Checked):** Every superoptimizer release is benchmarked head-to-head against `egg + Z3 --trap-overflow` alone on real Milo VM / Cranelift execution time. Only ship the neural Hybrid pass where it beats `egg + Z3` meaningfully.
+
+---
+
+## 4. v5 & M5 Whole-Function Compiler Integration (Where the 10%–40%+ Speedups Live)
+
+### Why Scalar Peepholes Alone Are Saturated (Empirically Proven in Entry 18)
+On the legacy `milo-superopt native` scalar-only harness (`programs_v4.json`, pure `Int`/`Bool` leaves only), **v5 (`25.6M` params)** cleanly beat both `egg` and v4:
+- **144 Held-Out Hot Real Milo Regions (Cranelift 0.139, `100%` Z3 `--trap-overflow`):** `v5 DPO` standalone = **`8.60M` dyn cycles (`3.41× egg`)**; `v5 Pure Ensemble` = **`9.51M` (`3.77× egg`)**; `v5+v4 Combined` = **`10.57M` (`4.19× egg`, `54` wins, `46` beating `egg`)**.
+- **Real Compiled Native x86-64 Timing (`milo-superopt native`, M5 `c4ae132`):** Fast Chess gained **`+2.83%` median (`+3.1%` min)** with pure v5 (`~7× egg`'s `+0.46%`) and **`+3.16%`** combined (`41.71 → 40.39 ms`, 51 rounds); Clear Chess gained **`+0.97%`**; `bzip2`/`sqlite`/`json`/`inflate`/`nbody`/`milo` were flat within noise because ~95%+ of their runtime sits **outside** pure scalar leaves (`specialize`/`inline` decisions, `value::free`/`drop_glue` = `11%–27%` of CPU, array bounds checks, and loops).
+
+### Ready-to-Wire M5 Bridge #1 — Per-Function `--pass-plan` for `crates/milo-opt` (Zero Soundness Risk!)
+We trained **`checkpoints/v5/m5_hardware_v5.pt`** (`2.59M` params, `ElasticLoopedV5Backbone` + `HardwareCostHeadV5` + residual `ActionConditionedPassJEPA` + `TacticPolicyHead`) on all `10,749` unique M5 functions (`c4ae132`, strict leak-free `body_hash` split):
+- **Real x86-64 `machine_code_bytes` (`1,935` unseen fns):** **`95.0%` pairwise acc** (`log-MAE = 0.214`)
+- **Real native x86-64 `ns/call` (`310` unseen fns):** **`89.9%` pairwise acc** (`log-MAE = 0.806`)
+- **`TacticPolicyHead` (`1,307` unseen pairs):** **`83.24%` accuracy**
+- **Residual `ActionConditionedPassJEPA`:** **`0.8894` pred cos vs `0.8400` identity (`+0.0494` lift)**
+
+Generate a per-function `pass_plan.json` directly from Milo's M5 dump in milliseconds:
+```bash
+.venv/bin/python -m model.m5_advisor \
+  --input data/milo_m5_c4ae132/pure_costs.jsonl \
+  --ckpt checkpoints/v5/m5_hardware_v5.pt \
+  --program 3-chess/fast.milo \
+  --out runs/m5_pass_plan_chess_fast.json
+```
+
+#### Minimal Hook Needed in Milo (`~60` lines in `crates/milo-opt` & `crates/milo-cli`)
+1. **CLI flag:** `milo build <file> --pass-plan <plan.json>` (parsed into `milo_opt::PassPlan` inside `Passes`).
+2. **`crates/milo-opt/src/inline.rs`:** Replace hardcoded `const SMALL: usize = 12` per-function with `plan.inline_limit(f.body_hash, &f.name).unwrap_or(SMALL)` (allows lifting `SMALL` up to `36–48` for compact hot helpers while denying bloated callees).
+3. **`crates/milo-opt/src/specialize.rs`:** Before cloning a specialized copy of `f`, check `plan.allow_specialize(f.body_hash, &f.name).unwrap_or(true)` (preserves `chess_clear`'s `+136%` polymorphic specialization wins while preventing `-1.2%` I-cache bloat regressions on `chess_fast`/`bzip2`).
+4. **Zero soundness risk:** `inline` and `specialize` are already semantics-preserving passes checked by `milo_opt::check`.
+
+### Ready-to-Wire M5 Bridge #2 — Allocation / Borrow Elision & `QF_ABV` Array/Loop Passes
+Once `--pass-plan` is live and timed on all 6 big benchmarks, the next two biggest `perf`-identified bottlenecks (`11%–27%` `value::free`/`drop_glue` + array/loop bounds checks) already have verified Rust checkers waiting in `isonet-jepa`:
+- **Proof-Carrying Borrow / Scoped-Arena Plan Checker:** `core-lang/src/tactics.rs` (`V5Tactic` + $O(N)$ `verify_memory_plan`, 3/3 tests passing) — needs Milo to expose local escape/ownership sites (`MakeTuple`/`MakeCtor` + drop points) or accept a `borrow_plan.json` marking non-escaping locals for stack/arena lowering.
+- **Symbolic Array + Loop Bisimulation Verifier (`QF_ABV`):** `verifier/src/v5_smt.rs` (`verify_array_equiv`, `verify_guarded_array_equiv`, `verify_loop_bisim`, 3/3 real Z3 tests passing) — ready to verify bounds-check hoisting, store-to-load forwarding, and loop strength reduction once Milo exposes pure array/loop IR regions.
