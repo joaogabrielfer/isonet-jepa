@@ -495,3 +495,44 @@ Following our Section 4 handoff, Milo landed commit `eeb6425` (`Add --pass-plan 
 1. **First-ever real native speedup on `bzip2` (`+2.2%`, reproduced twice) and `+1.5%–2.3%` on `chess_clear` (with a smaller binary!)** — directly from `m5_hardware_v5.pt` lifting Milo's hardcoded `SMALL=12` inline gate selectively while pruning bloated specializations.
 2. **I-cache budgeting matters on large programs:** Uncapped `default_small=24` bloated `sqlite` (`7,579` fns) by `+4.84 MiB` (`-2.60%` regression); capping boosted callees to top-$K$ (`mlgo_static_top60`, `default_small=12`) shrank growth to `+33 KiB` and completely eliminated the regression.
 3. **Clear empirical ceiling of `inline` + `specialize` alone (~`2–3%`):** Even with deep selective inlining (`limit=200`, `max_added=3000`), `inline` + `specialize` alone cannot touch the remaining **`11%–27%` `value::free`/`drop_glue` allocation overhead** or **array/loop bounds checks** — proving that the next real `10%–30%+` jump requires new transform passes in `milo-opt`/`milo-native` (escape/borrow/drop elision + array/loop lowering), where our Phase 0 verifiers (`core-lang/src/tactics.rs` & `verifier/src/v5_smt.rs`) are ready.
+
+---
+
+## Entry 20 — 2-Step ("Sandwich") Pipeline (`0238c1d`), Neural `-Oz` Binary Size, Real-Hardware Annotator & Controlled JEPA vs. No-JEPA Ablations (`2026-12-27`)
+
+Following our handoff, Milo landed `0238c1d` adding `--dump-v4 --pass-plan`, `milo-superopt native --pass-plan --rewrites` (2-step sandwich execution), and callsite-level `inline_calls` hints. We benchmarked all three pillars and ran controlled JEPA vs. No-JEPA ablations:
+
+### 1. Neural `-Oz` Binary-Size Mode & Real-Hardware Oracle Annotator (`tools/train_m5_annotator.py`, `runs/m5_annotator_and_oz_report.json`)
+- **`-Oz` (`m5_advisor --opt-size`):** Cut **`1,262.8 KiB` (`1.23 MiB`)** off `sqlite` (`43,859.6 → 42,596.8 KiB`, `-1.01%` time) and **`159.0 KiB`** off `bzip2` (`16,888.7 → 16,729.7 KiB`, `-1.21%` time). *(Diagnostic: `chess_clear` showed `-Oz` must never deny small polymorphic `specialize` sites — `-144%` time for `0 KiB` saved!)*
+- **Real-Hardware `-O2` Oracle Search:** Boosting just `20` functions on `bzip2` hit a new native record (**`+2.68%` med / `+2.41%` min**, `734.81 → 715.08 ms`), and `60` functions on `chess_clear` gave **`+1.20%` med / `+2.08%` min**.
+- Saved `checkpoints/v5/m5_annotator_v5.pt` (`HardwareAnnotationHead`). *(Note on LOPO confound: our first LOPO check fed `log1p(num_calls)` directly into the 7-dim No-JEPA MLP while omitting it from the 256-dim JEPA vector; future v6 annotator evals will pass identical static/PGO inputs to both!)*
+
+### 2. True 2-Step ("Sandwich") Pipeline on Milo `0238c1d` (`tools/bench_2step_sandwich.py`, `runs/m5_2step_sandwich_bench.json`)
+Flow: **Step 1 (`--pass-plan`) → Step 2 (`milo-opt` passes) → Step 3 (`--dump-v4 --pass-plan` + `jepa_v5/decoder_v5_dpo` + `milo-superopt native --pass-plan --rewrites`)**. All **`462 / 462` (`100%`)** rewrites passed Milo's independent `v4lib.prove` (`0` wrong answers):
+| Program | New Post-Plan Regions Exposed | Brand-New Step-3 v5 Wins | Rewritten Sites | Baseline (med ms) | Step 1+2 (`pass-plan`) | **2-Step Sandwich (`pass-plan + egg,v5`)** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`bzip2`** | `+6` | **`+12`** | **`648`** *(4.3× pre-plan `150`!)* | `720.25` | `718.10` | **`708.38` (`+1.65%`, fastest of all 4 sets!)** |
+| **`chess_clear`** | **`+109`** | **`+5`** | **`20`** *(2× pre-plan `10`)* | `360.16` | **`353.06` (`+1.97%`)** | `354.77` (`+1.50%`) |
+| **`chess_fast`** | **`+24`** | `0` | **`109`** | `42.03` | `43.03` (`-2.3%`) | **`41.79`** *(Step 3 clawed back **`+2.9%`** over `pass-plan`!)* |
+| **`inflate_fast`** | **`+61`** | **`+4`** | `3` | `402.42` | `412.03` | `411.50` |
+
+### 3. Controlled JEPA vs. No-JEPA Scientific Ablations (`tools/bench_jepa_vs_no_jepa.py`, `runs/jepa_vs_no_jepa_ablation.json`)
+
+#### Axis 1 — Whole-Function M5 Hardware Modeling (`10,749` unique M5 fns, strict leak-free `body_hash` 80/20 split, identical inputs & 800 steps)
+| Model | Unseen x86 `bytes` Pairwise Acc | Unseen Real x86 `ns/call` Pairwise Acc | Unseen Pass Policy Acc | Counterfactual Pass-JEPA |
+| :--- | :---: | :---: | :---: | :---: |
+| **No-JEPA: AST Length Heuristic** | `90.51%` | `71.38%` | N/A | N/A |
+| **No-JEPA: Bytecode Ops Heuristic** | `90.52%` | `71.53%` | N/A | N/A |
+| **No-JEPA: Supervised Transformer** *(identical arch, `0` elastic/Pass-JEPA loss)* | `93.99%` | `88.89%` | **`88.14%`** | N/A |
+| **JEPA (`m5_hardware_v5.pt`)** *(LoopFormer + Residual Pass-JEPA)* | **`95.00%` (`+1.01 pp`)** | **`89.90%` (`+1.01 pp`, `+18.4 pp` vs heur.)** | `83.24%` | **`0.8894` vs `0.8400` id (`+0.0494`)** |
+
+#### Axis 2 — Formal 64-Bit Z3 `--trap-overflow` Program Superoptimization (Exact 144 Held-Out Hot Real Milo Regions, Real Cranelift 0.139)
+| Model | Dyn Cranelift Cycles Saved | vs. `egg` | Strict Cyc Wins | Clif-Key Wins | Native Bytes Saved |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **No-JEPA: `egg(Extended)` + Z3** | `2,521,449` | `1.00×` | — | — | — |
+| **No-JEPA: Direct `Seq2Seq` Transformer** *(exact same `5.5k` v5 genius + `39k` replay + `TypeMaskDecoder` + Z3)* | `6,102,388` | `2.42×` | `15` | `26` | `2.41%` |
+| **JEPA v5 Base SFT** *(zero DPO, zero genius post-train!)* | **`8,127,875`** | **`3.22×`** | `22` | `39` | `3.73%` |
+| **JEPA v5 DPO + ReST-EM** *(standalone)* | **`8,595,521`** | **`3.41×`** | **`24`** | **`43`** | **`4.13%`** |
+| **JEPA v5 Pure Ensemble** *(3 runs)* | **`9,507,387`** | **`3.77×`** | **`27`** | **`47`** | **`4.38%`** |
+
+- **Scientific conclusion:** JEPA beats the matched genius-trained No-JEPA `Seq2Seq` baseline by **`+40.9%` more dynamic Cranelift cycles (`8.60M` vs `6.10M`)**, **`+65%` more Cranelift-key wins (`43` vs `26`)**, and **`+71%` more native machine code bytes saved (`4.13%` vs `2.41%`)** — and even **un-post-trained JEPA v5 SFT (`8.13M`) beats genius-trained No-JEPA `Seq2Seq` (`6.10M`) by `+33.2%`**! On M5 whole-function hardware prediction, JEPA adds **`+1.01 pp`** on both real x86 code size (`95.00%`) and native x86 `ns/call` (`89.90%`).

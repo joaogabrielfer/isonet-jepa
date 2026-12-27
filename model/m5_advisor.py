@@ -49,6 +49,7 @@ def generate_pass_plan(
     inline_boost_limit: int = 36,
     default_small: int = 12,
     inline_max_added: int = 400,
+    opt_size: bool = False,
 ) -> Dict[str, object]:
     t0 = time.perf_counter()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -126,24 +127,37 @@ def generate_pass_plan(
                 delta_inl_ns = float(c_after_inl[idx, 0] - pred_c[idx, 0])
 
                 # Profitability gates:
-                # 1. Specialize: deny large bloaty functions where policy & predicted latency say skip
-                allow_spec = not (
-                    pred_bytes >= max_spec_bytes
-                    and p_dict["specialize"] < min_spec_prob
-                    and delta_spec_ns >= 0.0
-                )
-                if not allow_spec:
-                    n_spec_deny += 1
-
-                # 2. Inline: lift hardcoded SMALL=12 for compact high-value helpers; deny large bloaty callees
-                if pred_bytes <= inline_boost_bytes and p_dict["inline"] >= inline_boost_prob:
-                    inline_limit = inline_boost_limit
-                    n_inline_boost += 1
-                elif pred_bytes >= 320.0 and p_dict["inline"] < 0.15:
-                    inline_limit = 0
-                    n_inline_deny += 1
+                if opt_size:
+                    # -Oz Binary-Size mode: use 95.0%-accurate pred_bytes to cut code bloat
+                    # while keeping tiny <= 40B wrappers inlined (often shrinks call-site bytes!).
+                    allow_spec = bool(pred_bytes <= 140.0 and p_dict["specialize"] >= 0.35)
+                    if not allow_spec:
+                        n_spec_deny += 1
+                    if pred_bytes <= 48.0 and pred_ops <= 6:
+                        inline_limit = min(default_small, 8)
+                    else:
+                        inline_limit = 0
+                        n_inline_deny += 1
                 else:
-                    inline_limit = default_small
+                    # -O2 Speed mode:
+                    # 1. Specialize: deny large bloaty functions where policy & predicted latency say skip
+                    allow_spec = not (
+                        pred_bytes >= max_spec_bytes
+                        and p_dict["specialize"] < min_spec_prob
+                        and delta_spec_ns >= 0.0
+                    )
+                    if not allow_spec:
+                        n_spec_deny += 1
+
+                    # 2. Inline: lift hardcoded SMALL=12 for compact high-value helpers; deny large bloaty callees
+                    if pred_bytes <= inline_boost_bytes and p_dict["inline"] >= inline_boost_prob:
+                        inline_limit = inline_boost_limit
+                        n_inline_boost += 1
+                    elif pred_bytes >= 320.0 and p_dict["inline"] < 0.15:
+                        inline_limit = 0
+                        n_inline_deny += 1
+                    else:
+                        inline_limit = default_small
 
                 fname = r.get("fn_name") or r.get("name") or ""
                 entry = {
@@ -178,9 +192,9 @@ def generate_pass_plan(
             "ms_per_fn": round(1000.0 * elapsed_s / max(len(plan_fns), 1), 3),
         },
         "defaults": {
-            "inline_small_limit": default_small,
-            "inline_max_added": inline_max_added,
-            "allow_specialize": True,
+            "inline_small_limit": 4 if opt_size else default_small,
+            "inline_max_added": 120 if opt_size else inline_max_added,
+            "allow_specialize": (not opt_size),
         },
         "by_hash": plan_fns,
         "by_name": by_name,
@@ -204,6 +218,7 @@ def main() -> None:
     parser.add_argument("--inline-boost-limit", type=int, default=36)
     parser.add_argument("--default-small", type=int, default=12)
     parser.add_argument("--inline-max-added", type=int, default=400)
+    parser.add_argument("--opt-size", action="store_true", default=False, help="Enable -Oz binary-size optimization mode")
     args = parser.parse_args()
 
     generate_pass_plan(
@@ -218,6 +233,7 @@ def main() -> None:
         inline_boost_limit=args.inline_boost_limit,
         default_small=args.default_small,
         inline_max_added=args.inline_max_added,
+        opt_size=args.opt_size,
     )
 
 

@@ -128,3 +128,27 @@ Deciding optimal global memory layout, borrowing, reuse, and arena boundaries ac
    - Hoists a single `if is_unique(buf)` check outside hot functional update loops (`array.put`, board/tree updates), clones once only if shared, then runs raw unboxed in-place mutation with zero RC overhead inside the loop.
 4. **Tier 4 — Learned Representation Unboxing (Killing `milo_native::runtime::unpack` & `tuple_get` — `35%–49.5%` CPU):**
    - Treats boxed `milo_vm::Value` vs. flat unboxed registers/structs/typed-arrays as an ML-guided worker-wrapper / layout optimization certified by Milo's own type checker — directly targeting the largest single runtime cost measured in Entry 11.
+
+---
+
+## 7. v6 Training Blueprint & Recorded Speedup Strategies (Wait for Milo Phase B/C Before Cloud Spend!)
+
+**Hard rule before launching v6 cloud training:** Do **not** spend cloud GPU budget training a bigger scalar-only model — Entry 18–20 proved scalar leaves are saturated (`4.19× egg`, `+3.16%` on `chess_fast`) and `inline`/`specialize` alone caps at `~2–3%`. Launch v6 **only after Milo lands Phase B Ownership/Perceus Reuse (`--memory-plan`) and/or Phase C Unboxed Loops & Flat Arrays**!
+
+### Recorded Proven Strategies to Carry Forward into v6
+1. **2-Step ("Sandwich") Optimization Pipeline (`Entry 20`):**
+   - Train a unified v6 backbone that emits **Step 1 compiler annotations** (`--pass-plan`: per-function + callsite `inline_calls`, `--memory-plan`: `@borrow`/`@own`/`@reuse`/`@stack`/`@unbox`, `-O2` vs `-Oz` conditioning token) **AND** executes **Step 3 post-pass superoptimization** over the newly exposed post-inline/post-unbox IR regions (harvested via `milo-superopt --dump-v4 --pass-plan`).
+   - Entry 20 proved Step 1+2 exposes **`+200` brand-new post-inline regions** across 4 programs and multiplies rewritten sites **`4.3×`** on `bzip2` (`150 → 648` places).
+2. **Closed-Loop Real-Hardware Reward Dataset (`runs/m5_oracle_plan_*.json`, `runs/m5_annotator_and_oz_report.json`):**
+   - Never rely solely on passive imitation of Milo's default pass dumps (`pass_pairs.jsonl`). Collect real compiled native `(wall_clock_ms, elf_bytes)` rewards via interleaved `milo build --pass-plan` / `--memory-plan` rollouts and fine-tune via Verified DPO / ReST-EM (matching Entry 18's `ce=0.1945`, `pref_acc=74.9%`).
+   - Always pass **identical static + optional PGO (`num_calls`) features** into the JEPA annotator head (fixing the Entry 20 LOPO confound) and keep a dedicated fine-tuned policy head on top of the frozen JEPA backbone so JEPA's `+1.01 pp` hardware accuracy (`95.0%` bytes, `89.9%` `ns/call`) pairs with `>=88%` pass-policy accuracy!
+3. **Dual-Objective `-O2` (Speed) & `-Oz` (Binary Size) Conditioning:**
+   - Condition both the annotator and rewriter on a target mode `[speed_weight, size_weight]`.
+   - Entry 20 `-Oz` lesson: protect small polymorphic `specialize` sites from `-Oz` denial (`chess_clear` lost `-144%` speed for `0 KiB` saved when polymorphic specialize was denied), while aggressively pruning large cold copies (`sqlite` saved **`1.23 MiB`** for only `-1.0%` time; `bzip2` saved **`159 KiB`**).
+4. **JEPA Architecture Winners Confirmed by Controlled Ablations (`Entry 17–20`):**
+   - Keep `d_model=512` LoopFormer Elastic-Depth (`T~U(4,8)`, `T-BPTT=4`) + TreePos + AC-JEPA + H-JEPA + Cranelift-0.139-stamped targets (`--use-clif-costs`) + Residual `ActionConditionedPassJEPA` (`predict_residual_edit`, `+0.0494` over identity) + `CegisRepairHead` (`52%` standalone / `74%` union Z3 recovery) — **proven `+40.9%` dyn cycles & `+65%` wins over matched genius-trained No-JEPA `Seq2Seq`!**
+   - Keep per-epoch atomic `.latest.pt` + `vol.commit()` + `--resume` + `--grad-accum` in `modal_train_v6.py` (proved zero lost epochs under Modal spot preemption!).
+5. **Phase B & C Formal Verifiers Ready for v6 Self-Play:**
+   - `core-lang/src/tactics.rs` (`verify_memory_plan`, $O(N)$ borrow/reuse/arena safety checker)
+   - `verifier/src/v5_smt.rs` (`QF_ABV` symbolic array + guarded aliasing + unbounded loop bisimulation Z3 verifier)
+   - `milo-bridge` + `verifier` (`--trap-overflow` 64-bit `QF_UFBV` + `param_bounds`)
