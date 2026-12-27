@@ -36,9 +36,13 @@ from model.v5_architecture import (
     V5Config,
     featurize_ranges_and_effects,
 )
-from model.verify_v5_local import M5SexprTokenizer, _pad_seqs
+from model.verify_v5_local import M5_ACTION_TO_ID, M5SexprTokenizer, _pad_seqs
 
+# Reverse map over the 11-slot action space, using canonical 6-pass Milo labels
+# (`unbox`, `fuse`, `identity`) instead of their legacy slot aliases.
 ID_TO_ACTION = {v: k for k, v in ACTION_TO_ID.items()}
+for _name in ("unbox", "fuse", "identity"):
+    ID_TO_ACTION[M5_ACTION_TO_ID[_name]] = _name
 
 # Module-level cache of `milo dump optimized-ir` global slot -> (fn_id, name) maps.
 # Keyed by (milo_bin, source_file, mtime_ns, size) so edits never return stale data.
@@ -530,6 +534,10 @@ def generate_pass_plan(
     batch_size: int = 128,
     max_spec_bytes: float = 480.0,
     min_spec_prob: float = 0.30,
+    max_fuse_bytes: float = 1200.0,
+    min_fuse_prob: float = 0.10,
+    max_unbox_bytes: float = 960.0,
+    min_unbox_prob: float = 0.15,
     inline_boost_bytes: float = 180.0,
     inline_boost_prob: float = 0.45,
     inline_boost_limit: int = 36,
@@ -583,6 +591,8 @@ def generate_pass_plan(
     plan_fns: Dict[str, dict] = {}
     by_name: Dict[str, dict] = {}
     n_spec_deny = 0
+    n_fuse_deny = 0
+    n_unbox_deny = 0
     n_inline_boost = 0
     n_inline_deny = 0
 
@@ -604,13 +614,20 @@ def generate_pass_plan(
             pred_c = cost_head(z).cpu().numpy()  # [B, 3]: log1p(ns), log1p(bytes), log1p(ops)
             probs = F.softmax(pass_jepa.policy_logits(z), dim=-1).cpu().numpy()
 
-            # Counterfactual predicted cost change under `specialize` vs `inline` via residual Pass-JEPA
-            act_spec = torch.full((len(chunk),), ACTION_TO_ID["specialize"], dtype=torch.long, device=device)
-            act_inl = torch.full((len(chunk),), ACTION_TO_ID["inline"], dtype=torch.long, device=device)
+            # Counterfactual predicted cost change under `specialize`, `inline`, `fuse`,
+            # and `unbox` via residual Pass-JEPA.
+            act_spec = torch.full((len(chunk),), M5_ACTION_TO_ID["specialize"], dtype=torch.long, device=device)
+            act_inl = torch.full((len(chunk),), M5_ACTION_TO_ID["inline"], dtype=torch.long, device=device)
+            act_fuse = torch.full((len(chunk),), M5_ACTION_TO_ID["fuse"], dtype=torch.long, device=device)
+            act_unbox = torch.full((len(chunk),), M5_ACTION_TO_ID["unbox"], dtype=torch.long, device=device)
             _, z_after_spec, _ = pass_jepa.predict_residual_edit(z, act_spec)
             _, z_after_inl, _ = pass_jepa.predict_residual_edit(z, act_inl)
+            _, z_after_fuse, _ = pass_jepa.predict_residual_edit(z, act_fuse)
+            _, z_after_unbox, _ = pass_jepa.predict_residual_edit(z, act_unbox)
             c_after_spec = cost_head(z_after_spec).cpu().numpy()
             c_after_inl = cost_head(z_after_inl).cpu().numpy()
+            c_after_fuse = cost_head(z_after_fuse).cpu().numpy()
+            c_after_unbox = cost_head(z_after_unbox).cpu().numpy()
 
             for idx, r in enumerate(chunk):
                 pred_ns = max(0.0, math.expm1(float(pred_c[idx, 0])))
@@ -620,17 +637,24 @@ def generate_pass_plan(
 
                 delta_spec_ns = float(c_after_spec[idx, 0] - pred_c[idx, 0])
                 delta_inl_ns = float(c_after_inl[idx, 0] - pred_c[idx, 0])
+                delta_fuse_ns = float(c_after_fuse[idx, 0] - pred_c[idx, 0])
+                delta_unbox_ns = float(c_after_unbox[idx, 0] - pred_c[idx, 0])
+                delta_unbox_bytes = float(c_after_unbox[idx, 1] - pred_c[idx, 1])
 
                 # Profitability gates:
                 if opt_size:
                     # -Oz Binary-Size mode:
-                    # Always preserve `specialize` so Milo's `specialize -> fuse -> unbox`
-                    # pipeline stays intact (denying specialize broke fusion/unboxing on
-                    # chess_clear: -353% slower AND +58 KiB larger!). Cut binary size
-                    # cleanly via `inline_limit = 0` (except tiny <= 48B wrappers) +
-                    # callsite `inline_calls = false`: saves -923 KiB on sqlite (+10.3%
-                    # faster!), -151 KiB on bzip2 (+5.7% faster!), and -4.5 KiB on chess_clear.
+                    # Always preserve `specialize`, `fuse`, and `unbox` so Milo's
+                    # `specialize -> fuse -> unbox` pipeline stays intact (denying
+                    # specialize broke fusion/unboxing on chess_clear: -353% slower
+                    # AND +58 KiB larger!). Cut binary size cleanly via
+                    # `inline_limit = 0` (except tiny <= 48B wrappers) +
+                    # callsite `inline_calls = false`: saves -923 KiB on sqlite
+                    # (+10.3% faster!), -151 KiB on bzip2 (+5.7% faster!), and
+                    # -4.5 KiB on chess_clear.
                     allow_spec = True
+                    allow_fuse = True
+                    allow_unbox = True
                     if pred_bytes <= 48.0 and pred_ops <= 6:
                         inline_limit = min(default_small, 8)
                     else:
@@ -646,6 +670,25 @@ def generate_pass_plan(
                     )
                     if not allow_spec:
                         n_spec_deny += 1
+
+                    # 1b. Fuse/unbox: keep enabled by default; only deny genuinely
+                    # massive bloated functions where the policy and counterfactual
+                    # Pass-JEPA both say the pass hurts.
+                    allow_fuse = not (
+                        pred_bytes >= max_fuse_bytes
+                        and p_dict.get("fuse", 0.0) < min_fuse_prob
+                        and delta_fuse_ns >= 0.0
+                    )
+                    if not allow_fuse:
+                        n_fuse_deny += 1
+                    allow_unbox = not (
+                        pred_bytes >= max_unbox_bytes
+                        and p_dict.get("unbox", 0.0) < min_unbox_prob
+                        and delta_unbox_ns >= 0.0
+                        and delta_unbox_bytes > 0.05
+                    )
+                    if not allow_unbox:
+                        n_unbox_deny += 1
 
                     # 2. Inline: lift hardcoded SMALL=12 for compact high-value helpers; deny large bloaty callees
                     if pred_bytes <= inline_boost_bytes and p_dict["inline"] >= inline_boost_prob:
@@ -666,9 +709,14 @@ def generate_pass_plan(
                     "pred_ops": int(round(pred_ops)),
                     "num_calls": int(r.get("num_calls") or 0),
                     "allow_specialize": allow_spec,
+                    "allow_fuse": allow_fuse,
+                    "allow_unbox": allow_unbox,
                     "inline_limit": inline_limit,
                     "delta_log_ns_spec": round(delta_spec_ns, 4),
                     "delta_log_ns_inline": round(delta_inl_ns, 4),
+                    "delta_log_ns_fuse": round(delta_fuse_ns, 4),
+                    "delta_log_ns_unbox": round(delta_unbox_ns, 4),
+                    "delta_log_bytes_unbox": round(delta_unbox_bytes, 4),
                     "pass_probs": p_dict,
                 }
                 bh = r.get("body_hash") or fname
@@ -709,6 +757,8 @@ def generate_pass_plan(
         "summary": {
             "num_functions": len(plan_fns),
             "specialize_denied": n_spec_deny,
+            "fuse_denied": n_fuse_deny,
+            "unbox_denied": n_unbox_deny,
             "inline_boosted": n_inline_boost,
             "inline_denied": n_inline_deny,
             "inline_call_edges": inline_call_stats["edges_scored"],
@@ -723,6 +773,8 @@ def generate_pass_plan(
             "inline_max_added": 120 if opt_size else inline_max_added,
             # Small/unmapped functions must always retain closure/dictionary specialization.
             "allow_specialize": True,
+            "allow_fuse": True,
+            "allow_unbox": True,
         },
         "by_hash": plan_fns,
         "by_name": by_name,
@@ -743,6 +795,10 @@ def main() -> None:
     parser.add_argument("--out", type=str, default="runs/m5_pass_plan.json")
     parser.add_argument("--max-spec-bytes", type=float, default=480.0)
     parser.add_argument("--min-spec-prob", type=float, default=0.30)
+    parser.add_argument("--max-fuse-bytes", type=float, default=1200.0)
+    parser.add_argument("--min-fuse-prob", type=float, default=0.10)
+    parser.add_argument("--max-unbox-bytes", type=float, default=960.0)
+    parser.add_argument("--min-unbox-prob", type=float, default=0.15)
     parser.add_argument("--inline-boost-bytes", type=float, default=180.0)
     parser.add_argument("--inline-boost-prob", type=float, default=0.45)
     parser.add_argument("--inline-boost-limit", type=int, default=36)
@@ -770,6 +826,10 @@ def main() -> None:
         program_filter=args.program,
         max_spec_bytes=args.max_spec_bytes,
         min_spec_prob=args.min_spec_prob,
+        max_fuse_bytes=args.max_fuse_bytes,
+        min_fuse_prob=args.min_fuse_prob,
+        max_unbox_bytes=args.max_unbox_bytes,
+        min_unbox_prob=args.min_unbox_prob,
         inline_boost_bytes=args.inline_boost_bytes,
         inline_boost_prob=args.inline_boost_prob,
         inline_boost_limit=args.inline_boost_limit,

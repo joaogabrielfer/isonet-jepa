@@ -278,6 +278,17 @@ def test_real_extract_and_milo_build() -> None:
         assert any(v is True for m in ic.values() for v in m.values()), "expected force-inlined compact callees"
         assert chess_plan["summary"]["inline_call_edges"] > 0
 
+        # -O2: fuse/unbox enabled by default, explicit boolean fields on every entry.
+        assert chess_plan["defaults"]["allow_fuse"] is True
+        assert chess_plan["defaults"]["allow_unbox"] is True
+        for section in ("by_hash", "by_name"):
+            for e in chess_plan[section].values():
+                assert isinstance(e["allow_fuse"], bool), f"-O2 {section} missing bool allow_fuse"
+                assert isinstance(e["allow_unbox"], bool), f"-O2 {section} missing bool allow_unbox"
+                assert "delta_log_ns_fuse" in e and "delta_log_ns_unbox" in e and "delta_log_bytes_unbox" in e
+        assert "fuse_denied" in chess_plan["summary"]
+        assert "unbox_denied" in chess_plan["summary"]
+
         # `--no-emit-callsites` (emit_callsites=False) removes the inline_calls section.
         no_cs = generate_pass_plan(
             data_path,
@@ -302,9 +313,17 @@ def test_real_extract_and_milo_build() -> None:
             milo_bin=milo_bin,
         )
         assert chess_oz["defaults"]["allow_specialize"] is True
-        entries = list(chess_oz["by_hash"].values())
-        assert all(e["allow_specialize"] is True for e in entries), "-Oz must preserve specialize -> fuse -> unbox"
+        assert chess_oz["defaults"]["allow_fuse"] is True
+        assert chess_oz["defaults"]["allow_unbox"] is True
+        for section in ("by_hash", "by_name"):
+            entries = list(chess_oz[section].values())
+            assert all(
+                e["allow_specialize"] is True and e["allow_fuse"] is True and e["allow_unbox"] is True
+                for e in entries
+            ), f"-Oz must preserve specialize -> fuse -> unbox in {section}"
         assert chess_oz["summary"]["inline_denied"] > 0
+        assert chess_oz["summary"]["fuse_denied"] == 0
+        assert chess_oz["summary"]["unbox_denied"] == 0
 
         # -O2 plan for bzip2 (plus callsite hints).
         bzip2_plan_path = tmp / "bzip2_o2_plan.json"
@@ -318,6 +337,12 @@ def test_real_extract_and_milo_build() -> None:
         )
         assert bzip2_plan["inline_calls"]
         assert bzip2_plan["summary"]["inline_call_edges"] > 0
+        assert bzip2_plan["defaults"]["allow_fuse"] is True
+        assert bzip2_plan["defaults"]["allow_unbox"] is True
+        for section in ("by_hash", "by_name"):
+            for e in bzip2_plan[section].values():
+                assert isinstance(e["allow_fuse"], bool)
+                assert isinstance(e["allow_unbox"], bool)
 
         # End-to-end: Milo `build --pass-plan` accepts and compiles both programs cleanly.
         builds = [
