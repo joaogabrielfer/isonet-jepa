@@ -32,6 +32,7 @@ from model.architecture import ASTDecoder, ASTJepaBackbone, ModelConfig
 from model.decoding import type_masked_beam_search_batch
 from model.v5_architecture import (
     ACTION_TO_ID,
+    NUM_ACTIONS,
     ActionConditionedPassJEPA,
     CegisRepairHead,
     ElasticLoopedV5Backbone,
@@ -41,7 +42,7 @@ from model.v5_architecture import (
     featurize_ranges_and_effects,
 )
 from model.verifier_client import VerifierClient
-from model.verify_v5_local import M5SexprTokenizer, _pad_seqs, _pairwise_acc
+from model.verify_v5_local import M5_ACTION_TO_ID, M5_SIX_PASSES, M5SexprTokenizer, _pad_seqs, _pairwise_acc
 from model.vocab import ID_BOS, ID_EOS, ID_PAD, compute_tree_positions_np
 
 
@@ -64,6 +65,24 @@ def _encode_jepa_batch(
     if use_tree:
         depths_np, slots_np = compute_tree_positions_np(arr)
     outs = []
+    # Stage 2: Freeze JEPA backbone + hardware cost head and fine-tune dedicated TacticPolicyHead
+    ft_metrics = finetune_policy_head(
+        backbone,
+        pass_jepa,
+        tr_pairs,
+        va_pairs,
+        cfg,
+        device,
+        steps=finetune_policy_steps,
+    )
+    if finetune_policy_steps > 0:
+        print(
+            f"  [m5-v5 policy-ft {finetune_policy_steps} steps] "
+            f"val_acc: {ft_metrics['before_acc_pct']:.2f}% -> {ft_metrics['after_acc_pct']:.2f}% | "
+            f"per_pass={ft_metrics['per_pass_val_acc_pct']}",
+            flush=True,
+        )
+
     backbone.eval()
     with torch.no_grad():
         for s in range(0, n, bs):
@@ -268,12 +287,164 @@ def train_cegis_v5(
     return res
 
 
+def finetune_policy_head(
+    backbone: ElasticLoopedV5Backbone,
+    pass_jepa: ActionConditionedPassJEPA,
+    tr_pairs: List[dict],
+    va_pairs: List[dict],
+    cfg: V5Config,
+    device: torch.device,
+    steps: int = 400,
+    batch_size: int = 128,
+    lr: float = 2e-3,
+    label_smoothing: float = 0.05,
+    seed: int = 42,
+) -> Dict[str, object]:
+    """Freeze the JEPA backbone + transition predictor and fine-tune ONLY `pass_jepa.tactic_policy`.
+
+    Uses damped inverse-frequency class weights + label smoothing across all active passes
+    (supporting all 6 Milo 644d2b7 passes + identity/none) while guaranteeing zero drift
+    in frozen JEPA embeddings and hardware cost predictions.
+    """
+    if steps <= 0 or not tr_pairs:
+        return {
+            "steps": 0,
+            "before_acc_pct": 0.0,
+            "after_acc_pct": 0.0,
+            "initial_loss": 0.0,
+            "final_loss": 0.0,
+            "per_pass_val_acc_pct": {},
+        }
+
+    # Save original requires_grad flags and freeze everything except `pass_jepa.tactic_policy`
+    bb_grad_state = [p.requires_grad for p in backbone.parameters()]
+    pj_grad_state = [p.requires_grad for p in pass_jepa.parameters()]
+    for p in backbone.parameters():
+        p.requires_grad_(False)
+    for name, p in pass_jepa.named_parameters():
+        p.requires_grad_(name.startswith("tactic_policy."))
+
+    backbone.eval()
+
+    def _encode_pairs(pairs: List[dict]) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        z_fast_list, z_deep_list, act_list = [], [], []
+        with torch.no_grad():
+            for i in range(0, len(pairs), 128):
+                chunk = pairs[i : i + 128]
+                xb = _pad_seqs([c["b_toks"] for c in chunk], device)
+                rf = torch.tensor([c["r_feat"] for c in chunk], dtype=torch.float32, device=device)
+                ef = torch.tensor([c["e_feat"] for c in chunk], dtype=torch.float32, device=device)
+                z_f = backbone.encode(xb, range_feats=rf, effect_feats=ef, num_loops=cfg.enc_min_loops)["z"]
+                z_d = backbone.encode(xb, range_feats=rf, effect_feats=ef, num_loops=cfg.enc_max_loops)["z"]
+                z_fast_list.append(z_f.detach())
+                z_deep_list.append(z_d.detach())
+                act_list.extend(int(c["action"]) for c in chunk)
+        return (
+            torch.cat(z_fast_list, dim=0),
+            torch.cat(z_deep_list, dim=0),
+            torch.tensor(act_list, dtype=torch.long, device=device),
+        )
+
+    id_to_pass: Dict[int, str] = {}
+    for pname in (*M5_SIX_PASSES, "identity"):
+        id_to_pass[M5_ACTION_TO_ID[pname]] = pname
+    for pname, pid in ACTION_TO_ID.items():
+        id_to_pass.setdefault(pid, pname)
+
+    def _eval_policy(z_eval: torch.Tensor, y_eval: torch.Tensor) -> Tuple[float, Dict[str, float]]:
+        if z_eval.shape[0] == 0:
+            return 0.0, {}
+        pass_jepa.tactic_policy.eval()
+        with torch.no_grad():
+            preds = pass_jepa.policy_logits(z_eval).argmax(dim=-1)
+            overall = 100.0 * float((preds == y_eval).float().mean().item())
+            per_pass: Dict[str, float] = {}
+            for cid in sorted(set(y_eval.tolist())):
+                mask = y_eval == cid
+                per_pass[id_to_pass.get(cid, str(cid))] = round(
+                    100.0 * float((preds[mask] == y_eval[mask]).float().mean().item()), 2
+                )
+        return round(overall, 2), per_pass
+
+    try:
+        z_tr_fast, z_tr_deep, y_tr = _encode_pairs(tr_pairs)
+        if va_pairs:
+            z_va_fast, _, y_va = _encode_pairs(va_pairs)
+        else:
+            z_va_fast = torch.empty((0, cfg.d_model), device=device)
+            y_va = torch.empty((0,), dtype=torch.long, device=device)
+
+        before_acc, _ = _eval_policy(z_va_fast, y_va)
+
+        # Damped inverse-frequency class weights so rare passes (fold/unbox/fuse) get signal
+        # without sacrificing overall accuracy on dominant passes (inline/specialize/constants).
+        num_actions = pass_jepa.tactic_policy[-1].out_features
+        counts = torch.bincount(y_tr, minlength=num_actions).float()
+        active = counts > 0
+        class_weights = torch.ones(num_actions, dtype=torch.float32, device=device)
+        if active.any():
+            n_total = counts[active].sum()
+            n_active = active.sum().float()
+            raw_w = (n_total / (n_active * counts[active])).pow(0.25)
+            class_weights[active] = raw_w.clamp(min=0.5, max=4.0)
+
+        # Train on both T_min and T_max frozen embeddings for elastic-depth invariance
+        z_tr_all = torch.cat([z_tr_fast, z_tr_deep], dim=0)
+        y_tr_all = torch.cat([y_tr, y_tr], dim=0)
+        n_tr = z_tr_all.shape[0]
+
+        policy_params = list(pass_jepa.tactic_policy.parameters())
+        opt = torch.optim.AdamW(policy_params, lr=lr, weight_decay=1e-2)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps)
+        gen = torch.Generator(device=device)
+        gen.manual_seed(seed)
+
+        initial_loss = 0.0
+        final_loss = 0.0
+        bs = min(batch_size, n_tr)
+        for step in range(1, steps + 1):
+            pass_jepa.tactic_policy.train()
+            idx = torch.randint(0, n_tr, (bs,), generator=gen, device=device)
+            opt.zero_grad(set_to_none=True)
+            logits = pass_jepa.policy_logits(z_tr_all[idx])
+            loss = F.cross_entropy(
+                logits,
+                y_tr_all[idx],
+                weight=class_weights,
+                label_smoothing=label_smoothing,
+            )
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(policy_params, 1.0)
+            opt.step()
+            sched.step()
+            lv = float(loss.item())
+            if step == 1:
+                initial_loss = lv
+            final_loss = lv
+
+        after_acc, per_pass_acc = _eval_policy(z_va_fast, y_va)
+        return {
+            "steps": int(steps),
+            "before_acc_pct": before_acc,
+            "after_acc_pct": after_acc,
+            "initial_loss": round(initial_loss, 4),
+            "final_loss": round(final_loss, 4),
+            "per_pass_val_acc_pct": per_pass_acc,
+        }
+    finally:
+        for p, flag in zip(backbone.parameters(), bb_grad_state):
+            p.requires_grad_(flag)
+        for p, flag in zip(pass_jepa.parameters(), pj_grad_state):
+            p.requires_grad_(flag)
+
+
 def train_m5_hardware_v5(
     corpus_dir: Path,
     out_path: Path,
     device: torch.device,
     steps: int = 1000,
     batch_size: int = 64,
+    finetune_policy_steps: int = 400,
 ) -> Dict[str, object]:
     print(f"\n=== [2/2] Training Full M5 HardwareCostHeadV5 + Residual Action-JEPA on {corpus_dir} ===", flush=True)
     t0 = time.perf_counter()
@@ -305,7 +476,7 @@ def train_m5_hardware_v5(
         p_f, e_f = featurize_ranges_and_effects(r.get("param_ranges"), r.get("effects", []))
         m_ns = r.get("median_ns")
         m_bytes = r.get("machine_code_bytes") or 0
-        ops = r.get("bytecode_ops") or 1
+        ops = r.get("bytecode_total_ops") or r.get("bytecode_ops") or 1
         return {
             "toks": tok.encode(r["body"]),
             "r_feat": p_f,
@@ -326,7 +497,7 @@ def train_m5_hardware_v5(
         if not line.strip():
             continue
         p = json.loads(line)
-        if p.get("pass") not in ACTION_TO_ID:
+        if p.get("pass") not in M5_ACTION_TO_ID:
             continue
         k = (p["before_hash"], p["after_hash"])
         if k not in pair_by_key:
@@ -343,7 +514,7 @@ def train_m5_hardware_v5(
             "a_toks": tok.encode(p["after_body"]),
             "r_feat": p_f,
             "e_feat": e_f,
-            "action": ACTION_TO_ID[p["pass"]],
+            "action": M5_ACTION_TO_ID[p["pass"]],
         }
         (tr_pairs if p["before_hash"] in tr_bh else va_pairs).append(item)
 
@@ -439,6 +610,24 @@ def train_m5_hardware_v5(
                 flush=True,
             )
 
+    # Stage 2: Freeze JEPA backbone + hardware cost head and fine-tune dedicated TacticPolicyHead
+    ft_metrics = finetune_policy_head(
+        backbone,
+        pass_jepa,
+        tr_pairs,
+        va_pairs,
+        cfg,
+        device,
+        steps=finetune_policy_steps,
+    )
+    if finetune_policy_steps > 0:
+        print(
+            f"  [m5-v5 policy-ft {finetune_policy_steps} steps] "
+            f"val_acc: {ft_metrics['before_acc_pct']:.2f}% -> {ft_metrics['after_acc_pct']:.2f}% | "
+            f"per_pass={ft_metrics['per_pass_val_acc_pct']}",
+            flush=True,
+        )
+
     backbone.eval()
     cost_head.eval()
     pass_jepa.eval()
@@ -521,13 +710,17 @@ def train_m5_hardware_v5(
         "residual_edit_dir_cos": round(float(np.mean(edit_cos_list)), 4),
         "pass_jepa_pred_cos": round(float(np.mean(pred_cos_list)), 4),
         "pass_jepa_identity_cos": round(float(np.mean(id_cos_list)), 4),
+        "tactic_policy_acc_before_ft_pct": ft_metrics["before_acc_pct"] if finetune_policy_steps > 0 else round(100.0 * pol_correct / max(pol_total, 1), 2),
         "tactic_policy_acc_pct": round(100.0 * pol_correct / max(pol_total, 1), 2),
+        "tactic_policy_per_pass_acc_pct": ft_metrics["per_pass_val_acc_pct"],
+        "finetune_policy_steps": int(finetune_policy_steps),
         "elapsed_s": round(time.perf_counter() - t0, 1),
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
             "cfg": cfg.__dict__,
+            "action_to_id": dict(M5_ACTION_TO_ID),
             "backbone_state_dict": {k: v.cpu() for k, v in backbone.state_dict().items()},
             "cost_head_state_dict": {k: v.cpu() for k, v in cost_head.state_dict().items()},
             "pass_jepa_state_dict": {k: v.cpu() for k, v in pass_jepa.state_dict().items()},
@@ -549,6 +742,12 @@ def main() -> None:
     parser.add_argument("--m5-out", type=str, default="checkpoints/v5/m5_hardware_v5.pt")
     parser.add_argument("--cegis-steps", type=int, default=900)
     parser.add_argument("--m5-steps", type=int, default=1000)
+    parser.add_argument(
+        "--finetune-policy-steps",
+        type=int,
+        default=400,
+        help="Frozen-JEPA TacticPolicyHead fine-tuning steps after joint training (0 to disable)",
+    )
     parser.add_argument("--skip-cegis", action="store_true", default=False)
     parser.add_argument("--report-out", type=str, default="runs/v5_post_heads_report.json")
     args = parser.parse_args()
@@ -570,6 +769,7 @@ def main() -> None:
         Path(args.m5_out),
         device,
         steps=args.m5_steps,
+        finetune_policy_steps=args.finetune_policy_steps,
     )
     report = {"cegis_v5": r_cegis, "m5_hardware_v5": r_m5}
     Path(args.report_out).parent.mkdir(parents=True, exist_ok=True)

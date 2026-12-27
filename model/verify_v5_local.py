@@ -66,6 +66,27 @@ from model.vocab import (
 )
 
 
+# Backwards-compatible 6-pass Milo 644d2b7 (+ identity/none) action map.
+# Preserves all 11 slots of `v5_architecture.ACTION_TO_ID` so existing 4-pass
+# checkpoints (`checkpoints/v5/m5_hardware_v5.pt`) remain 100% loadable in
+# `model/m5_advisor.py` while supporting all 6 Milo 644d2b7 passes.
+M5_ACTION_TO_ID: Dict[str, int] = {
+    **ACTION_TO_ID,
+    "unbox": ACTION_TO_ID["unbox_param"],        # 4
+    "fuse": ACTION_TO_ID["worker_wrapper"],      # 5
+    "identity": ACTION_TO_ID["vectorize_loop"],  # 10
+    "none": ACTION_TO_ID["vectorize_loop"],      # 10
+}
+M5_SIX_PASSES: Tuple[str, ...] = (
+    "constants",
+    "specialize",
+    "fuse",
+    "inline",
+    "unbox",
+    "fold",
+)
+
+
 # ---------------------------------------------------------------------------
 # 1. Universal M5 S-Expression Tokenizer (vocab <= 256, deterministic)
 # ---------------------------------------------------------------------------
@@ -90,6 +111,8 @@ class M5SexprTokenizer:
         # Global / Ctor / std.* Builtin buckets
         *[f"CTOR_{i}" for i in range(32)], "CTOR_HI",
         "GLOB_LO", "GLOB_MID", "GLOB_HI", "STD_BUILTIN",
+        # Milo 644d2b7+ nodes (appended at end to preserve all existing token IDs 0..117!)
+        "Attempt",
     ]
 
     def __init__(self, max_len: int = 256):
@@ -256,7 +279,7 @@ def verify_m5_cost_and_action_jepa(
         if not line.strip():
             continue
         p = json.loads(line)
-        if p.get("pass") not in ACTION_TO_ID:
+        if p.get("pass") not in M5_ACTION_TO_ID:
             continue
         k = (p["before_hash"], p["after_hash"])
         if k not in pair_by_key:
@@ -275,7 +298,7 @@ def verify_m5_cost_and_action_jepa(
             "a_toks": tok.encode(p["after_body"]),
             "r_feat": p_f,
             "e_feat": e_f,
-            "action": ACTION_TO_ID[p["pass"]],
+            "action": M5_ACTION_TO_ID[p["pass"]],
         }
         (tr_pairs if p["before_hash"] in tr_bh else va_pairs).append(item)
 

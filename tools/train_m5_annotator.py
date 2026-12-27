@@ -22,7 +22,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -51,6 +51,88 @@ BENCHMARKS = [
     ("bzip2", "6-bzip2/main.milo", 5),
     ("sqlite", "7-sqlite/main.milo", 5),
 ]
+
+STATIC_FEATURE_NAMES: Tuple[str, ...] = (
+    "log1p_seq_len",
+    "log1p_arity",
+    "log1p_locals",
+    "log1p_bc_ops",
+    "is_total",
+    "num_effects",
+)
+PGO_FEATURE_NAMES: Tuple[str, ...] = (
+    "log1p_num_calls",
+    "log1p_median_ns",
+    "has_pgo_timing",
+)
+
+
+def extract_static_features(rec: dict, seq_len: int) -> np.ndarray:
+    """Pure compile-time static features (zero runtime/PGO leakage).
+
+    Shared identically by both JEPA (`z_jepa || static_feats`) and the matched
+    No-JEPA MLP baseline (`static_feats`) to guarantee an unconfounded LOPO comparison.
+    """
+    bc_ops = float(rec.get("bytecode_total_ops") or rec.get("bytecode_ops") or 1)
+    return np.array(
+        [
+            math.log1p(max(0, int(seq_len))),
+            math.log1p(max(0.0, float(rec.get("arity") or 0))),
+            math.log1p(max(0.0, float(rec.get("locals") or 0))),
+            math.log1p(max(1.0, bc_ops)),
+            1.0 if rec.get("is_total") else 0.0,
+            float(len(rec.get("effects") or [])),
+        ],
+        dtype=np.float32,
+    )
+
+
+def extract_pgo_features(rec: dict) -> np.ndarray:
+    """Optional runtime PGO features (only included when `--with-pgo` / `with_pgo=True`).
+
+    Shared identically by both JEPA (`z_jepa || static_feats || pgo_feats`) and the
+    matched No-JEPA MLP baseline (`static_feats || pgo_feats`).
+    """
+    num_calls = max(0.0, float(rec.get("num_calls") or 0))
+    med_ns = rec.get("median_ns")
+    has_timing = 1.0 if (med_ns is not None and float(med_ns) > 0.0) else 0.0
+    log_ns = math.log1p(max(0.0, float(med_ns))) if has_timing > 0.5 else 0.0
+    return np.array([math.log1p(num_calls), log_ns, has_timing], dtype=np.float32)
+
+
+def build_feature_matrices(
+    fns: Sequence[dict],
+    *,
+    with_pgo: bool = False,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Build unconfounded `(X_jepa, X_no_jepa)` feature matrices.
+
+    - `X_no_jepa`: `static_feat` (or `static_feat || pgo_feat` if `with_pgo=True`)
+    - `X_jepa`:    `z || pred_c || probs || X_no_jepa`
+
+    Guarantees that the trailing `X_no_jepa.shape[1]` columns of `X_jepa` are
+    100% bit-for-bit identical to `X_no_jepa`.
+    """
+    jepa_rows: List[np.ndarray] = []
+    no_jepa_rows: List[np.ndarray] = []
+    for x in fns:
+        static_f = np.asarray(x["static_feat"], dtype=np.float32)
+        if with_pgo:
+            pgo_f = np.asarray(x["pgo_feat"], dtype=np.float32)
+            shared = np.concatenate([static_f, pgo_f])
+        else:
+            shared = static_f
+        jepa_f = np.concatenate(
+            [
+                np.asarray(x["z"], dtype=np.float32),
+                np.asarray(x["pred_c"], dtype=np.float32),
+                np.asarray(x["probs"], dtype=np.float32),
+                shared,
+            ]
+        )
+        jepa_rows.append(jepa_f)
+        no_jepa_rows.append(shared)
+    return np.stack(jepa_rows, axis=0), np.stack(no_jepa_rows, axis=0)
 
 
 class HardwareAnnotationHead(nn.Module):
@@ -156,18 +238,9 @@ def _extract_program_features(
 
             for idx, r in enumerate(chunk):
                 seq = seqs[idx]
-                # Simple No-JEPA raw scalar features (no JEPA embedding!):
-                # [log1p(seq_len), log1p(arity), log1p(locals), log1p(bc_ops), is_total, num_effects, log1p(calls)]
-                bc_ops = float(r.get("bytecode_total_ops") or 1)
-                raw_feat = [
-                    math.log1p(len(seq)),
-                    math.log1p(float(r.get("arity") or 0)),
-                    math.log1p(float(r.get("locals") or 0)),
-                    math.log1p(bc_ops),
-                    1.0 if r.get("is_total") else 0.0,
-                    float(len(r.get("effects") or [])),
-                    math.log1p(float(r.get("num_calls") or 0)),
-                ]
+                bc_ops = float(r.get("bytecode_total_ops") or r.get("bytecode_ops") or 1)
+                static_feat = extract_static_features(r, len(seq))
+                pgo_feat = extract_pgo_features(r)
                 pred_bytes = max(1.0, math.expm1(float(pred_c[idx, 1])))
                 p_inl = float(probs[idx, ACTION_TO_ID["inline"]])
                 p_spec = float(probs[idx, ACTION_TO_ID["specialize"]])
@@ -178,7 +251,8 @@ def _extract_program_features(
                         "z": z_np[idx],
                         "pred_c": pred_c[idx],
                         "probs": probs[idx],
-                        "raw_feat": np.array(raw_feat, dtype=np.float32),
+                        "static_feat": static_feat,
+                        "pgo_feat": pgo_feat,
                         "pred_bytes": pred_bytes,
                         "p_inl": p_inl,
                         "p_spec": p_spec,
@@ -235,6 +309,12 @@ def main() -> None:
     parser.add_argument("--ckpt", type=str, default="checkpoints/v5/m5_hardware_v5.pt")
     parser.add_argument("--out-ckpt", type=str, default="checkpoints/v5/m5_annotator_v5.pt")
     parser.add_argument("--out-report", type=str, default="runs/m5_annotator_and_oz_report.json")
+    parser.add_argument(
+        "--with-pgo",
+        action="store_true",
+        default=False,
+        help="Include identical PGO features (log1p(num_calls), log1p(median_ns), has_pgo_timing) in the saved annotator checkpoint (LOPO always logs both static-only and static+pgo)",
+    )
     args = parser.parse_args()
 
     t0 = time.perf_counter()
@@ -389,11 +469,9 @@ def main() -> None:
                     labels[idx, 2] = 1.0
             dataset_by_prog[label] = (fns, labels)
 
-    # === Part 3: Leave-One-Program-Out (LOPO) JEPA vs No-JEPA Annotator Training ===
-    print("\n=== [2/3] Leave-One-Program-Out (LOPO) Real-Hardware Annotator: JEPA vs No-JEPA ===", flush=True)
+    # === Part 3: Unconfounded Leave-One-Program-Out (LOPO) JEPA vs No-JEPA Annotator Training ===
+    print("\n=== [2/3] Unconfounded Leave-One-Program-Out (LOPO) Real-Hardware Annotator: JEPA vs No-JEPA ===", flush=True)
     progs = list(dataset_by_prog.keys())
-    jepa_aucs, raw_aucs = [], []
-    lopo_rows = []
 
     def _auroc(scores: np.ndarray, y: np.ndarray) -> float:
         pos = scores[y > 0.5]
@@ -431,40 +509,66 @@ def main() -> None:
                 aucs.append(a)
         return float(np.mean(aucs)) if aucs else float("nan")
 
-    for held_out in progs:
-        tr_fns = [x for p in progs if p != held_out for x in dataset_by_prog[p][0]]
-        tr_y = np.concatenate([dataset_by_prog[p][1] for p in progs if p != held_out], axis=0)
-        va_fns, va_y = dataset_by_prog[held_out]
+    def _run_lopo_suite(mode_label: str, *, with_pgo: bool) -> dict:
+        jepa_aucs, raw_aucs, rows = [], [], []
+        print(f"  --- LOPO [{mode_label}] (with_pgo={with_pgo}) ---", flush=True)
+        for held_out in progs:
+            tr_fns = [x for p in progs if p != held_out for x in dataset_by_prog[p][0]]
+            tr_y = np.concatenate([dataset_by_prog[p][1] for p in progs if p != held_out], axis=0)
+            va_fns, va_y = dataset_by_prog[held_out]
 
-        if va_y[:, [0, 2]].sum() == 0:
-            continue
-        X_tr_jepa = np.stack([np.concatenate([x["z"], x["pred_c"], x["probs"]]) for x in tr_fns])
-        X_va_jepa = np.stack([np.concatenate([x["z"], x["pred_c"], x["probs"]]) for x in va_fns])
-        X_tr_raw = np.stack([x["raw_feat"] for x in tr_fns])
-        X_va_raw = np.stack([x["raw_feat"] for x in va_fns])
+            if va_y[:, [0, 2]].sum() == 0:
+                continue
+            X_tr_jepa, X_tr_raw = build_feature_matrices(tr_fns, with_pgo=with_pgo)
+            X_va_jepa, X_va_raw = build_feature_matrices(va_fns, with_pgo=with_pgo)
+            # Zero-confound invariant: trailing static [+ pgo] features must be bit-for-bit identical!
+            assert np.array_equal(X_tr_jepa[:, -X_tr_raw.shape[1] :], X_tr_raw)
+            assert np.array_equal(X_va_jepa[:, -X_va_raw.shape[1] :], X_va_raw)
 
-        auc_jepa = _fit_and_eval(X_tr_jepa, tr_y, X_va_jepa, va_y)
-        auc_raw = _fit_and_eval(X_tr_raw, tr_y, X_va_raw, va_y)
-        if not math.isnan(auc_jepa):
-            jepa_aucs.append(auc_jepa)
-            raw_aucs.append(auc_raw)
-            lopo_rows.append(
-                {
-                    "held_out_program": held_out,
-                    "jepa_annotator_auroc": round(auc_jepa, 4),
-                    "no_jepa_mlp_auroc": round(auc_raw, 4),
-                    "jepa_lift": round(auc_jepa - auc_raw, 4),
-                }
-            )
-            print(
-                f"  LOPO held_out={held_out:12s} | JEPA AUROC={auc_jepa:.4f} vs No-JEPA MLP={auc_raw:.4f} (lift={auc_jepa - auc_raw:+.4f})",
-                flush=True,
-            )
+            auc_jepa = _fit_and_eval(X_tr_jepa, tr_y, X_va_jepa, va_y)
+            auc_raw = _fit_and_eval(X_tr_raw, tr_y, X_va_raw, va_y)
+            if not math.isnan(auc_jepa):
+                jepa_aucs.append(auc_jepa)
+                raw_aucs.append(auc_raw)
+                rows.append(
+                    {
+                        "held_out_program": held_out,
+                        "jepa_annotator_auroc": round(auc_jepa, 4),
+                        "no_jepa_mlp_auroc": round(auc_raw, 4),
+                        "jepa_lift": round(auc_jepa - auc_raw, 4),
+                    }
+                )
+                print(
+                    f"    [{mode_label}] held_out={held_out:12s} | JEPA AUROC={auc_jepa:.4f} "
+                    f"vs No-JEPA MLP={auc_raw:.4f} (lift={auc_jepa - auc_raw:+.4f})",
+                    flush=True,
+                )
+        mean_j = round(float(np.mean(jepa_aucs)), 4) if jepa_aucs else None
+        mean_r = round(float(np.mean(raw_aucs)), 4) if raw_aucs else None
+        mean_lift = round(mean_j - mean_r, 4) if (mean_j is not None and mean_r is not None) else None
+        print(
+            f"  ==> [{mode_label}] MEAN LOPO AUROC: JEPA={mean_j} vs No-JEPA MLP={mean_r} (lift={mean_lift})",
+            flush=True,
+        )
+        return {
+            "mode": mode_label,
+            "with_pgo": with_pgo,
+            "static_features": list(STATIC_FEATURE_NAMES),
+            "pgo_features": list(PGO_FEATURE_NAMES) if with_pgo else [],
+            "per_program": rows,
+            "mean_jepa_auroc": mean_j,
+            "mean_no_jepa_auroc": mean_r,
+            "mean_jepa_lift": mean_lift,
+        }
+
+    lopo_static_only = _run_lopo_suite("static-only", with_pgo=False)
+    lopo_static_plus_pgo = _run_lopo_suite("static+pgo", with_pgo=True)
+    selected_lopo = lopo_static_plus_pgo if args.with_pgo else lopo_static_only
 
     # Train final production HardwareAnnotationHead on ALL 6 programs and save `checkpoints/v5/m5_annotator_v5.pt`
     all_fns = [x for p in progs for x in dataset_by_prog[p][0]]
     all_y = np.concatenate([dataset_by_prog[p][1] for p in progs], axis=0)
-    X_all = np.stack([np.concatenate([x["z"], x["pred_c"], x["probs"]]) for x in all_fns])
+    X_all, _ = build_feature_matrices(all_fns, with_pgo=args.with_pgo)
     mu = X_all.mean(axis=0, keepdims=True)
     sd = X_all.std(axis=0, keepdims=True) + 1e-6
     Xt = torch.from_numpy((X_all - mu) / sd).float().to(device)
@@ -485,24 +589,29 @@ def main() -> None:
         {
             "d_in": int(Xt.shape[1]),
             "hidden": 128,
+            "with_pgo": bool(args.with_pgo),
+            "static_feature_names": list(STATIC_FEATURE_NAMES),
+            "pgo_feature_names": list(PGO_FEATURE_NAMES) if args.with_pgo else [],
             "mu": mu.astype(np.float32),
             "sd": sd.astype(np.float32),
             "state_dict": {k: v.cpu() for k, v in final_head.state_dict().items()},
-            "lopo_mean_jepa_auroc": round(float(np.mean(jepa_aucs)), 4) if jepa_aucs else None,
-            "lopo_mean_no_jepa_auroc": round(float(np.mean(raw_aucs)), 4) if raw_aucs else None,
+            "lopo_mean_jepa_auroc": selected_lopo["mean_jepa_auroc"],
+            "lopo_mean_no_jepa_auroc": selected_lopo["mean_no_jepa_auroc"],
+            "lopo_static_only": lopo_static_only,
+            "lopo_static_plus_pgo": lopo_static_plus_pgo,
         },
         out_ckpt,
     )
 
     report = {
+        "input": str(inp),
+        "with_pgo": bool(args.with_pgo),
         "oz_binary_size_bench": oz_results,
         "real_hardware_oracle_o2": oracle_results,
         "two_step_ir_expansion": sandwich_stats,
-        "lopo_jepa_vs_no_jepa_annotator": {
-            "per_program": lopo_rows,
-            "mean_jepa_auroc": round(float(np.mean(jepa_aucs)), 4) if jepa_aucs else None,
-            "mean_no_jepa_auroc": round(float(np.mean(raw_aucs)), 4) if raw_aucs else None,
-        },
+        "lopo_static_only": lopo_static_only,
+        "lopo_static_plus_pgo": lopo_static_plus_pgo,
+        "lopo_jepa_vs_no_jepa_annotator": selected_lopo,
         "elapsed_s": round(time.perf_counter() - t0, 1),
     }
     Path(args.out_report).write_text(json.dumps(report, indent=2))
