@@ -258,7 +258,8 @@ def main() -> None:
     parser.add_argument("--jepa-ckpt", type=str, default="checkpoints/v5/jepa_v5.pt")
     parser.add_argument("--dec-ckpt", type=str, default="checkpoints/v5/decoder_v5_dpo.pt")
     parser.add_argument("--m5-ckpt", type=str, default="checkpoints/v5/m5_hardware_v5.pt")
-    parser.add_argument("--m5-input", type=str, default="data/milo_m5_c4ae132/pure_costs.jsonl")
+    parser.add_argument("--m5-input", type=str, default="data/milo_m5_644d2b7/pure_costs.jsonl")
+    parser.add_argument("--fresh-plan", action="store_true", help="Ignore old oracle plans; generate fresh m5_callsites plan from --m5-input")
     parser.add_argument("--out", type=str, default="runs/m5_2step_sandwich_bench.json")
     args = parser.parse_args()
 
@@ -288,10 +289,10 @@ def main() -> None:
 
     results = []
     for label, rel, rounds in targets:
-        # Use oracle plan if saved by train_m5_annotator, else generate fresh aggressive m5_advisor plan
+        # Use oracle plan if saved by train_m5_annotator (unless --fresh-plan), else generate fresh m5_callsites plan
         oracle_p = Path(f"runs/m5_oracle_plan_{label}.json")
         use_oracle = False
-        if oracle_p.exists():
+        if (not args.fresh_plan) and oracle_p.exists():
             op_data = json.loads(oracle_p.read_text())
             use_oracle = any(v.get("inline_limit", 12) > 12 for v in op_data.get("by_hash", {}).values())
         if use_oracle:
@@ -300,9 +301,10 @@ def main() -> None:
             plan_path = Path(f"runs/m5_sandwich_plan_{label}.json")
             generate_pass_plan(
                 Path(args.m5_input), Path(args.m5_ckpt), plan_path, program_filter=rel,
-                max_spec_bytes=360.0, min_spec_prob=0.35,
-                inline_boost_bytes=260.0, inline_boost_prob=0.25,
-                inline_boost_limit=80, default_small=12, inline_max_added=1600,
+                max_spec_bytes=480.0, min_spec_prob=0.30,
+                inline_boost_bytes=180.0, inline_boost_prob=0.45,
+                inline_boost_limit=36, default_small=12, inline_max_added=600,
+                emit_callsites=True,
             )
         r = _run_sandwich_for_program(
             label, rel, rounds, plan_path,

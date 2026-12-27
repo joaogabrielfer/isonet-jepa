@@ -307,6 +307,19 @@
           },
           "use_clif_costs": true,
           "note": "Trained locally ($0, RTX 3050, 11m7s) on 120k rows of dataset_v5_2m.parquet on frozen jepa_v5.pt (d=512); hard_neg_acc=84.9%, dflow_acc up to 61.1%; adds 2 unique real-Milo Cranelift wins (word.and64 26B->22B, copy_short) raising v5 Pure Ensemble native code reduction 4.38% -> 4.40%"
+        },
+        "m5_hardware_6pass_v5": {
+          "local_path": "checkpoints/v5/m5_hardware_6pass_v5.pt",
+          "size_bytes": 10370173,
+          "sha256": "329764e1ce22b3cbd80a1e01c24824d576acea53a389ba3d5a9ec352353a6446",
+          "params": 2586001,
+          "note": "6-pass Milo 644d2b7 (constants/specialize/fuse/inline/unbox/fold + Attempt) ElasticLoopedV5 + HardwareCostHeadV5 + PassJEPA + 400-step frozen-JEPA PolicyHead fine-tune on 51-program corpus (18,676 unique fns, 10,049 unique pass pairs, leak-free body_hash split): 90.37% unseen real x86 ns/call pairwise acc, 94.92% x86 bytes pairwise acc, 87.70% 6-pass policy acc (inline 94.69%, constants 81.25%, specialize 75.88%, unbox 54.55%), residual Pass-JEPA 0.8821 vs 0.8535 id"
+        },
+        "m5_memory_head_v5": {
+          "local_path": "checkpoints/v5/m5_memory_head_v5.pt",
+          "size_bytes": 406031,
+          "sha256": "dd02168a4a8c28784e7205115659015c260330624ba4e2d6b89eae636aef4483",
+          "note": "Phase B MemoryPlanHead trained on frozen m5_hardware_6pass_v5.pt over 18,676 unique Milo 644d2b7 fns (100% certified by Rust verify_memory_plan in 3.01s): unseen val has_eliminable_alloc AUROC 0.982 / F1 0.784 (vs No-JEPA 0.927 / 0.484), has_stack_or_arena AUROC 0.981 / F1 0.780 (vs 0.310), has_perceus_reuse AUROC 0.981 / F1 0.451 (vs 0.000), unbox_return Acc 88.8% / AUROC 0.961 / F1 0.856 (vs 62.2% / 0.656 / 0.343), borrowed_ratio MAE 0.1945 (vs 0.2478)"
         }
       },
       "benchmarks": {

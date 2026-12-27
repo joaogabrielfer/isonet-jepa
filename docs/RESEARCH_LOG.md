@@ -568,3 +568,46 @@ Zero cloud GPU spend (`$0` local RTX 3050 + Rust + Z3 + DeepSeek V4.1 Flash dele
 
 - **Key Compiler Insight (`specialize -> fuse -> unbox`):** On Milo `644d2b7`, denying `specialize` in `-Oz` broke downstream loop fusion and unboxing on `chess_clear` (`-353%` slower AND `+58 KiB` larger!). Keeping `allow_specialize = True` in `-Oz` and cutting code size purely via `inline_limit = 0` (except `<= 48B` wrappers) + `inline_calls = false` eliminated the regression completely (`chess_clear` `-4.5 KiB`) while preserving **100% of the binary-size wins AND speeding up large programs via L1 I-cache reduction** (`bzip2` `-150.7 KiB` / `+5.7%` faster; `sqlite` `-923.4 KiB` / `+10.3%` faster!).
 - **Zero `-O2` `m5_callsites` median regressions across all 6 real Milo `644d2b7` benchmarks.**
+
+---
+
+## Entry 22 — 6-Pass M5 JEPA (`90.4%` x86 `ns/call`), Milo `55dcb72` (`allow_fuse`/`allow_unbox`), All-Time 2-Step Sandwich Records, Frozen-JEPA Phase B Emergence & Phase C `QF_ABV` Corpus (`2026-12-27`)
+
+Following our handoff, Milo landed `55dcb72` adding `allow_fuse` and `allow_unbox` to `PassPlan` (`fuse.rs`/`unbox.rs`). We harvested the full 51-program Milo `644d2b7` corpus (`51/51` files OK, `37,604` pure fns / `18,676` unique bodies, `19,806` timed real x86 `ns/call`, `10,261` 6-pass pairs), trained our upgraded 6-pass M5 JEPA + Phase B `MemoryPlanHead` locally (`$0`, RTX 3050), mined our first Phase C `QF_ABV` corpus, and ran clean native benchmarks:
+
+### 1. All-Time Record 2-Step Sandwich on Milo `644d2b7` (`runs/m5_2step_sandwich_644d2b7_bench.json`, `518 / 518` Proven, `0` Wrong Answers)
+| Program | Rounds | New Post-Plan Regions | `as it is` (min / med ms) | `pass-plan` (min / med) | `pass-plan + egg` (min / med) | **2-Step Sandwich `pass-plan + egg,v5`** |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`chess_fast`** | `35` | `+23` | `30.61` / `31.77` | `30.22` (`+1.3%`) / `32.06` | `30.04` (`+1.9%`, `11` places) | **`29.40` (`+4.0%` min!) / `30.72` (`+3.3%` med!, `112` places)** |
+| **`chess_clear`** | `9` | **`+74`** | `236.87` / `252.19` | `224.62` (`+5.2%`) / **`230.15` (`+8.7%`)** | `226.51` (`+4.4%`, `10` places) | **`223.83` (`+5.5%` min!) / `234.88` (`+6.9%` med!, `17` places)** |
+| **`bzip2`** | `7` | `+2` | `516.13` / `528.45` | **`514.74` / `521.38` (`+1.3%` med)** | `515.00` / `543.64` | `520.61` / `544.68` (`150` places) |
+| **`inflate_fast`** | `9` | `0` | `386.91` / `391.82` | **`382.93` (`+1.0%` min)** / `391.89` | `385.76` / `392.20` | `386.66` / `402.25` (`3` places) |
+
+### 2. Upgraded 6-Pass M5 JEPA (`checkpoints/v5/m5_hardware_6pass_v5.pt`) & Quiet-CPU Milo `55dcb72` Benchmark (`runs/m5_6pass_55dcb72_ab.json`)
+- Trained `ElasticLoopedV5` (`2.59M` params) + `400`-step frozen-JEPA `PolicyHead` fine-tune on `14,940` train / `3,736` unseen-`body_hash` val fns (`465.7s`, `$0`):
+  - **Unseen real x86-64 `ns/call` pairwise accuracy:** **`90.37%`** *(first model to break 90% on real wall-clock latency!)*
+  - **Unseen real x86-64 `bytes` pairwise accuracy:** **`94.92%`** (log MAE `0.2242`)
+  - **6-Pass Policy Accuracy:** jumped `83.24%` (old 4-pass) → `86.45%` (joint) → **`87.70%`** (`inline 94.69%`, `constants 81.25%`, `specialize 75.88%`, `unbox 54.55%`)
+  - **Residual Action-Conditioned Pass-JEPA:** `0.8821` vs `0.8535` identity (`+0.0286`, edit dir cos `0.5056`)
+- **Clean Quiet-CPU 6-Program Native A/B on Milo `55dcb72` (`allow_fuse` + `allow_unbox` + `inline_calls` + safe `-Oz`):**
+  - **`chess_clear`:** `m5_callsites` = **`249.90 ms` (`+2.27%` med / `+2.02%` min, `-4.2 KiB` smaller binary)** vs `m5_fn_only` (`-1.95%` -> `+4.22%` callsite swing!).
+  - **`bzip2`:** `m5_callsites` = **`509.49 ms` (`+2.23%` med / `+1.24%` min, `-2.3 KiB` smaller binary)** with just `2` forced + `7` denied callsite edges; `-Oz` = **`-150.8 KiB` (`-4.0%`)**.
+  - **`sqlite`:** `m5_callsites` = **`431.85 ms` min (`+2.41%`)**; `-Oz` = **`-920.7 KiB` (`-3.0%`) AND faster (`432.12 ms` min `+2.35%`)**!
+  - **`inflate_fast`:** `m5_oz_safe` = **`+0.90%` med faster AND `-2.9 KiB` smaller**; `m5_callsites` `+0.10%` med.
+  - **`chess_fast` / `json_fast`:** flat-to-positive (`+0.12%` to `+0.54%` min; `0` median regressions >`0.06%` across all 6 programs).
+
+### 3. Phase B Formal Allocation Audit & Emergent Frozen-JEPA Memory Understanding (`checkpoints/v5/m5_memory_head_v5.pt`)
+- **Real Milo `644d2b7` Allocation Audit (`model/m5_memory_advisor.py` + Rust `verify_memory_plan`, `1.25s` total, `100.0%` verified safe across `17,220` fns):** **`771 / 4,519` (`17.1%`)** heap allocations provably eliminable (`bzip2` `37.6%`, `chess_clear` `27.8%`, `json_fast` `21.6%`, `sqlite` `17.8%`, `chess_fast` `15.6%` — `239` stack + `425` arena + `107` Perceus reuse).
+- **Emergent Frozen-JEPA Phase B Representation Proof (`14,940` train / `3,736` unseen-`body_hash` val fns, `18,676/18,676` = `100.0%` Rust-certified in `3.01s`, frozen `m5_hardware_6pass_v5.pt` NEVER trained on ownership/escape labels):**
+
+| Formal Memory Property (`3,736` unseen fns) | **Frozen 6-Pass JEPA (`m5_memory_head_v5.pt`)** | **Matched No-JEPA Static-IR MLP** | **JEPA Lift** |
+| :--- | :---: | :---: | :---: |
+| **`has_eliminable_alloc`** | **Acc `96.1%` / AUROC `0.982` / F1 `0.784`** | Acc `91.9%` / AUROC `0.927` / F1 `0.484` | **`+0.301` F1 / `+0.055` AUROC** |
+| **`has_stack_or_arena`** | **Acc `96.7%` / AUROC `0.981` / F1 `0.780`** | Acc `92.4%` / AUROC `0.921` / F1 `0.310` | **`2.5×` F1 (`+0.470`)** |
+| **`has_perceus_reuse`** | **Acc `99.0%` / AUROC `0.981` / F1 `0.451`** | Acc `98.6%` / AUROC `0.930` / F1 `0.000` | **`0.000 → 0.451` F1** |
+| **`unbox_return`** | **Acc `88.8%` / AUROC `0.961` / F1 `0.856`** | Acc `62.2%` / AUROC `0.656` / F1 `0.343` | **`+26.6 pp` Acc / `+0.514` F1** |
+| **`borrowed_ratio` MAE** | **`0.1945`** | `0.2478` | **`-21.5%` error** |
+
+### 4. Phase C Verified `QF_ABV` Array & Unbounded Loop Bisimulation Dataset (`data/phase_c_verified.jsonl`)
+- Mined **`1,200` 100% Z3-verified Phase C records** (`600` positive `unsat` + `600` hard-negative `sat`, `2,000` Z3 `QF_ABV` `--trap-overflow` obligations in `44.9s` = **`44.54` proofs/sec**, `0` unverified, leak-free `orig_hash` split `976/106/118`) across all 5 families (`store_to_load_forwarding`, `non_aliasing_hoist_commute`, `dead_store_elimination`, `bounds_check_elimination`, `loop_bisimulation`).
+- Real Milo `644d2b7` motif scan (`8,807` unique fns): **`3,312` tail-recursive loops (`37.6%`)** (`829` strength-reduction, `959` LICM, `2,672` acc-fusion), `1,047` store-to-load (`11.9%`), `797` dead-store (`9.1%`), `275` non-aliasing (`3.1%`), and `157` BCE (`1.8%`) — ready to plug straight in as soon as Milo `main` replaces tree-based `std/array.milo` with builtin flat `Array`/`Bytes`.

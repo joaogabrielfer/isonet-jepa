@@ -149,7 +149,8 @@ Deciding optimal global memory layout, borrowing, reuse, and arena boundaries ac
 4. **JEPA Architecture Winners Confirmed by Controlled Ablations (`Entry 17–20`):**
    - Keep `d_model=512` LoopFormer Elastic-Depth (`T~U(4,8)`, `T-BPTT=4`) + TreePos + AC-JEPA + H-JEPA + Cranelift-0.139-stamped targets (`--use-clif-costs`) + Residual `ActionConditionedPassJEPA` (`predict_residual_edit`, `+0.0494` over identity) + `CegisRepairHead` (`52%` standalone / `74%` union Z3 recovery) — **proven `+40.9%` dyn cycles & `+65%` wins over matched genius-trained No-JEPA `Seq2Seq`!**
    - Keep per-epoch atomic `.latest.pt` + `vol.commit()` + `--resume` + `--grad-accum` in `modal_train_v6.py` (proved zero lost epochs under Modal spot preemption!).
-5. **Phase B & C Formal Verifiers Ready for v6 Self-Play:**
-   - `core-lang/src/tactics.rs` (`verify_memory_plan`, $O(N)$ borrow/reuse/arena safety checker)
-   - `verifier/src/v5_smt.rs` (`QF_ABV` symbolic array + guarded aliasing + unbounded loop bisimulation Z3 verifier)
+5. **Phase B & C Formal Verifiers & Compiler Alignment Ready for v6:**
+   - `core-lang/src/tactics.rs` (`verify_memory_plan`, $O(N)$ borrow/reuse/arena safety checker) + `model/m5_memory_advisor.py` + `checkpoints/v5/m5_memory_head_v5.pt` (proved frozen 6-pass JEPA hits `0.981–0.982` AUROC on formal memory/escape/reuse properties without ever training the backbone on ownership labels!).
+   - `verifier/src/v5_smt.rs` (`QF_ABV` symbolic array + guarded aliasing + unbounded loop bisimulation Z3 verifier) + `model/v5_phase_c_mine.py` (`data/phase_c_verified.jsonl`: `1,200` 100% Z3-proven records at `44.5` proofs/sec).
+   - **Milo `55dcb72` Compiler Alignment:** `milo-native` already runs deterministic borrow/reuse/unbox-return passes and `superopt` `55dcb72` now exposes `allow_fuse` + `allow_unbox` in `--pass-plan`. Most remaining `malloc`/`cfree` in `bzip2`/`sqlite`/`inflate` comes from temporary 4-way tree `std/array.milo`; **as soon as Milo `main` lands builtin flat `Array`/`Bytes`, our Phase C `QF_ABV` array + unbounded loop-bisimulation stack (`3,312` loops + `1,047` store-to-load + `157` BCE motifs) becomes the #1 v6 pretraining & superoptimization target!**
    - `milo-bridge` + `verifier` (`--trap-overflow` 64-bit `QF_UFBV` + `param_bounds`)
