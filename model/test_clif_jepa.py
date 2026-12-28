@@ -22,9 +22,13 @@ import torch
 
 from model.clif_jepa import (
     CLIF_ACTION_NAMES,
+    CLIF_V4_ACTION_NAMES,
+    PER_FN_CONFIG_KEYS,
+    REWRITE_KIND_TO_CLIF_V4_ACTION,
     ClifJepaModel,
     ClifTokenizer,
     STATIC_FEATURE_NAMES,
+    _config_for_profile,
     build_clif_jepa_dataset,
     main as clif_jepa_main,
     resolve_clif_dir,
@@ -98,16 +102,19 @@ REQUIRED_CONSTS = (
     "C_NEG",
 )
 REQUIRED_VALUES = ("V_PARAM", "V_LOCAL_NEAR", "V_LOCAL_FAR")
-PER_FN_CONFIG_KEYS = {
-    "enable_select",
-    "enable_dominated",
-    "enable_loop_hoist",
-    "enable_load_cse",
-    "enable_tag_propagation",
-    "enable_overflow_elim",
-    "enable_dead_prune",
-    "max_passes",
-}
+EXPECTED_PASS_KEYS = (
+    "select",
+    "tag_prop",
+    "loop_hoist",
+    "pow2",
+    "load_cse",
+    "licm",
+    "ovf_elim",
+    "dead_prune",
+    "signed_pow2",
+    "superblock",
+    "peephole",
+)
 
 
 def _chess_fast_records(n: int = 25) -> List[Dict[str, Any]]:
@@ -494,17 +501,18 @@ def test_cli_smoke_training_checkpoint_report_and_scorer() -> None:
         expected_hashes = {str(r["clif_hash"]) for r in chess_recs}
         assert set(per_fn_config.keys()) == expected_hashes
         for clif_hash, fn_cfg in per_fn_config.items():
-            assert set(fn_cfg.keys()) == PER_FN_CONFIG_KEYS, (
+            assert set(fn_cfg.keys()) == set(PER_FN_CONFIG_KEYS), (
                 f"bad per_fn_config keys for {clif_hash}: {sorted(fn_cfg)}"
             )
-            for k in PER_FN_CONFIG_KEYS - {"max_passes"}:
+            assert set(fn_cfg.keys()) == set(EXPECTED_PASS_KEYS) | {"max_passes"}
+            for k in EXPECTED_PASS_KEYS:
                 assert isinstance(fn_cfg[k], bool)
             assert isinstance(fn_cfg["max_passes"], int)
-        # Direct kwargs compatibility with real `propose_clif_rewrites`.
+        # Compatibility with real `propose_clif_rewrites` (pass_config + max_passes).
         rec = chess_recs[0]
-        out_rw = propose_clif_rewrites(
-            rec, **per_fn_config[str(rec["clif_hash"])]
-        )
+        cfg0 = dict(per_fn_config[str(rec["clif_hash"])])
+        mp = int(cfg0.pop("max_passes"))
+        out_rw = propose_clif_rewrites(rec, pass_config=cfg0, max_passes=mp)
         hdr = parse_clif_function(rec["clif_ir"]).header_raw
         assert not validate_clif_ir(out_rw["clif_ir"], expected_header=hdr)
 
@@ -531,11 +539,109 @@ def test_cli_smoke_training_checkpoint_report_and_scorer() -> None:
         )
 
 
+def test_complete_profile_masks_and_v4_action_taxonomy() -> None:
+    # Every profile explicitly carries ALL 11 pass keys + max_passes.
+    assert tuple(PER_FN_CONFIG_KEYS) == EXPECTED_PASS_KEYS + ("max_passes",)
+    for profile in ("skip", "conservative", "balanced", "aggressive"):
+        cfg = _config_for_profile(profile)
+        assert set(cfg.keys()) == set(EXPECTED_PASS_KEYS) | {"max_passes"}, (
+            f"{profile} missing/extra keys: {sorted(cfg)}"
+        )
+        for k in EXPECTED_PASS_KEYS:
+            assert isinstance(cfg[k], bool)
+        assert isinstance(cfg["max_passes"], int)
+    skip = _config_for_profile("skip")
+    assert all(skip[k] is False for k in EXPECTED_PASS_KEYS), (
+        f'"skip" must explicitly disable EVERY pass, got {skip}'
+    )
+    assert skip["max_passes"] == 0
+    # Skip config through real rewrite_clif_records must perform ZERO rewrites.
+    recs = _chess_fast_records(6)
+    skip_map = {str(r["clif_hash"]): _config_for_profile("skip") for r in recs}
+    from model.clif_superopt import rewrite_clif_records
+
+    out_skip = rewrite_clif_records(recs, workers=1, per_fn_config=skip_map)
+    assert all(not o["rewrites_applied"] for o in out_skip), (
+        "skip profile silently ran passes via clif_superopt defaults!"
+    )
+    assert all(
+        o["clif_ir"] == str(r["clif_ir"]).strip("\n")
+        for o, r in zip(out_skip, recs)
+    )
+
+    # Full v3/v4 action taxonomy covers all rewrite kinds.
+    assert len(CLIF_V4_ACTION_NAMES) == 11
+    assert set(EXPECTED_PASS_KEYS) == set(CLIF_V4_ACTION_NAMES)
+    required_kinds = {
+        "select_diamond",
+        "dominated_tag_check",
+        "global_tag_fold",
+        "loop_tag_check_hoist",
+        "loop_tag_versioning",
+        "duplicate_load_cse",
+        "cross_block_load_cse",
+        "overflow_check_elimination",
+        "overflow_branch_fold",
+        "dead_block_prune",
+        "dead_instruction_prune",
+        "pow2_div_rem",
+        "signed_pow2_div_rem",
+        "loop_licm",
+        "superblock_merge",
+        "trampoline_thread",
+        "peephole",
+    }
+    assert required_kinds <= set(REWRITE_KIND_TO_CLIF_V4_ACTION.keys())
+    for kind, idx in REWRITE_KIND_TO_CLIF_V4_ACTION.items():
+        assert 0 <= idx < len(CLIF_V4_ACTION_NAMES), f"bad action idx for {kind}"
+    print("[PASS] test_complete_profile_masks_and_v4_action_taxonomy")
+
+
+def _find_legacy_ckpt() -> Path:
+    candidates = [
+        Path("checkpoints/v5/clif_jepa_v5.pt"),
+        MAIN_REPO / "checkpoints/v5/clif_jepa_v5.pt",
+    ]
+    for cand in candidates:
+        if cand.exists():
+            return cand
+    raise FileNotFoundError(
+        f"legacy clif_jepa_v5.pt not found; checked {[str(c) for c in candidates]}"
+    )
+
+
+def test_legacy_checkpoint_loading_compatibility() -> None:
+    ckpt_path = _find_legacy_ckpt()
+    recs = _chess_fast_records(8)
+    scores = score_clif_functions(
+        ckpt_path, recs, device="cpu", batch_size=4, return_details=True
+    )
+    # Checkpoint on disk is the 6-class legacy taxonomy; loading + scoring works.
+    ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    assert list(ck["action_names"]) == list(CLIF_ACTION_NAMES)
+    assert len(ck["action_names"]) == 6
+    assert 0 in REWRITE_KIND_TO_CLIF_V4_ACTION.values()
+    per_fn = scores["per_fn_config"]
+    assert set(per_fn.keys()) == {str(r["clif_hash"]) for r in recs}
+    for fn_cfg in per_fn.values():
+        assert set(fn_cfg.keys()) == set(PER_FN_CONFIG_KEYS)
+        if fn_cfg["max_passes"] == 0:
+            assert all(fn_cfg[k] is False for k in EXPECTED_PASS_KEYS)
+    assert scores["summary"]["n_functions"] == len(recs)
+    print(
+        f"[PASS] test_legacy_checkpoint_loading_compatibility "
+        f"(ckpt={ckpt_path.name}, n={len(recs)}, "
+        f"profiles={scores['summary']['profiles']})"
+    )
+
+
 def run_all_tests() -> None:
     test_tokenizer_determinism_and_coverage()
     test_leak_free_clif_hash_split()
     test_cli_smoke_training_checkpoint_report_and_scorer()
-    print("\nAll 3/3 clif_jepa tests PASSED.")
+    test_complete_profile_masks_and_v4_action_taxonomy()
+    test_legacy_checkpoint_loading_compatibility()
+    print("\nAll 5/5 clif_jepa tests PASSED.")
 
 
 if __name__ == "__main__":

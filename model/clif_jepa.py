@@ -66,18 +66,80 @@ CLIF_ACTION_TO_ID: Dict[str, int] = {
 }
 NUM_CLIF_ACTIONS = len(CLIF_ACTION_NAMES)
 
-# Maps `rewrites_applied[i]["kind"]` -> action-vector index.
+# Maps `rewrites_applied[i]["kind"]` -> legacy 6-class action-vector index.
 REWRITE_KIND_TO_CLIF_ACTION: Dict[str, int] = {
     "select_diamond": CLIF_ACTION_TO_ID["select"],
     "dominated_tag_check": CLIF_ACTION_TO_ID["tag_prop"],
     "global_tag_fold": CLIF_ACTION_TO_ID["tag_prop"],
     "loop_tag_check_hoist": CLIF_ACTION_TO_ID["loop_hoist"],
+    "loop_tag_versioning": CLIF_ACTION_TO_ID["loop_hoist"],
     "duplicate_load_cse": CLIF_ACTION_TO_ID["load_cse"],
+    "cross_block_load_cse": CLIF_ACTION_TO_ID["load_cse"],
     "overflow_check_elimination": CLIF_ACTION_TO_ID["ovf_elim"],
     "overflow_branch_fold": CLIF_ACTION_TO_ID["ovf_elim"],
+    "pow2_div_rem": CLIF_ACTION_TO_ID["ovf_elim"],
+    "signed_pow2_div_rem": CLIF_ACTION_TO_ID["ovf_elim"],
+    "loop_licm": CLIF_ACTION_TO_ID["loop_hoist"],
+    "superblock_merge": CLIF_ACTION_TO_ID["select"],
+    "trampoline_thread": CLIF_ACTION_TO_ID["select"],
+    "peephole": CLIF_ACTION_TO_ID["select"],
     "dead_block_prune": CLIF_ACTION_TO_ID["dead_prune"],
     "dead_instruction_prune": CLIF_ACTION_TO_ID["dead_prune"],
 }
+
+# Full CLIF v3/v4 11-class action taxonomy (matches `clif_superopt.PASS_CONFIG_KEYS`
+# and the 11-key per-function pass mask).  `CLIF_ACTION_NAMES` above stays the
+# 6-class legacy taxonomy so old `checkpoints/v5/clif_jepa_v5.pt` checkpoints
+# continue to load and score unchanged.
+CLIF_V4_ACTION_NAMES: Tuple[str, ...] = (
+    "select",
+    "tag_prop",
+    "loop_hoist",
+    "pow2",
+    "load_cse",
+    "licm",
+    "ovf_elim",
+    "dead_prune",
+    "signed_pow2",
+    "superblock",
+    "peephole",
+)
+CLIF_V4_ACTION_TO_ID: Dict[str, int] = {
+    name: i for i, name in enumerate(CLIF_V4_ACTION_NAMES)
+}
+NUM_CLIF_V4_ACTIONS = len(CLIF_V4_ACTION_NAMES)
+
+# Every v3/v4 rewrite `kind` emitted by `clif_superopt` (including all pass N
+# superblock/trampoline/peephole, LICM, pow2, cross-block CSE and loop versioning
+# kinds) mapped onto the 11-class v4 action space.
+CLIF_REWRITE_KIND_TO_ACTION_NAME: Dict[str, str] = {
+    "select_diamond": "select",
+    "dominated_tag_check": "tag_prop",
+    "global_tag_fold": "tag_prop",
+    "loop_tag_check_hoist": "loop_hoist",
+    "loop_tag_versioning": "loop_hoist",
+    "duplicate_load_cse": "load_cse",
+    "cross_block_load_cse": "load_cse",
+    "overflow_check_elimination": "ovf_elim",
+    "overflow_branch_fold": "ovf_elim",
+    "dead_block_prune": "dead_prune",
+    "dead_instruction_prune": "dead_prune",
+    "pow2_div_rem": "pow2",
+    "signed_pow2_div_rem": "signed_pow2",
+    "loop_licm": "licm",
+    "superblock_merge": "superblock",
+    "trampoline_thread": "superblock",
+    "peephole": "peephole",
+}
+REWRITE_KIND_TO_CLIF_V4_ACTION: Dict[str, int] = {
+    kind: CLIF_V4_ACTION_TO_ID[name]
+    for kind, name in CLIF_REWRITE_KIND_TO_ACTION_NAME.items()
+}
+
+# Canonical short pass-config keys + `max_passes` emitted by `score_clif_functions`.
+# Every profile explicitly sets ALL keys so omitted passes can never default to
+# `True` inside `clif_superopt` (especially `"skip"`).
+PER_FN_CONFIG_KEYS: Tuple[str, ...] = CLIF_V4_ACTION_NAMES + ("max_passes",)
 
 # Static CLIF counts shared with the matched No-JEPA baseline.
 STATIC_FEATURE_NAMES: Tuple[str, ...] = (
@@ -851,6 +913,19 @@ def _action_vec_from_rewrites(rewrites_applied: Sequence[Dict[str, Any]]) -> Lis
     for rw in rewrites_applied or ():
         kind = str(rw.get("kind", ""))
         idx = REWRITE_KIND_TO_CLIF_ACTION.get(kind)
+        if idx is not None:
+            vec[idx] = 1.0
+    return vec
+
+
+def _action_vec_v4_from_rewrites(
+    rewrites_applied: Sequence[Dict[str, Any]]
+) -> List[float]:
+    """11-class v4 multi-hot action vector covering every v3/v4 rewrite kind."""
+    vec = [0.0] * NUM_CLIF_V4_ACTIONS
+    for rw in rewrites_applied or ():
+        kind = str(rw.get("kind", ""))
+        idx = REWRITE_KIND_TO_CLIF_V4_ACTION.get(kind)
         if idx is not None:
             vec[idx] = 1.0
     return vec
@@ -1835,39 +1910,76 @@ def _load_clif_jepa_model(
     return model, tokenizer, ckpt
 
 
-def _config_for_profile(profile: str) -> Dict[str, Any]:
-    if profile == "aggressive":
-        return {
-            "enable_select": True,
-            "enable_dominated": True,
-            "enable_loop_hoist": True,
-            "enable_load_cse": True,
-            "enable_tag_propagation": True,
-            "enable_overflow_elim": True,
-            "enable_dead_prune": True,
-            "max_passes": 4,
-        }
-    if profile == "conservative":
-        return {
-            "enable_select": False,
-            "enable_dominated": True,
-            "enable_loop_hoist": False,
-            "enable_load_cse": True,
-            "enable_tag_propagation": True,
-            "enable_overflow_elim": False,
-            "enable_dead_prune": True,
-            "max_passes": 2,
-        }
-    return {
-        "enable_select": False,
-        "enable_dominated": False,
-        "enable_loop_hoist": False,
-        "enable_load_cse": False,
-        "enable_tag_propagation": False,
-        "enable_overflow_elim": False,
-        "enable_dead_prune": False,
+# Complete explicit per-profile pass masks.  Every profile carries ALL 11 pass
+# keys + `max_passes`, so no omitted flag can silently default to `True` in
+# `clif_superopt` (`skip` explicitly disables every pass with max_passes=0).
+_PROFILE_SPECS: Dict[str, Dict[str, Any]] = {
+    "aggressive": {
+        "select": True,
+        "tag_prop": True,
+        "loop_hoist": True,
+        "pow2": True,
+        "load_cse": True,
+        "licm": True,
+        "ovf_elim": True,
+        "dead_prune": True,
+        "signed_pow2": True,
+        "superblock": True,
+        "peephole": True,
+        "max_passes": 4,
+    },
+    "balanced": {
+        "select": True,
+        "tag_prop": True,
+        "loop_hoist": True,
+        "pow2": True,
+        "load_cse": True,
+        "licm": True,
+        "ovf_elim": True,
+        "dead_prune": True,
+        "signed_pow2": True,
+        "superblock": False,
+        "peephole": True,
+        "max_passes": 2,
+    },
+    "conservative": {
+        "select": False,
+        "tag_prop": True,
+        "loop_hoist": False,
+        "pow2": False,
+        "load_cse": True,
+        "licm": False,
+        "ovf_elim": False,
+        "dead_prune": True,
+        "signed_pow2": False,
+        "superblock": False,
+        "peephole": False,
+        "max_passes": 2,
+    },
+    "skip": {
+        "select": False,
+        "tag_prop": False,
+        "loop_hoist": False,
+        "pow2": False,
+        "load_cse": False,
+        "licm": False,
+        "ovf_elim": False,
+        "dead_prune": False,
+        "signed_pow2": False,
+        "superblock": False,
+        "peephole": False,
         "max_passes": 0,
-    }
+    },
+}
+
+
+def _config_for_profile(profile: str) -> Dict[str, Any]:
+    """Return a COMPLETE explicit pass mask (all 11 pass keys + max_passes)."""
+    key = str(profile).strip().lower()
+    if key in ("guarded", "moderate"):
+        key = "balanced"
+    spec = _PROFILE_SPECS.get(key, _PROFILE_SPECS["skip"])
+    return {k: spec[k] for k in PER_FN_CONFIG_KEYS}
 
 
 def score_clif_functions(
@@ -1882,9 +1994,12 @@ def score_clif_functions(
 ) -> Union[Dict[str, Dict[str, Any]], Dict[str, Any]]:
     """Score CLIF functions and emit `per_fn_config` for `rewrite_clif_records`.
 
-    Returns a mapping `{clif_hash: rewrite_kwargs}` by default, ready to pass as
-    `per_fn_config` to `model.clif_superopt.rewrite_clif_records`.  Each value only
-    contains keyword arguments accepted by `propose_clif_rewrites`/`rewrite_clif_records`.
+    Returns a mapping `{clif_hash: pass_mask}` by default, ready to pass as
+    `per_fn_config` to `model.clif_superopt.rewrite_clif_records`.  Every value
+    explicitly contains ALL 11 canonical `clif_superopt.PASS_CONFIG_KEYS` booleans
+    (`select`, `tag_prop`, `loop_hoist`, `pow2`, `load_cse`, `licm`, `ovf_elim`,
+    `dead_prune`, `signed_pow2`, `superblock`, `peephole`) plus `max_passes`;
+    the `"skip"` profile disables every pass with `max_passes=0`.
     """
     dev = _resolve_device(device)
     model, tokenizer, ckpt = _load_clif_jepa_model(ckpt_path, dev)
@@ -1893,6 +2008,7 @@ def score_clif_functions(
     scores: Dict[str, Dict[str, Any]] = {}
     profile_counts: Dict[str, int] = {
         "aggressive": 0,
+        "balanced": 0,
         "conservative": 0,
         "skip": 0,
     }
@@ -1933,6 +2049,11 @@ def score_clif_functions(
             p_branch = float(branch_ratio[j])
             if p_hi >= high_impact_threshold:
                 profile = "aggressive"
+            elif (
+                p_hi >= max(conservative_threshold, 0.35)
+                or max(p_branch, p_code) >= 0.08
+            ):
+                profile = "balanced"
             elif (
                 p_hi >= conservative_threshold
                 or p_branch >= 0.02
