@@ -82,8 +82,8 @@ PERF_EVENT_KEYS: Tuple[str, ...] = (
 )
 WALL_CLOCK_CYCLES_PER_SEC = 3.0e9
 
-# Reusable pass profiles.  All keys are present so ablation can toggle individual
-# knobs without falling back to `clif_superopt` defaults.
+# Reusable pass profiles.  All v4 keys are present so ablation/masks never fall
+# back to `clif_superopt`'s all-True defaults.
 CONSERVATIVE_PASS_CONFIG: Dict[str, bool] = {
     "select": False,
     "tag_prop": True,
@@ -93,26 +93,45 @@ CONSERVATIVE_PASS_CONFIG: Dict[str, bool] = {
     "licm": False,
     "ovf_elim": True,
     "dead_prune": True,
+    "signed_pow2": False,
+    "superblock": False,
+    "peephole": True,
+    "xblock_load_cse": False,
 }
 BALANCED_PASS_CONFIG: Dict[str, bool] = {
     **CONSERVATIVE_PASS_CONFIG,
     "select": True,
     "pow2": True,
     "loop_hoist": True,
+    "load_cse": True,  # intra-block only; cross-block disabled below
+    "licm": False,
+    "signed_pow2": True,
+    "superblock": True,
+    "peephole": True,
+    "xblock_load_cse": False,
+}
+# Balanced + register-safe v4 LICM (lets A/B compare licm=False vs licm=True).
+V4_SAFE_PASS_CONFIG: Dict[str, bool] = {
+    **BALANCED_PASS_CONFIG,
+    "licm": True,
 }
 AGGRESSIVE_PASS_CONFIG: Dict[str, bool] = {
     key: True for key in PASS_CONFIG_KEYS
 }
+AGGRESSIVE_PASS_CONFIG["xblock_load_cse"] = True
 BASELINE_PASS_CONFIG: Dict[str, bool] = {key: False for key in PASS_CONFIG_KEYS}
+BASELINE_PASS_CONFIG["xblock_load_cse"] = False
 PROFILE_CONFIGS: Dict[str, Dict[str, bool]] = {
     "conservative": CONSERVATIVE_PASS_CONFIG,
     "balanced": BALANCED_PASS_CONFIG,
+    "v4_safe": V4_SAFE_PASS_CONFIG,
     "aggressive": AGGRESSIVE_PASS_CONFIG,
 }
 PROFILE_ORDER: Tuple[str, ...] = (
     "baseline",
     "conservative",
     "balanced",
+    "v4_safe",
     "aggressive",
     "jepa_guided",
 )
@@ -131,6 +150,26 @@ def _ensure_tmp_root(tmp_root: Union[str, Path] = DEFAULT_TMP_ROOT) -> Path:
 def _make_temp_dir(prefix: str, tmp_root: Union[str, Path] = DEFAULT_TMP_ROOT) -> Path:
     root = _ensure_tmp_root(tmp_root)
     return Path(tempfile.mkdtemp(prefix=prefix, dir=str(root)))
+
+
+def _rmtree_retry(
+    path: Union[str, Path], *, attempts: int = 8, delay: float = 0.05
+) -> bool:
+    """Remove a temp tree robustly (retries transient NTFS/fuseblk ENOTEMPTY)."""
+    p = Path(path)
+    for i in range(max(1, int(attempts))):
+        if not p.exists():
+            return True
+        try:
+            shutil.rmtree(p)
+            return True
+        except FileNotFoundError:
+            return True
+        except OSError:
+            if i + 1 < max(1, int(attempts)):
+                time.sleep(delay)
+    shutil.rmtree(p, ignore_errors=True)
+    return not p.exists()
 
 
 def _resolve_existing_path(
@@ -696,7 +735,7 @@ def measure_clif_config(
         result["ok"] = result["valid"]
         return result
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _rmtree_retry(tmp_dir)
 
 
 def cycle_positive(value: Optional[float]) -> bool:
@@ -704,58 +743,328 @@ def cycle_positive(value: Optional[float]) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Interleaved paired A/B + TopdownL1 microarchitecture telemetry
+# ---------------------------------------------------------------------------
+
+
+_TOPDOWN_METRIC_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "retiring": ("tma_retiring", "topdown-retiring", "retiring"),
+    "frontend_bound": (
+        "tma_frontend_bound",
+        "topdown-fe-bound",
+        "frontend_bound",
+    ),
+    "bad_speculation": (
+        "tma_bad_speculation",
+        "topdown-bad-spec",
+        "bad_speculation",
+    ),
+    "backend_bound": ("tma_backend_bound", "topdown-be-bound", "backend_bound"),
+}
+
+
+def _parse_perf_pct(raw: str) -> Optional[float]:
+    s = raw.strip().replace(" ", "")
+    if not s or s.lower() == "nan":
+        return None
+    if "," in s and "." not in s:
+        s = s.replace(",", ".")
+    else:
+        s = s.replace(",", "")
+    try:
+        v = float(s)
+    except ValueError:
+        return None
+    if not math.isfinite(v):
+        return None
+    return v
+
+
+def parse_topdown_l1(text: str) -> Dict[str, float]:
+    """Parse `perf stat -M TopdownL1` output into canonical percentage metrics."""
+    out: Dict[str, float] = {}
+    for line in (text or "").splitlines():
+        if "%" not in line:
+            continue
+        # Metric fraction labels appear after `#` (hardware event names like
+        # `topdown-retiring` also appear before `#`, so prefer the `#` suffix).
+        metric_part = line.split("#", 1)[1] if "#" in line else line
+        low = metric_part.lower()
+        key: Optional[str] = None
+        for canonical, aliases in _TOPDOWN_METRIC_ALIASES.items():
+            if any(a in low for a in aliases):
+                key = canonical
+                break
+        if key is None:
+            continue
+        m = re.search(r"([0-9]+(?:[.,][0-9]+)?)\s*%", metric_part)
+        if not m:
+            continue
+        val = _parse_perf_pct(m.group(1))
+        if val is None:
+            continue
+        out[key] = val
+    return out
+
+
+def collect_topdown_l1(
+    binary_path: Union[str, Path],
+    *,
+    args: Sequence[str] = (),
+    cwd: Optional[Union[str, Path]] = None,
+    timeout: float = 120.0,
+) -> Optional[Dict[str, Any]]:
+    """Run `taskset -c 0 perf stat -M TopdownL1` and report TMAM percentages.
+
+    Returns ``None`` gracefully if `perf`, TopdownL1 metrics, or the binary is
+    unavailable on this host.
+    """
+    perf = shutil.which("perf")
+    bin_path = Path(binary_path)
+    if perf is None or not bin_path.exists():
+        return None
+    cmd = _pin_prefix() + [
+        perf,
+        "stat",
+        "-M",
+        "TopdownL1",
+        "--",
+        str(bin_path),
+        *[str(a) for a in args],
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(cwd) if cwd is not None else None,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except Exception:
+        return None
+    parsed = parse_topdown_l1((proc.stderr or "") + "\n" + (proc.stdout or ""))
+    if not parsed:
+        return None
+    result: Dict[str, Any] = {
+        "ok": True,
+        "metrics": dict(parsed),
+        "cmd": cmd,
+    }
+    labels = {
+        "retiring": "Retiring",
+        "frontend_bound": "Frontend Bound",
+        "bad_speculation": "Bad Speculation",
+        "backend_bound": "Backend Bound",
+    }
+    for key, label in labels.items():
+        val = parsed.get(key)
+        result[key] = val
+        result[f"{key}_pct"] = val
+        result[label] = val
+    return result
+
+
+def measure_paired_ab(
+    base_bin: Union[str, Path],
+    cand_bin: Union[str, Path],
+    repeats: int = 9,
+    *,
+    args: Sequence[str] = (),
+    cwd: Optional[Union[str, Path]] = None,
+    timeout: float = 120.0,
+    warmup: int = 1,
+) -> Dict[str, Any]:
+    """Strictly interleaved paired A/B measurement on P-core 0.
+
+    Runs ``base, cand, base, cand, ...`` for ``repeats`` pairs, computes per-pair
+    ``(base_i - cand_i) / base_i * 100`` % deltas (positive = candidate faster),
+    and reports median, IQR, and ``noisy`` (``IQR > 5%``) so transient host load
+    cannot silently corrupt rankings.
+    """
+    base_path = Path(base_bin)
+    cand_path = Path(cand_bin)
+    repeats_i = max(1, int(repeats))
+    if not base_path.exists() or not cand_path.exists():
+        return {
+            "ok": False,
+            "error": f"binary not found: base={base_path} cand={cand_path}",
+            "repeats": repeats_i,
+            "base_bin": str(base_path),
+            "cand_bin": str(cand_path),
+            "median_delta_pct": 0.0,
+            "iqr_pct": 0.0,
+            "noisy": False,
+            "paired_deltas_pct": [],
+        }
+    run_cwd = Path(cwd) if cwd is not None else Path.cwd()
+    mode, events = _detect_perf_mode()
+    use_perf = mode in ("perf_core", "perf_generic")
+    active_mode = mode if use_perf else "wall_clock"
+    active_events = events if use_perf else ""
+
+    def _run(binary: Path) -> Dict[str, Any]:
+        return _run_binary_once(
+            binary,
+            cwd=run_cwd,
+            mode=active_mode,
+            events=active_events,
+            timeout=timeout,
+        )
+
+    for _ in range(max(0, int(warmup))):
+        for binary in (base_path, cand_path):
+            r = _run(binary)
+            if not r.get("ok"):
+                return {
+                    "ok": False,
+                    "error": f"warmup failed for {binary}: {r.get('error', '')}",
+                    "repeats": repeats_i,
+                    "base_bin": str(base_path),
+                    "cand_bin": str(cand_path),
+                    "median_delta_pct": 0.0,
+                    "iqr_pct": 0.0,
+                    "noisy": False,
+                    "paired_deltas_pct": [],
+                }
+
+    base_vals: List[float] = []
+    cand_vals: List[float] = []
+    base_wall: List[float] = []
+    cand_wall: List[float] = []
+    paired_deltas: List[float] = []
+    metric_kind = "cycles" if use_perf else "wall_s"
+    for i in range(repeats_i):
+        # Strictly interleaved base_i, cand_i on P-core 0.
+        rb = _run(base_path)
+        rc = _run(cand_path)
+        if not rb.get("ok") or not rc.get("ok"):
+            return {
+                "ok": False,
+                "error": (
+                    f"run pair {i} failed: base={rb.get('error', '')!r} "
+                    f"cand={rc.get('error', '')!r}"
+                ),
+                "repeats": repeats_i,
+                "base_bin": str(base_path),
+                "cand_bin": str(cand_path),
+                "median_delta_pct": 0.0,
+                "iqr_pct": 0.0,
+                "noisy": False,
+                "paired_deltas_pct": paired_deltas,
+            }
+        bwall = float(rb.get("wall_time_s", 0.0))
+        cwall = float(rc.get("wall_time_s", 0.0))
+        base_wall.append(bwall)
+        cand_wall.append(cwall)
+        bcyc = rb.get("counters", {}).get("cycles")
+        ccyc = rc.get("counters", {}).get("cycles")
+        if use_perf and cycle_positive(bcyc) and cycle_positive(ccyc):
+            bval, cval = float(bcyc), float(ccyc)
+        else:
+            bval, cval = bwall, cwall
+            if use_perf and metric_kind == "cycles":
+                metric_kind = "wall_s"
+        base_vals.append(bval)
+        cand_vals.append(cval)
+        if bval > 0.0 and cval is not None:
+            paired_deltas.append(100.0 * (bval - cval) / bval)
+
+    if not paired_deltas:
+        return {
+            "ok": False,
+            "error": "no valid paired measurements",
+            "repeats": repeats_i,
+            "base_bin": str(base_path),
+            "cand_bin": str(cand_path),
+            "median_delta_pct": 0.0,
+            "iqr_pct": 0.0,
+            "noisy": False,
+            "paired_deltas_pct": [],
+        }
+    med_delta = float(statistics.median(paired_deltas))
+    if len(paired_deltas) >= 2:
+        q1, _q2, q3 = statistics.quantiles(paired_deltas, n=4, method="inclusive")
+    else:
+        q1 = q3 = med_delta
+    iqr = float(q3 - q1)
+    med_base = float(statistics.median(base_vals))
+    med_cand = float(statistics.median(cand_vals))
+    overall_pct = 100.0 * (med_base - med_cand) / med_base if med_base > 0 else 0.0
+    out: Dict[str, Any] = {
+        "ok": True,
+        "base_bin": str(base_path),
+        "cand_bin": str(cand_path),
+        "repeats": len(paired_deltas),
+        "metric": metric_kind,
+        "measure_mode": active_mode,
+        "median_delta_pct": round(med_delta, 4),
+        "overall_delta_pct": round(overall_pct, 4),
+        "iqr_pct": round(iqr, 4),
+        "q1_pct": round(float(q1), 4),
+        "q3_pct": round(float(q3), 4),
+        "noisy": bool(iqr > 5.0),
+        "paired_deltas_pct": [round(d, 4) for d in paired_deltas],
+        "base_median": med_base,
+        "cand_median": med_cand,
+        "base_median_ms": round(float(statistics.median(base_wall)) * 1000.0, 4),
+        "cand_median_ms": round(float(statistics.median(cand_wall)) * 1000.0, 4),
+    }
+    if metric_kind == "cycles":
+        out["base_median_cycles"] = med_base
+        out["cand_median_cycles"] = med_cand
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Profile configs / rewriting
 # ---------------------------------------------------------------------------
 
 
-def _normalize_pass_config(cfg: Optional[Dict[str, Any]]) -> Dict[str, bool]:
-    """Return a complete 8-key pass mask for any clif_superopt/JEPA config dict."""
+_PASS_KEY_ALIASES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("select", ("select", "enable_select")),
+    (
+        "tag_prop",
+        ("tag_prop", "enable_tag_propagation", "enable_dominated", "dominated"),
+    ),
+    ("loop_hoist", ("loop_hoist", "enable_loop_hoist")),
+    ("pow2", ("pow2", "enable_pow2")),
+    ("load_cse", ("load_cse", "enable_load_cse")),
+    ("licm", ("licm", "enable_licm")),
+    ("ovf_elim", ("ovf_elim", "enable_overflow_elim")),
+    ("dead_prune", ("dead_prune", "enable_dead_prune")),
+    ("signed_pow2", ("signed_pow2", "enable_signed_pow2")),
+    ("superblock", ("superblock", "enable_superblock")),
+    ("peephole", ("peephole", "enable_peephole")),
+    (
+        "xblock_load_cse",
+        ("xblock_load_cse", "enable_xblock_load_cse", "enable_cross_block_load_cse"),
+    ),
+)
+
+
+def _normalize_pass_config(
+    cfg: Optional[Dict[str, Any]], *, default_enabled: bool = False
+) -> Dict[str, bool]:
+    """Return a complete pass mask for any clif_superopt/JEPA config dict.
+
+    Missing keys default to ``default_enabled`` (``False`` for sparse explicit
+    masks such as per-function neural configs / ``"skip"``); they are NEVER
+    silently defaulted to ``True`` (which previously left `pow2`, `licm`,
+    `signed_pow2`, `superblock`, and `peephole` enabled on `"skip"` masks).
+    """
     raw = dict(cfg or {})
-    # clif_superopt defaults omitted pass flags to True.
-    out = {key: True for key in PASS_CONFIG_KEYS}
-    if "select" in raw:
-        out["select"] = bool(raw["select"])
-    elif "enable_select" in raw:
-        out["select"] = bool(raw["enable_select"])
-
-    if "tag_prop" in raw:
-        out["tag_prop"] = bool(raw["tag_prop"])
-    elif "enable_tag_propagation" in raw:
-        out["tag_prop"] = bool(raw["enable_tag_propagation"])
-    elif "enable_dominated" in raw:
-        out["tag_prop"] = bool(raw["enable_dominated"])
-
-    if "loop_hoist" in raw:
-        out["loop_hoist"] = bool(raw["loop_hoist"])
-    elif "enable_loop_hoist" in raw:
-        out["loop_hoist"] = bool(raw["enable_loop_hoist"])
-
-    if "pow2" in raw:
-        out["pow2"] = bool(raw["pow2"])
-    elif "enable_pow2" in raw:
-        out["pow2"] = bool(raw["enable_pow2"])
-
-    if "load_cse" in raw:
-        out["load_cse"] = bool(raw["load_cse"])
-    elif "enable_load_cse" in raw:
-        out["load_cse"] = bool(raw["enable_load_cse"])
-
-    if "licm" in raw:
-        out["licm"] = bool(raw["licm"])
-    elif "enable_licm" in raw:
-        out["licm"] = bool(raw["enable_licm"])
-
-    if "ovf_elim" in raw:
-        out["ovf_elim"] = bool(raw["ovf_elim"])
-    elif "enable_overflow_elim" in raw:
-        out["ovf_elim"] = bool(raw["enable_overflow_elim"])
-
-    if "dead_prune" in raw:
-        out["dead_prune"] = bool(raw["dead_prune"])
-    elif "enable_dead_prune" in raw:
-        out["dead_prune"] = bool(raw["enable_dead_prune"])
-
-    return {key: bool(out[key]) for key in PASS_CONFIG_KEYS}
+    keys: List[str] = list(PASS_CONFIG_KEYS)
+    if "xblock_load_cse" not in keys:
+        keys.append("xblock_load_cse")
+    out: Dict[str, bool] = {key: bool(default_enabled) for key in keys}
+    for key, aliases in _PASS_KEY_ALIASES:
+        if key not in out:
+            continue
+        for alias in aliases:
+            if alias in raw:
+                out[key] = bool(raw[alias])
+                break
+    return {key: bool(out[key]) for key in keys}
 
 
 def _record_hash(rec: Dict[str, Any]) -> str:
@@ -901,7 +1210,7 @@ def load_program_clif_records(
             if line.strip()
         ]
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _rmtree_retry(tmp_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -1465,7 +1774,7 @@ def autotune_program(
         }
         return result
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        _rmtree_retry(tmp_dir)
 
 
 # ---------------------------------------------------------------------------
@@ -1871,7 +2180,42 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-pairs", type=int, default=None)
     parser.add_argument("--skip-finetune", action="store_true")
+    parser.add_argument(
+        "--paired-ab-base",
+        type=Path,
+        default=None,
+        help="Optional baseline binary for standalone interleaved paired A/B",
+    )
+    parser.add_argument(
+        "--paired-ab-cand",
+        type=Path,
+        default=None,
+        help="Optional candidate binary for standalone interleaved paired A/B",
+    )
+    parser.add_argument("--paired-ab-repeats", type=int, default=9)
+    parser.add_argument(
+        "--topdown-l1",
+        type=Path,
+        default=None,
+        help="Optional binary path to measure `perf stat -M TopdownL1`",
+    )
     args = parser.parse_args(argv)
+
+    if args.paired_ab_base is not None and args.paired_ab_cand is not None:
+        print(
+            json.dumps(
+                measure_paired_ab(
+                    args.paired_ab_base,
+                    args.paired_ab_cand,
+                    repeats=args.paired_ab_repeats,
+                ),
+                indent=2,
+            )
+        )
+        return 0
+    if args.topdown_l1 is not None:
+        print(json.dumps(collect_topdown_l1(args.topdown_l1), indent=2))
+        return 0
 
     bench_rel = dict(BENCHMARK_PROGRAMS)
     prog_specs: List[Tuple[str, Path]] = []

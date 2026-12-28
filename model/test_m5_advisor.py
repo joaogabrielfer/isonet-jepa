@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from model.m5_advisor import (
+    ast_expr_count,
     extract_call_edges,
     generate_pass_plan,
     score_inline_calls,
@@ -125,6 +126,226 @@ def test_extract_call_edges_synthetic() -> None:
     assert not any(e["caller_name"] == "helper.part1" for e in edges)
     # Deterministic output order.
     assert edges == extract_call_edges(recs)
+
+
+def test_ast_expr_count_and_callsite_features() -> None:
+    # Exact `Small::add` counting: every expr node counts 1, except only_moves:
+    # Local directly under Block, and GetField{module: Local} under MakeModule.
+    assert ast_expr_count(["Int", 1]) == 1
+    assert ast_expr_count(["Local", 0]) == 1
+    assert ast_expr_count(["Block", 1, [["StoreLocal", 0, ["Int", 5]]], ["Local", 0]]) == 2
+    mm = [
+        "MakeModule",
+        [
+            ["a", ["GetField", ["Local", 0], "x"], False],
+            ["b", ["Int", 2], False],
+        ],
+    ]
+    assert ast_expr_count(mm) == 2
+    call = [
+        "Call",
+        ["Global", 4],
+        [["Local", 0], ["Binary", "Add", ["Local", 1], ["Int", 2]]],
+        False,
+    ]
+    assert ast_expr_count(call) == 6
+    # Pattern tables/literals are not expressions; statement wrappers aren't either.
+    case_body = [
+        "Case",
+        ["Local", 0],
+        [[["Ctor", 0, [["Bind", 1]]], None, ["Int", 3]]],
+        False,
+    ]
+    # Case + Local = 2; pattern not counted; branch body Int = 1 -> total 3.
+    assert ast_expr_count(case_body) == 3
+
+    globals_list = [
+        {"slot": 1, "function": 1, "name": "callee_small"},
+        {"slot": 2, "function": 2, "name": "callee_const"},
+        {"slot": 3, "function": 3, "name": "callee_single"},
+        {"slot": 4, "function": 4, "name": "callee_bloat"},
+        {"slot": 5, "function": 5, "name": "main_loop"},
+        {"slot": 6, "function": 6, "name": "large_caller"},
+        {"slot": 7, "function": 7, "name": "other_caller"},
+    ]
+
+    def rec(fid: int, name: str, body: object) -> dict:
+        return {
+            "source_file": "synthetic_features.milo",
+            "fn_name": name,
+            "fn_id": fid,
+            "body_hash": f"h_{name}",
+            "globals": globals_list,
+            "body": body,
+        }
+
+    medium_body = ["Tuple", [["Int", i] for i in range(14)]]  # 1 + 14 = 15 exprs
+    bloated_body = ["Tuple", [["Int", i] for i in range(30)]]  # 1 + 30 = 31 exprs
+    recs = [
+        rec(1, "callee_small", ["Binary", "Add", ["Local", 0], ["Int", 1]]),
+        rec(2, "callee_const", medium_body),
+        rec(3, "callee_single", medium_body),
+        rec(4, "callee_bloat", bloated_body),
+        rec(
+            5,
+            "main_loop",
+            [
+                "Loop",
+                0,
+                ["Int", 0],
+                [
+                    "Block",
+                    1,
+                    [
+                        ["StoreLocal", 1, ["Call", ["Global", 2], [["Int", 7]], False]],
+                        ["StoreLocal", 2, ["Call", ["Global", 3], [["Local", 0]], False]],
+                    ],
+                    ["Call", ["Global", 1], [["Local", 0]], False],
+                ],
+            ],
+        ),
+        rec(
+            6,
+            "large_caller",
+            [
+                "Block",
+                1,
+                [["StoreLocal", 0, ["Call", ["Global", 4], [["Local", 0]], False]]],
+                ["Tuple", [["Int", i] for i in range(90)]],
+            ],
+        ),
+        rec(
+            7,
+            "other_caller",
+            ["Call", ["Global", 2], [["Local", 0]], False],
+        ),
+    ]
+    edges = extract_call_edges(recs)
+    by_pair = {(e["caller_name"], e["callee_name"]): e for e in edges}
+    e_single = by_pair[("main_loop", "callee_single")]
+    assert e_single["callee_exprs"] == 15
+    assert e_single["callee_callsite_count"] == 1
+    assert e_single["has_const_arg"] is False
+    assert e_single["in_loop_or_rec"] is True
+    assert e_single["caller_exprs"] > 0
+    e_const = by_pair[("main_loop", "callee_const")]
+    assert e_const["callee_exprs"] == 15
+    assert e_const["callee_callsite_count"] == 2
+    assert e_const["has_const_arg"] is True
+    assert by_pair[("other_caller", "callee_const")]["has_const_arg"] is False
+    e_bloat = by_pair[("large_caller", "callee_bloat")]
+    assert e_bloat["callee_exprs"] == 31
+    assert e_bloat["caller_exprs"] >= 80
+    assert e_bloat["in_loop_or_rec"] is False
+    print("[OK] ast_expr_count exact Small::add counting + callsite context features")
+
+
+def test_inline_calls_mlgo_context_policy() -> None:
+    def entry(
+        name: str,
+        bh: str,
+        *,
+        pred_bytes: int,
+        ast_exprs: int,
+        p_inl: float = 0.1,
+        num_calls: int = 0,
+        pred_ns: float = 10.0,
+    ) -> dict:
+        return {
+            "name": name,
+            "body_hash": bh,
+            "ast_exprs": ast_exprs,
+            "pred_bytes": pred_bytes,
+            "pred_ns": pred_ns,
+            "pred_ops": 10,
+            "num_calls": num_calls,
+            "pass_probs": {"inline": p_inl, "specialize": 0.1},
+        }
+
+    entries = {
+        "c_loop": entry("loop_caller", "c_loop", pred_bytes=300, ast_exprs=40, num_calls=0, pred_ns=50.0),
+        "c_large": entry("large_caller", "c_large", pred_bytes=2000, ast_exprs=200, num_calls=1, p_inl=0.05),
+        "d_single": entry("single", "d_single", pred_bytes=120, ast_exprs=15, p_inl=0.1),
+        "d_const": entry("const_callee", "d_const", pred_bytes=150, ast_exprs=20, p_inl=0.1),
+        "d_bloat": entry("bloat", "d_bloat", pred_bytes=600, ast_exprs=40, p_inl=0.05),
+    }
+    by_name = {e["name"]: e for e in entries.values()}
+
+    def edge(caller: str, callee: str, **kw: object) -> dict:
+        base = {
+            "caller_hash": caller,
+            "caller_name": entries[caller]["name"],
+            "caller_fn_id": None,
+            "callee_hash": callee,
+            "callee_name": entries[callee]["name"],
+            "callee_fn_id": None,
+            "callsite_count": 1,
+            "caller_exprs": entries[caller]["ast_exprs"],
+            "callee_exprs": entries[callee]["ast_exprs"],
+            "callee_callsite_count": 2,
+            "has_const_arg": False,
+            "in_loop_or_rec": False,
+            "caller_calls": entries[caller]["num_calls"],
+        }
+        base.update(kw)
+        return base
+
+    edges = [
+        edge("c_loop", "d_single", callee_callsite_count=1, in_loop_or_rec=True),
+        edge("c_loop", "d_const", has_const_arg=True, in_loop_or_rec=True),
+        edge("c_large", "d_bloat", caller_calls=1),
+    ]
+    hints, stats = score_inline_calls(edges, entries, by_name)
+    assert hints["c_loop"]["d_single"] is True
+    assert hints["c_loop"]["d_const"] is True
+    assert hints["c_large"]["d_bloat"] is False
+    assert stats["single_use_forced"] == 1
+    assert stats["const_arg_forced"] == 1
+    assert stats["denied"] == 1
+
+    # Per-caller AST-expression budget (<=160 exprs) and edge cap (<=6 edges).
+    cap_entries: Dict[str, dict] = {
+        "c0": entry("cap_caller", "c0", pred_bytes=300, ast_exprs=40, num_calls=1, pred_ns=50.0),
+    }
+    cap_edges: List[dict] = []
+    for i in range(8):
+        k = f"d{i}"
+        cap_entries[k] = entry(f"callee{i}", k, pred_bytes=100, ast_exprs=13, p_inl=0.1)
+        cap_edges.append(
+            {
+                "caller_hash": "c0",
+                "caller_name": "cap_caller",
+                "caller_fn_id": 0,
+                "callee_hash": k,
+                "callee_name": f"callee{i}",
+                "callee_fn_id": i + 1,
+                "callsite_count": 1,
+                "caller_exprs": 40,
+                "callee_exprs": 13,
+                "callee_callsite_count": 1,
+                "has_const_arg": False,
+                "in_loop_or_rec": False,
+                "caller_calls": 1,
+            }
+        )
+    cap_by_name = {e["name"]: e for e in cap_entries.values()}
+    cap_hints, cap_stats = score_inline_calls(
+        cap_edges, cap_entries, cap_by_name, inline_call_max_added_exprs=20.0
+    )
+    # Budget 20 exprs / 13 exprs each -> only one 13-expr callee fits per caller.
+    assert cap_stats["forced"] == 1, cap_stats
+    assert sum(1 for k, v in cap_hints["c0"].items() if v is True and k.startswith("d")) == 1
+    # With a large expr budget, edge cap default (6) still bounds per caller.
+    cap_hints2, cap_stats2 = score_inline_calls(
+        cap_edges,
+        cap_entries,
+        cap_by_name,
+        inline_call_max_added_exprs=1000.0,
+        inline_call_max_added_bytes=10000.0,
+    )
+    assert cap_stats2["forced"] == 6, cap_stats2
+    assert sum(1 for k, v in cap_hints2["c0"].items() if v is True and k.startswith("d")) == 6
+    print("[OK] MLGO calibrated inline_calls policy: single-use/const-arg/loop compact + budgets")
 
 
 def test_inline_calls_schema_and_scoring() -> None:
@@ -258,7 +479,11 @@ def test_real_extract_and_milo_build() -> None:
     assert real_edges
     assert any(e["callee_hash"] for e in real_edges)
 
-    with tempfile.TemporaryDirectory(prefix="m5_advisor_test_") as tmp_s:
+    tmp_root = Path("/storage/tmp")
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix="m5_advisor_test_", dir=str(tmp_root), ignore_cleanup_errors=True
+    ) as tmp_s:
         tmp = Path(tmp_s)
 
         # -O2 plan for chess_clear: callsite-level inline_calls present and meaningful.
@@ -277,6 +502,14 @@ def test_real_extract_and_milo_build() -> None:
         assert all(isinstance(v, bool) for m in ic.values() for v in m.values())
         assert any(v is True for m in ic.values() for v in m.values()), "expected force-inlined compact callees"
         assert chess_plan["summary"]["inline_call_edges"] > 0
+        # Swarm #3 fix: calibrated -O2 policy must fire meaningful non-zero gains.
+        s_chess = chess_plan["summary"]
+        assert s_chess["ast_exprs"] > 0
+        assert s_chess["inline_boosted"] > 0
+        assert s_chess["inline_call_forced"] > 0
+        assert s_chess["single_use_forced"] >= 0 and "single_use_forced" in s_chess
+        assert s_chess["const_arg_forced"] > 0
+        assert any(e["ast_exprs"] > 0 for e in chess_plan["by_hash"].values())
 
         # -O2: fuse/unbox enabled by default, explicit boolean fields on every entry.
         assert chess_plan["defaults"]["allow_fuse"] is True
@@ -337,6 +570,12 @@ def test_real_extract_and_milo_build() -> None:
         )
         assert bzip2_plan["inline_calls"]
         assert bzip2_plan["summary"]["inline_call_edges"] > 0
+        s_bzip2 = bzip2_plan["summary"]
+        assert s_bzip2["ast_exprs"] > 0
+        assert s_bzip2["inline_boosted"] > 0
+        assert s_bzip2["inline_call_forced"] > 0
+        assert s_bzip2["single_use_forced"] > 0
+        assert s_bzip2["const_arg_forced"] > 0
         assert bzip2_plan["defaults"]["allow_fuse"] is True
         assert bzip2_plan["defaults"]["allow_unbox"] is True
         for section in ("by_hash", "by_name"):
@@ -373,6 +612,8 @@ def test_real_extract_and_milo_build() -> None:
 
 
 if __name__ == "__main__":
+    test_ast_expr_count_and_callsite_features()
     test_extract_call_edges_synthetic()
+    test_inline_calls_mlgo_context_policy()
     test_inline_calls_schema_and_scoring()
     test_real_extract_and_milo_build()

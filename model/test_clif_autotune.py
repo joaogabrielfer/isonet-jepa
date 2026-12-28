@@ -24,21 +24,36 @@ from typing import Any, Dict, List
 import torch
 
 from model.clif_autotune import (
+    AGGRESSIVE_PASS_CONFIG,
+    BALANCED_PASS_CONFIG,
+    CONSERVATIVE_PASS_CONFIG,
     DEFAULT_CKPT,
     DEFAULT_MILO_BIN,
     DEFAULT_PROGRAMS_ROOT,
     DEFAULT_TMP_ROOT,
+    PROFILE_CONFIGS,
+    V4_SAFE_PASS_CONFIG,
+    _normalize_pass_config,
     _resolve_existing_path,
     autotune_program,
+    collect_topdown_l1,
     finetune_clif_jepa_from_hardware,
     format_autotune_table,
     make_hardware_preference_pairs,
+    measure_paired_ab,
     parse_perf_stat_csv,
+    parse_topdown_l1,
 )
 from model.clif_jepa import score_clif_functions
 from model.clif_superopt import (
+    PASS_CONFIG_KEYS,
     sha256_clif_hash,
     validate_clif_ir,
+)
+from tools.profile_milo import (
+    dso_breakdown,
+    fold_perf_script,
+    fold_perf_script_ext,
 )
 
 
@@ -101,6 +116,167 @@ def test_parse_perf_stat_csv_hybrid_and_generic() -> None:
     assert parse_perf_stat_csv("") == {}
     assert parse_perf_stat_csv("some warning\n<not supported>,,cycles:u,0,100,00,,") == {}
     print("[OK] perf stat CSV parsing: hybrid cpu_core + generic cycles:u formats")
+
+
+# ---------------------------------------------------------------------------
+# 1b. Explicit pass masks + v4 profiles
+# ---------------------------------------------------------------------------
+
+
+def test_pass_config_masks_and_v4_profiles() -> None:
+    # All v4 keys must be explicitly present in every preset.
+    for name, cfg in (
+        ("conservative", CONSERVATIVE_PASS_CONFIG),
+        ("balanced", BALANCED_PASS_CONFIG),
+        ("v4_safe", V4_SAFE_PASS_CONFIG),
+        ("aggressive", AGGRESSIVE_PASS_CONFIG),
+    ):
+        missing = [k for k in PASS_CONFIG_KEYS if k not in cfg]
+        assert not missing, f"{name} missing v4 keys: {missing}"
+        assert all(isinstance(cfg[k], bool) for k in PASS_CONFIG_KEYS), name
+
+    # Sparse explicit mask MUST NOT silently default missing keys to True.
+    sparse = _normalize_pass_config({"select": True})
+    assert sparse["select"] is True
+    for k in PASS_CONFIG_KEYS:
+        if k != "select":
+            assert sparse[k] is False, f"sparse mask silently enabled {k}: {sparse}"
+    skip = _normalize_pass_config({"enable_select": False})
+    assert all(skip[k] is False for k in PASS_CONFIG_KEYS), skip
+    for k in ("pow2", "licm", "signed_pow2", "superblock", "peephole"):
+        assert skip[k] is False, f"skip mask left v4 key {k}=True"
+
+    # Explicit default_enabled=True remains available for full-profile semantics.
+    full = _normalize_pass_config({}, default_enabled=True)
+    assert all(full[k] is True for k in PASS_CONFIG_KEYS)
+    enabled = _normalize_pass_config(
+        {
+            "enable_pow2": True,
+            "enable_licm": True,
+            "enable_signed_pow2": True,
+            "enable_superblock": True,
+            "enable_peephole": True,
+        }
+    )
+    for k in ("pow2", "licm", "signed_pow2", "superblock", "peephole"):
+        assert enabled[k] is True, (k, enabled)
+
+    # Balanced enables safe v4 passes while keeping licm/xblock off.
+    b = BALANCED_PASS_CONFIG
+    for k in (
+        "select",
+        "tag_prop",
+        "loop_hoist",
+        "load_cse",
+        "ovf_elim",
+        "dead_prune",
+        "pow2",
+        "signed_pow2",
+        "superblock",
+        "peephole",
+    ):
+        assert b[k] is True, f"balanced should enable {k}"
+    assert b["licm"] is False
+    assert b.get("xblock_load_cse") is False
+    assert "v4_safe" in PROFILE_CONFIGS and "v4_safe" in PROFILE_CONFIGS
+    vs = PROFILE_CONFIGS["v4_safe"]
+    assert vs["licm"] is True
+    assert vs["signed_pow2"] is True and vs["superblock"] is True and vs["peephole"] is True
+    assert AGGRESSIVE_PASS_CONFIG["signed_pow2"] is True
+    assert AGGRESSIVE_PASS_CONFIG["superblock"] is True
+    assert AGGRESSIVE_PASS_CONFIG["peephole"] is True
+    print("[OK] explicit pass masks (no silent True defaults) + v4 profiles")
+
+
+# ---------------------------------------------------------------------------
+# 1c. profile_milo JIT sample retention + dso breakdown
+# ---------------------------------------------------------------------------
+
+
+def test_profile_milo_jit_sample_retention() -> None:
+    script = """
+milo 1234 [000] 1.000: 100000 cycles:ppp:
+\t7f1234567890 main+0x10 (/storage/tmp/prog)
+\tffffffff81012345 native_safe_halt+0x10 ([kernel.kallsyms])
+
+milo 1234 [000] 2.000: 200000 cycles:ppp:
+
+milo 1234 [000] 3.000: 300000 cycles:ppp: 0x7f9999999999 [unknown]
+
+milo 1234 [000] 4.000: 400000 cycles:ppp:
+\t7fabc0000000 printf+0x20 (libc.so.6)
+
+milo 1234 [000] 5.000: 500000 cycles:ppp:
+\tffffffff8100abcd do_syscall_64+0x1 ([kernel.kallsyms])
+
+milo 1234 [000] 6.000: 600000 cycles:ppp: 0x7fab00000000 (libc.so.6)
+"""
+    folded, self_cnt, incl_cnt = fold_perf_script(script)
+    folded_ext, self_ext, incl_ext, dso_cnt = fold_perf_script_ext(script)
+    assert folded == folded_ext and self_cnt == self_ext and incl_cnt == incl_ext
+    # All 6 sample headers are preserved (empty-stack JIT samples are NOT dropped).
+    assert sum(self_cnt.values()) == 6, self_cnt
+    assert sum(folded.values()) == 6, folded
+    assert "[JIT_or_unmapped]" in self_cnt
+    assert "[JIT]" in self_cnt
+    assert "main" in self_cnt and "printf" in self_cnt and "do_syscall_64" in self_cnt
+    # Header DSO `(libc.so.6)` is retained when a frame stack is missing.
+    assert any(k == "libc.so.6" for k in self_cnt), self_cnt.keys()
+    bd = dso_breakdown(dso_cnt)
+    for key in ("jit_pct", "exe_pct", "libc_pct", "kernel_pct"):
+        assert key in bd
+        assert 0.0 <= bd[key] <= 100.0
+    assert abs(sum(bd.values()) - 100.0) <= 0.05, bd
+    assert bd["jit_pct"] == round(100.0 * 2 / 6, 2), bd
+    assert bd["exe_pct"] == round(100.0 * 1 / 6, 2), bd
+    assert bd["libc_pct"] == round(100.0 * 2 / 6, 2), bd
+    assert bd["kernel_pct"] == round(100.0 * 1 / 6, 2), bd
+    print("[OK] profile_milo JIT sample retention + dso_breakdown")
+
+
+# ---------------------------------------------------------------------------
+# 1d. Interleaved paired A/B + TopdownL1
+# ---------------------------------------------------------------------------
+
+
+def test_paired_ab_and_topdown_l1() -> None:
+    td_text = """
+ Performance counter stats for '/bin/true':
+
+         1.965.342      cpu_core/TOPDOWN.SLOTS/u         #     17,5 %  tma_bad_speculation
+                                                         #     48,0 %  tma_frontend_bound
+           200.387      cpu_core/topdown-retiring/u      #     24,3 %  tma_backend_bound
+            53.950      cpu_core/topdown-heavy-ops/u     #     10,2 %  tma_retiring
+"""
+    parsed = parse_topdown_l1(td_text)
+    assert parsed["bad_speculation"] == 17.5, parsed
+    assert parsed["frontend_bound"] == 48.0, parsed
+    assert parsed["backend_bound"] == 24.3, parsed
+    assert parsed["retiring"] == 10.2, parsed
+
+    ab = measure_paired_ab("/bin/true", "/bin/true", repeats=3, warmup=1)
+    assert ab["ok"] is True, ab
+    assert ab["repeats"] == 3, ab
+    assert len(ab["paired_deltas_pct"]) == 3
+    assert isinstance(ab["median_delta_pct"], float)
+    assert isinstance(ab["iqr_pct"], float) and ab["iqr_pct"] >= 0.0
+    assert isinstance(ab["noisy"], bool)
+    if ab["iqr_pct"] > 5.05:
+        assert ab["noisy"] is True
+    missing = measure_paired_ab("/nonexistent/base", "/nonexistent/cand", repeats=1)
+    assert missing["ok"] is False
+
+    td = collect_topdown_l1("/bin/true")
+    if td is not None:
+        assert td["ok"] is True
+        for key in ("retiring", "frontend_bound", "bad_speculation", "backend_bound"):
+            assert key in td, td
+            assert key in td["metrics"] or td[key] is None
+        assert td["Retiring"] == td["retiring"]
+        assert td["Frontend Bound"] == td["frontend_bound"]
+    else:
+        print("[SKIP] TopdownL1 unavailable on this host (returned None gracefully)")
+    print("[OK] interleaved paired A/B (median/IQR/noisy) + TopdownL1 parsing")
 
 
 # ---------------------------------------------------------------------------
@@ -235,7 +411,9 @@ def test_frozen_backbone_hardware_finetune_roundtrip() -> None:
     tmp_root = Path(DEFAULT_TMP_ROOT)
     tmp_root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(
-        prefix="clif_autotune_test_ft_", dir=str(tmp_root)
+        prefix="clif_autotune_test_ft_",
+        dir=str(tmp_root),
+        ignore_cleanup_errors=True,
     ) as td:
         tdp = Path(td)
         records = [
@@ -355,17 +533,21 @@ def test_real_chess_fast_autotune_smoke() -> None:
 
     tmp_root = Path(DEFAULT_TMP_ROOT)
     tmp_root.mkdir(parents=True, exist_ok=True)
-    before_tmp = {
-        p.name
-        for p in tmp_root.glob("clif_autotune_measure_*")
-    } | {
-        p.name
-        for p in tmp_root.glob("clif_autotune_search_*")
-    }
     with tempfile.TemporaryDirectory(
-        prefix="clif_autotune_test_e2e_", dir=str(tmp_root)
+        prefix="clif_autotune_test_e2e_",
+        dir=str(tmp_root),
+        ignore_cleanup_errors=True,
     ) as td:
         tdp = Path(td)
+        # Isolate this run's build root so concurrent host/agent activity in
+        # `/storage/tmp` cannot be mistaken for a temp-dir leak.
+        isolated_root = tdp / "tmp_root"
+        isolated_root.mkdir(parents=True, exist_ok=True)
+        before_tmp = {
+            p.name for p in isolated_root.glob("clif_autotune_measure_*")
+        } | {
+            p.name for p in isolated_root.glob("clif_autotune_search_*")
+        }
         rewrites_out = tdp / "chess_fast_best_rewrites.jsonl"
         t0 = time.perf_counter()
         result = autotune_program(
@@ -377,7 +559,7 @@ def test_real_chess_fast_autotune_smoke() -> None:
             rewrites_out=rewrites_out,
             repeats=3,
             workers=1,
-            tmp_root=tmp_root,
+            tmp_root=isolated_root,
             timeout=180.0,
             run_timeout=60.0,
         )
@@ -477,16 +659,14 @@ def test_real_chess_fast_autotune_smoke() -> None:
                 or float(pr["delta_insns_pct"]) > 0.0
             )
 
-    after_tmp = {
-        p.name
-        for p in tmp_root.glob("clif_autotune_measure_*")
-    } | {
-        p.name
-        for p in tmp_root.glob("clif_autotune_search_*")
-    }
-    assert after_tmp == before_tmp, (
-        f"autotune leaked temp build dirs in {tmp_root}: {after_tmp - before_tmp}"
-    )
+        after_tmp = {
+            p.name for p in isolated_root.glob("clif_autotune_measure_*")
+        } | {
+            p.name for p in isolated_root.glob("clif_autotune_search_*")
+        }
+        assert after_tmp == before_tmp, (
+            f"autotune leaked temp build dirs in {isolated_root}: {after_tmp - before_tmp}"
+        )
     print(
         "[OK] Real chess_fast autotune smoke: 0 warnings, identical stdout, "
         "positive P-core hardware improvement, verified rewrite JSONL + preference pairs"
@@ -495,6 +675,9 @@ def test_real_chess_fast_autotune_smoke() -> None:
 
 def main() -> None:
     test_parse_perf_stat_csv_hybrid_and_generic()
+    test_pass_config_masks_and_v4_profiles()
+    test_profile_milo_jit_sample_retention()
+    test_paired_ab_and_topdown_l1()
     test_preference_pair_generation()
     test_frozen_backbone_hardware_finetune_roundtrip()
     test_real_chess_fast_autotune_smoke()
