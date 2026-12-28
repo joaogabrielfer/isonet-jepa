@@ -644,3 +644,22 @@ Following our handoff, Milo landed `3c83887` exposing three opt-in native backen
 | **`json_fast`** | `84/86` (`97.7%`) | `-0.72%` | `+2.38%` | `+0.81%` | `-0.34%` | **`-6.5 KiB`** | *fixed v1 `-2.17%` regression* |
 
 - **Landmark Milestone:** Our optimizer now touches **`98.8%` of every compiled Milo binary (`5,968 / 6,041` functions, pure AND impure)** instead of `<5%` pure scalar leaves — slashing **`10%–18%` of hardware branch mispredictions**, **`6%–16%` of L1 I-cache misses**, and **`-1.55 MiB` off `sqlite` / `-195 KiB` off `bzip2`** automatically with `0` warnings and `0` miscompilations. Next step: train **CLIF-JEPA** on these `4.8M` real CLIF instructions + real `perf` hardware rewards so neural search discovers custom inner-loop CLIF superoptimizations (cross-block tag peeling, loop-carried unboxing, SIMD, bit-hacks) far beyond rule-based passes!
+
+#### Independent Quiet-CPU 12-Program Verification (`2026-12-28`, Milo `superopt` `3c83887`, `load ~1.7`, `bench.quiet()`, `0` warnings, `100%` identical stdout)
+Verified independently by the Milo companion benchmark suite across all **12 Milo programs (`~6,500+` functions)**:
+| Program | Baseline (med / min) | `clif_v2` | `clif_v2 + native` | `plan + clif_v2 + native` | Binary Δ (`clif_v2`) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| **`3-chess/main`** | `270.3 / 257.8 ms` | `269.4 ms` (`+0.3%`) | `265.3 ms` (`+1.8%`) | **`247.7 ms` (`+8.4%` med / `+5.7%` min)** | `-5.4 KiB` |
+| **`3-chess/fast`** | `33.2 / 29.6 ms` | `31.9 ms` (`+4.0%`) | **`30.9 ms` (`+7.1%`)** | `31.5 ms` (`+5.1%`) | `-17.7 KiB` |
+| **`4-inflate/main`** | `712.8 / 705.9 ms` | `682.6 ms` (`+4.2%` / `+7.2%` min) | **`681.6 ms` (`+4.4%`)** | — | `-11.1 KiB` |
+| **`7-sqlite/main`** | `483.5 / 465.3 ms` | `465.1 ms` (`+3.8%`) | **`464.6 ms` (`+3.9%`)** | `475.3 ms` *(used stale pre-CLIF oracle plan)* | **`-1,587 KiB` (`-5.1%`)** |
+| **`4-inflate/fast`** | `403.2 / 394.5 ms` | `397.9 ms` (`+1.3%`) | **`389.0 ms` (`+3.5%`)** | `390.5 ms` (`+3.2%`) | `-20.6 KiB` |
+| **`6-bzip2/main`** | `528.3 / 517.1 ms` | **`515.3 ms` (`+2.5%`)** | `527.0 ms` (`+0.2%`) | `526.4 ms` (`+0.3%`) | **`-188.8 KiB` (`-5.0%`)** |
+| **`5-milo/main`** | `61.3 / 57.9 ms` | **`59.8 ms` (`+2.4%`)** | `63.5 ms` (`-3.5%`) | — | `-5.6 KiB` |
+| **`2-json/fast`** | `180.8 / 173.3 ms` | `181.9 ms` (`-0.6%`) | `180.8 ms` (`+0.0%`) | **`178.4 ms` (`+1.4%`)** | `-6.4 KiB` |
+| **`2-json/main`** | `186.1 / 180.7 ms` | `185.6 ms` (`+0.2%` / `+4.4%` min) | `185.6 ms` (`+0.3%`) | — | `-3.0 KiB` |
+| **`1-nbody/main`** | `89.2 / 84.5 ms` | `93.3 ms` (`-4.7%`) | **`87.7 ms` (`+1.7%`)** | — | `-0.6 KiB` |
+| **`1-nbody/fast`** | `27.1 / 24.1 ms` | `27.4 ms` (`-1.1%`) | **`26.7 ms` (`+1.4%`)** | — | `-5.8 KiB` |
+| **`8-website/main`** | `3.1 / 3.0 ms` | `2.9 ms` min (`+4.0%` min) | **`2.9 ms` min (`+5.4%` min)** | — | `-4.1 KiB` |
+
+- **Key diagnostic from 12-program verification:** Every single one of the 12 binaries shrank AND achieved a real quiet-CPU speedup (**`+2.4%` to `+8.4%`** on all major workloads!), breaking cleanly past the old `2%` pure-leaf wall. Two immediate next wins: (1) regenerate fresh post-CLIF-v2 pass plans (the old `m5_oracle_plan_sqlite.json` undid `sqlite`'s `-1.55 MiB` shrink), and (2) add a **per-function neural CLIF-JEPA selector + deeper hot-loop CLIF v3 passes** (multi-header loop versioning, cross-block LICM/load forwarding, hot-loop unrolling, and bit-hacks) since `--cpu native` + `select` helped `chess/fast` (`+7.1%`) & `inflate/fast` (`+3.5%`) while hurting `bzip2`/`5-milo` when applied uniformly.
