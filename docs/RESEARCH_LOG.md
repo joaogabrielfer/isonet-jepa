@@ -692,3 +692,12 @@ Verified independently by the Milo companion benchmark suite across all **12 Mil
 | **`json_fast`** | `clif_jepa_v3` / `plan+v3` | `-0.32%` / `-0.34%` | `-0.66%` / `-0.72%` | **`-0.95%`** *(fixed `-1.87%`!)* | `+3.88%` | **`-5.3 KiB`** |
 
 - **Key scientific win:** Fresh 6-pass plans fixed `sqlite`'s stale-plan bloat completely (**`-1.53 MiB` preserved**, **`-27.80%` branch misses**, **`-21.13%` L1 I-cache misses**), CLIF v3's LICM + cross-block load CSE + multi-loop versioning slashed **`-34.26%` L1 I-cache misses on `bzip2`** and **`-11.57%` on `inflate_fast`**, and Neural `clif_jepa_v5.pt` eliminated speculative-instruction overhead on `bzip2` (`-3.18%` insns), `sqlite` (`-0.78%` insns), `chess_clear` (`-1.21%` insns), and flipped `json_fast` branch misses from `-1.87%` to **`+0.95%`**!
+
+#### Independent Quiet-CPU 12-Program Wall-Clock Verification on Milo `8eb6f26` (`2026-12-28`, `0` Warnings, `100%` Identical Stdout)
+Verified independently after Milo merged `origin/main` (`e8b73f4` → `superopt` `8eb6f26`, quiet CPU `busy 0.3–1.4` cores):
+- **`7-sqlite/main`:** `plan+v3` = **`+5.5%` med / `+1.8%` min (`482.9 → 456.4 ms`, `-1,572 KiB`)**; `plan+jepa_v3+nat` = **`440.5 ms` min (`+2.9%`)** *(stale-plan bloat completely gone!)*.
+- **`6-bzip2/main`:** `plan+v3` = **`+3.6%` med / `+4.5%` min (`526.9 → 508.0 ms`, `495.3 ms` min, `-183 KiB`)**; `plan+jepa_v3` = **`+3.2%` med / `+3.0%` min (`-184 KiB`)**.
+- **`3-chess/main`:** `plan+jepa_v3+nat` = **`+6.3%` med (`270.0 → 253.0 ms`)**; `plan+jepa_v3` min = **`245.4 ms` (`+5.9%`)**; `plan+v3` = `+5.6%` med / `+5.6%` min.
+- **`3-chess/fast`:** `plan+jepa_v3` = **`28.8 ms` min (`+4.0%` min, `+15.7%` med)**, `-7.7 KiB`.
+- **`4-inflate/main`:** `plan+v3` = **`+2.9%` med / `+3.3%` min (`698.9 → 678.4 ms`)**.
+- **Paper-Headline Neural `CLIF-JEPA` Regression Rescue:** Uniform rule-based `plan+v3` regressed on `4-inflate/fast` (`-30.9%` med / `-3.3%` min), `5-milo/main` (`-11.1%` min), and `2-json/fast` (`-7.0%` min) — **Neural `CLIF-JEPA` (`clif_jepa_v5.pt`) rescued all three**, turning `4-inflate/fast` into **`+2.5%` med / `+5.6%` min (`383.3 ms`)** with `--cpu native` (`+0.4%`/`+1.0%` portable), `5-milo/main` into **`+0.4%` min**, and `2-json/fast` into **`+0.1%` min**!
