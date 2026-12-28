@@ -1,0 +1,640 @@
+function u0:139(i64, i64, i64, i64, i64, i64, i64, i64) -> i64, i64 tail {
+    gv0 = symbol userextname0
+    gv1 = symbol userextname4
+    sig0 = (i64, i64, i64, i64, i64, i64) -> i64 system_v
+    sig1 = (i64, i64) system_v
+    sig2 = (i64) system_v
+    sig3 = (i64, i64, i64, i64, i64, i64) -> i64, i64 tail
+    sig4 = (i64, i64, i64, i64, i64, i64) -> i64, i64 system_v
+    sig5 = (i64, i64, i64, i64, i64, i64) -> i64, i64 tail
+    sig6 = (i64, i64, i64, i64, i64, i64, i64, i64) -> i64, i64 tail
+    sig7 = (i64, i64, i64, i64, i64, i64, i64, i64) -> i64, i64 tail
+    sig8 = (i64, i64, i64, i64, i64, i64, i64, i64) -> i64, i64 tail
+    fn0 = u1:1 sig0
+    fn1 = u1:2 sig1
+    fn2 = u1:3 sig2
+    fn3 = u1:5 sig1
+    fn4 = colocated u0:29 sig3
+    fn5 = u1:6 sig4
+    fn6 = colocated u0:26 sig5
+    fn7 = colocated u0:20 sig6
+    fn8 = colocated u0:115 sig7
+    fn9 = colocated u0:30 sig8
+
+block0(v0: i64, v1: i64, v2: i64, v3: i64, v4: i64, v5: i64, v6: i64, v7: i64):
+    jump block1(v2, v3, v6, v7, v4, v5)
+
+block1(v8: i64, v9: i64, v374: i64, v375: i64, v377: i64, v381: i64):
+    v358 -> v8
+    v359 -> v8
+    v384 -> v8
+    v385 -> v8
+    v360 -> v9
+    v361 -> v9
+    v386 -> v9
+    v387 -> v9
+    v242 -> v374
+    v354 -> v374
+    v355 -> v374
+    v400 -> v374
+    v401 -> v374
+    v410 -> v374
+    v411 -> v374
+    v412 -> v374
+    v413 -> v374
+    v422 -> v374
+    v454 -> v374
+    v455 -> v374
+    v456 -> v374
+    v457 -> v374
+    v458 -> v374
+    v474 -> v374
+    v475 -> v374
+    v480 -> v374
+    v483 -> v374
+    v243 -> v375
+    v356 -> v375
+    v357 -> v375
+    v402 -> v375
+    v403 -> v375
+    v414 -> v375
+    v415 -> v375
+    v416 -> v375
+    v417 -> v375
+    v423 -> v375
+    v459 -> v375
+    v460 -> v375
+    v461 -> v375
+    v462 -> v375
+    v463 -> v375
+    v476 -> v375
+    v477 -> v375
+    v481 -> v375
+    v484 -> v375
+    v366 -> v377
+    v367 -> v377
+    v376 -> v377
+    v378 -> v377
+    v379 -> v377
+    v390 -> v377
+    v391 -> v377
+    v392 -> v377
+    v396 -> v377
+    v397 -> v377
+    v408 -> v377
+    v420 -> v377
+    v368 -> v381
+    v369 -> v381
+    v380 -> v381
+    v382 -> v381
+    v383 -> v381
+    v393 -> v381
+    v394 -> v381
+    v395 -> v381
+    v398 -> v381
+    v399 -> v381
+    v409 -> v381
+    v421 -> v381
+    v10 = load.i64 notrap aligned v1+16
+    v11 = load.i64 notrap aligned v10
+    v12 = load.i64 notrap aligned v10+8
+    v13 = iconst.i64 1
+    v14 = ireduce.i32 v8
+    v15 = iconst.i32 1
+    v16 = icmp eq v14, v15  ; v15 = 1
+    brif v16, block7, block6
+
+block7:
+    v17 = icmp.i64 eq v9, v12
+    brif v17, block2(v354, v356, v358, v360), block3
+
+block6 cold:
+    v18 = symbol_value.i64 gv0
+    v19 = iconst.i64 0
+    v20 = call fn0(v18, v19, v8, v9, v13, v12)  ; v19 = 0, v13 = 1
+    v21 = iconst.i64 2
+    v22 = icmp eq v20, v21  ; v21 = 2
+    brif v22, block8, block9
+
+block9:
+    brif.i64 v20, block2(v355, v357, v359, v361), block3
+
+block2(v23: i64, v24: i64, v26: i64, v27: i64):
+    v25 = iconst.i64 0
+    v28 = ireduce.i32 v26
+    v29 = iconst.i32 8
+    v30 = icmp uge v28, v29  ; v29 = 8
+    brif v30, block11, block10(v377, v381)
+
+block11:
+    v31 = load.i64 notrap aligned v27
+    v32 = iconst.i64 -1
+    v33 = iadd v31, v32  ; v32 = -1
+    store notrap aligned v33, v27
+    brif v33, block10(v378, v382), block12
+
+block12:
+    call fn1(v26, v27)
+    jump block10(v379, v383)
+
+block10(v34: i64, v35: i64):
+    v36 = ireduce.i32 v34
+    v37 = iconst.i32 8
+    v38 = icmp uge v36, v37  ; v37 = 8
+    brif v38, block14, block13
+
+block14:
+    v39 = load.i64 notrap aligned v35
+    v40 = iconst.i64 -1
+    v41 = iadd v39, v40  ; v40 = -1
+    store notrap aligned v41, v35
+    brif v41, block13, block15
+
+block15:
+    call fn1(v34, v35)
+    jump block13
+
+block13:
+    brif.i64 v1, block16, block18
+
+block16:
+    v42 = load.i64 notrap aligned v1
+    v43 = iconst.i64 -1
+    v44 = iadd v42, v43  ; v43 = -1
+    store notrap aligned v44, v1
+    brif v44, block18, block17
+
+block17:
+    call fn2(v1)
+    jump block18
+
+block18:
+    return v23, v24
+
+block3:
+    v45 = load.i64 notrap aligned v1+16
+    v46 = load.i64 notrap aligned v45+16
+    v47 = load.i64 notrap aligned v45+24
+    v48 = ireduce.i32 v46
+    v49 = iconst.i32 8
+    v50 = icmp uge v48, v49  ; v49 = 8
+    brif v50, block20, block19(v8, v9)
+
+block20:
+    v51 = load.i64 notrap aligned v47
+    v52 = iconst.i64 1
+    v53 = iadd v51, v52  ; v52 = 1
+    store notrap aligned v53, v47
+    jump block19(v385, v387)
+
+block19(v56: i64, v57: i64):
+    v167 -> v56
+    v362 -> v56
+    v363 -> v56
+    v388 -> v56
+    v426 -> v56
+    v168 -> v57
+    v248 -> v57
+    v364 -> v57
+    v365 -> v57
+    v389 -> v57
+    v427 -> v57
+    v464 -> v57
+    v465 -> v57
+    v466 -> v57
+    v467 -> v57
+    v478 -> v57
+    v479 -> v57
+    v482 -> v57
+    v485 -> v57
+    v54 = iconst.i64 0
+    v55 = iconst.i64 0
+    v58 = iconst.i64 0
+    v59 = iconst.i64 0
+    v60 = iconst.i64 0
+    v61 = iconst.i64 0
+    v62 = iconst.i64 0
+    v63 = iconst.i64 0x000f_4240
+    v64 = icmp.i64 eq v0, v63  ; v63 = 0x000f_4240
+    brif v64, block21, block22
+
+block22:
+    v65 = get_stack_pointer.i64
+    v66 = symbol_value.i64 gv1
+    v67 = icmp ult v65, v66
+    brif v67, block21, block23
+
+block21 cold:
+    v68 = symbol_value.i64 gv0
+    call fn3(v68, v0)
+    jump block8
+
+block23:
+    v69 = iconst.i64 1
+    v70 = iadd.i64 v0, v69  ; v69 = 1
+    v71, v72 = call fn4(v70, v60, v46, v47, v56, v57)  ; v60 = 0
+    v370 -> v71
+    v371 -> v71
+    v404 -> v71
+    v405 -> v71
+    v418 -> v71
+    v424 -> v71
+    v372 -> v72
+    v373 -> v72
+    v406 -> v72
+    v407 -> v72
+    v419 -> v72
+    v425 -> v72
+    v73 = ireduce.i32 v71
+    v74 = iconst.i32 255
+    v75 = icmp eq v73, v74  ; v74 = 255
+    brif v75, block8, block24
+
+block24:
+    v76 = ireduce.i32 v46
+    v77 = iconst.i32 8
+    v78 = icmp uge v76, v77  ; v77 = 8
+    brif v78, block26, block25
+
+block26:
+    v79 = load.i64 notrap aligned v47
+    v80 = iconst.i64 -1
+    v81 = iadd v79, v80  ; v80 = -1
+    store notrap aligned v81, v47
+    brif v81, block25, block27
+
+block27:
+    call fn1(v46, v47)
+    jump block25
+
+block25:
+    v82 = iconst.i64 0
+    v83 = iconst.i64 0
+    v84 = iconst.i64 0
+    v85 = iconst.i64 1
+    v86 = ireduce.i32 v71
+    v87 = iconst.i32 1
+    v88 = icmp eq v86, v87  ; v87 = 1
+    brif v88, block29, block28
+
+block29:
+    v89 = icmp.i64 eq v72, v84  ; v84 = 0
+    brif v89, block4(v362, v364), block5(v366, v368, v370, v372)
+
+block28 cold:
+    v90 = symbol_value.i64 gv0
+    v91 = iconst.i64 0
+    v92 = call fn0(v90, v91, v71, v72, v85, v84)  ; v91 = 0, v85 = 1, v84 = 0
+    v93 = iconst.i64 2
+    v94 = icmp eq v92, v93  ; v93 = 2
+    brif v94, block8, block30
+
+block30:
+    brif.i64 v92, block4(v363, v365), block5(v367, v369, v371, v373)
+
+block4(v95: i64, v96: i64):
+    v97 = iconst.i64 1
+    v98 = iconst.i64 1
+    v101 = ireduce.i32 v95
+    v102 = iconst.i32 1
+    v103 = icmp eq v101, v102  ; v102 = 1
+    brif v103, block33, block32
+
+block33:
+    v104, v105 = sadd_overflow.i64 v96, v97  ; v97 = 1
+    brif v105, block32, block34
+
+block34:
+    v106 = iconst.i64 1
+    jump block31(v106, v104, v396, v398, v400, v402, v404, v406)  ; v106 = 1
+
+block32 cold:
+    v107 = symbol_value.i64 gv0
+    v108 = iconst.i64 43
+    v109, v110 = call fn5(v107, v108, v95, v96, v98, v97)  ; v108 = 43, v98 = 1, v97 = 1
+    v111 = ireduce.i32 v109
+    v112 = iconst.i32 255
+    v113 = icmp eq v111, v112  ; v112 = 255
+    brif v113, block8, block35
+
+block35:
+    jump block31(v109, v110, v397, v399, v401, v403, v405, v407)
+
+block31(v99: i64, v100: i64, v117: i64, v118: i64, v122: i64, v123: i64, v130: i64, v131: i64):
+    v114 = iconst.i64 1
+    v115 = iconst.i64 0
+    v116 = iconst.i64 0
+    v119 = iconst.i64 0
+    v120 = iconst.i64 0
+    v121 = iconst.i64 0
+    v124 = iconst.i64 0
+    v125 = iconst.i64 0
+    v126 = iconst.i64 0
+    v127 = iconst.i64 1
+    v128 = iconst.i64 0
+    v129 = iconst.i64 0
+    v132 = ireduce.i32 v130
+    v133 = iconst.i32 8
+    v134 = icmp uge v132, v133  ; v133 = 8
+    brif v134, block37, block36
+
+block37:
+    v135 = load.i64 notrap aligned v131
+    v136 = iconst.i64 -1
+    v137 = iadd v135, v136  ; v136 = -1
+    store notrap aligned v137, v131
+    brif v137, block36, block38
+
+block38:
+    call fn1(v130, v131)
+    jump block36
+
+block36:
+    v138 = iconst.i64 0
+    v139 = iconst.i64 0
+    v140 = iconst.i64 0
+    jump block1(v127, v100, v122, v123, v117, v118)  ; v127 = 1
+
+block5(v141: i64, v142: i64, v145: i64, v146: i64):
+    v434 -> v141
+    v435 -> v141
+    v442 -> v141
+    v443 -> v141
+    v450 -> v141
+    v436 -> v142
+    v437 -> v142
+    v444 -> v142
+    v445 -> v142
+    v451 -> v142
+    v438 -> v145
+    v439 -> v145
+    v446 -> v145
+    v447 -> v145
+    v452 -> v145
+    v440 -> v146
+    v441 -> v146
+    v448 -> v146
+    v449 -> v146
+    v453 -> v146
+    v149 = iconst.i64 0
+    jump block40
+
+block40:
+    v154 = get_stack_pointer.i64
+    v155 = symbol_value.i64 gv1
+    v156 = icmp ult v154, v155
+    brif v156, block39, block41
+
+block39 cold:
+    v157 = symbol_value.i64 gv0
+    call fn3(v157, v0)
+    jump block8
+
+block41:
+    v158 = iconst.i64 1
+    v159 = iadd.i64 v0, v158  ; v158 = 1
+    v160, v161 = call fn6(v159, v149, v141, v142, v145, v146)  ; v149 = 0
+    v428 -> v160
+    v429 -> v160
+    v432 -> v160
+    v430 -> v161
+    v431 -> v161
+    v433 -> v161
+    v162 = ireduce.i32 v160
+    v163 = iconst.i32 255
+    v164 = icmp eq v162, v163  ; v163 = 255
+    brif v164, block8, block42
+
+block42:
+    v165 = iconst.i64 0
+    v166 = iconst.i64 0
+    v169 = iconst.i64 1
+    v170 = iconst.i64 1
+    v173 = ireduce.i32 v167
+    v174 = iconst.i32 1
+    v175 = icmp eq v173, v174  ; v174 = 1
+    brif v175, block45, block44
+
+block45:
+    v176, v177 = sadd_overflow.i64 v168, v169  ; v169 = 1
+    brif v177, block44, block46
+
+block46:
+    v178 = iconst.i64 1
+    jump block43(v178, v176, v428, v430)  ; v178 = 1
+
+block44 cold:
+    v179 = symbol_value.i64 gv0
+    v180 = iconst.i64 43
+    v181, v182 = call fn5(v179, v180, v167, v168, v170, v169)  ; v180 = 43, v170 = 1, v169 = 1
+    v183 = ireduce.i32 v181
+    v184 = iconst.i32 255
+    v185 = icmp eq v183, v184  ; v184 = 255
+    brif v185, block8, block47
+
+block47:
+    jump block43(v181, v182, v429, v431)
+
+block43(v171: i64, v172: i64, v189: i64, v190: i64):
+    v345 -> v172
+    v486 -> v172
+    v487 -> v172
+    v488 -> v172
+    v489 -> v172
+    v490 -> v172
+    v252 -> v190
+    v468 -> v190
+    v469 -> v190
+    v186 = iconst.i64 1
+    v187 = iconst.i64 0
+    v188 = iconst.i64 0
+    v191 = iconst.i64 1
+    v192 = iconst.i64 1
+    v195 = ireduce.i32 v189
+    v196 = iconst.i32 1
+    v197 = icmp eq v195, v196  ; v196 = 1
+    brif v197, block50, block49
+
+block50:
+    v198, v199 = sadd_overflow.i64 v190, v191  ; v191 = 1
+    brif v199, block49, block51
+
+block51:
+    v200 = iconst.i64 1
+    jump block48(v200, v198, v434, v436, v438, v440)  ; v200 = 1
+
+block49 cold:
+    v201 = symbol_value.i64 gv0
+    v202 = iconst.i64 43
+    v203, v204 = call fn5(v201, v202, v189, v190, v192, v191)  ; v202 = 43, v192 = 1, v191 = 1
+    v205 = ireduce.i32 v203
+    v206 = iconst.i32 255
+    v207 = icmp eq v205, v206  ; v206 = 255
+    brif v207, block8, block52
+
+block52:
+    jump block48(v203, v204, v435, v437, v439, v441)
+
+block48(v193: i64, v194: i64, v211: i64, v212: i64, v216: i64, v217: i64):
+    v255 -> v216
+    v470 -> v216
+    v471 -> v216
+    v256 -> v217
+    v472 -> v217
+    v473 -> v217
+    v223 = iconst.i64 0
+    v226 = iconst.i64 1
+    jump block54
+
+block54:
+    v229 = get_stack_pointer.i64
+    v230 = symbol_value.i64 gv1
+    v231 = icmp ult v229, v230
+    brif v231, block53, block55
+
+block53 cold:
+    v232 = symbol_value.i64 gv0
+    call fn3(v232, v0)
+    jump block8
+
+block55:
+    v233 = iconst.i64 1
+    v234 = iadd.i64 v0, v233  ; v233 = 1
+    v235, v236 = call fn7(v234, v223, v211, v212, v216, v217, v226, v194)  ; v223 = 0, v226 = 1
+    v346 -> v235
+    v491 -> v235
+    v492 -> v235
+    v493 -> v235
+    v347 -> v236
+    v494 -> v236
+    v495 -> v236
+    v496 -> v236
+    v237 = ireduce.i32 v235
+    v238 = iconst.i32 255
+    v239 = icmp eq v237, v238  ; v238 = 255
+    brif v239, block8, block56
+
+block56:
+    v259 = iconst.i64 0
+    v263 = iconst.i64 0
+    v264 = iconst.i64 1
+    v266 = iconst.i64 1
+    jump block58
+
+block58:
+    v269 = get_stack_pointer.i64
+    v270 = symbol_value.i64 gv1
+    v271 = icmp ult v269, v270
+    brif v271, block57, block59
+
+block57 cold:
+    v272 = symbol_value.i64 gv0
+    call fn3(v272, v0)
+    jump block8
+
+block59:
+    v273 = iconst.i64 1
+    v274 = iadd.i64 v0, v273  ; v273 = 1
+    v275, v276 = call fn8(v274, v263, v264, v252, v255, v256, v266, v259)  ; v263 = 0, v264 = 1, v266 = 1, v259 = 0
+    v277 = ireduce.i32 v275
+    v278 = iconst.i32 255
+    v279 = icmp eq v277, v278  ; v278 = 255
+    brif v279, block8, block60
+
+block60:
+    v280 = iconst.i64 1
+    v281 = iconst.i64 0
+    v282 = iconst.i64 0
+    v283 = iconst.i64 1
+    v284 = iconst.i64 16
+    v285 = iconst.i64 1
+    v288, v289 = smul_overflow.i64 v276, v284  ; v284 = 16
+    brif v289, block62, block63
+
+block63:
+    v290 = iconst.i64 1
+    jump block61(v290, v288, v470, v472)  ; v290 = 1
+
+block62 cold:
+    v291 = symbol_value.i64 gv0
+    v292 = iconst.i64 42
+    v293, v294 = call fn5(v291, v292, v283, v276, v285, v284)  ; v292 = 42, v283 = 1, v285 = 1, v284 = 16
+    v295 = ireduce.i32 v293
+    v296 = iconst.i32 255
+    v297 = icmp eq v295, v296  ; v296 = 255
+    brif v297, block8, block64
+
+block64:
+    jump block61(v293, v294, v471, v473)
+
+block61(v286: i64, v287: i64, v302: i64, v303: i64):
+    v298 = iconst.i64 1
+    v299 = iconst.i64 0
+    v300 = iconst.i64 0
+    v301 = iconst.i64 1
+    v306 = ireduce.i32 v302
+    v307 = iconst.i32 1
+    v308 = icmp eq v306, v307  ; v307 = 1
+    brif v308, block67, block66
+
+block67:
+    v309, v310 = sadd_overflow.i64 v287, v303
+    brif v310, block66, block68
+
+block68:
+    v311 = iconst.i64 1
+    jump block65(v311, v309, v474, v476, v478)  ; v311 = 1
+
+block66 cold:
+    v312 = symbol_value.i64 gv0
+    v313 = iconst.i64 43
+    v314, v315 = call fn5(v312, v313, v301, v287, v302, v303)  ; v313 = 43, v301 = 1
+    v316 = ireduce.i32 v314
+    v317 = iconst.i32 255
+    v318 = icmp eq v316, v317  ; v317 = 255
+    brif v318, block8, block69
+
+block69:
+    jump block65(v314, v315, v475, v477, v479)
+
+block65(v304: i64, v305: i64, v323: i64, v324: i64, v327: i64):
+    v322 = iconst.i64 0
+    v326 = iconst.i64 1
+    v328 = iconst.i64 1
+    jump block71
+
+block71:
+    v331 = get_stack_pointer.i64
+    v332 = symbol_value.i64 gv1
+    v333 = icmp ult v331, v332
+    brif v333, block70, block72
+
+block70 cold:
+    v334 = symbol_value.i64 gv0
+    call fn3(v334, v0)
+    jump block8
+
+block72:
+    v335 = iconst.i64 1
+    v336 = iadd.i64 v0, v335  ; v335 = 1
+    v337, v338 = call fn9(v336, v322, v323, v324, v326, v327, v328, v305)  ; v322 = 0, v326 = 1, v328 = 1
+    v339 = ireduce.i32 v337
+    v340 = iconst.i32 255
+    v341 = icmp eq v339, v340  ; v340 = 255
+    brif v341, block8, block73
+
+block73:
+    v342 = iconst.i64 0
+    v343 = iconst.i64 0
+    v344 = iconst.i64 1
+    v348 = iconst.i64 0
+    v349 = iconst.i64 0
+    v350 = iconst.i64 0
+    v351 = iconst.i64 0
+    jump block1(v344, v345, v337, v338, v346, v347)  ; v344 = 1
+
+block8 cold:
+    v352 = iconst.i64 255
+    v353 = iconst.i64 0
+    return v352, v353  ; v352 = 255, v353 = 0
+}

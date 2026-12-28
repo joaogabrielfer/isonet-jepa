@@ -19,6 +19,30 @@ use std::io::Write;
 use std::process::{Command, Stdio};
 
 // ---------------------------------------------------------------------------
+// Hard resource budgets (prevents OOM / stack-overflow / symbolic blowup)
+// ---------------------------------------------------------------------------
+
+const MAX_CFG_BLOCKS: usize = 8192;
+const MAX_CFG_ANALYSIS_WORK: usize = 200_000;
+const MAX_ALIAS_CHAIN: usize = 4096;
+const MAX_SMT_NODES: usize = 200_000;
+const MAX_SMT_DEF_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SMT_SCRIPT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_BOUNDED_STEPS: usize = 4_096;
+const MAX_BOUNDED_STACK: usize = 256;
+const MAX_BOUNDED_DEPTH: usize = 256;
+const MAX_BOUNDED_PATHS: usize = 512;
+const MAX_BOUNDED_PAIRS: usize = 16_384;
+
+fn budget_err(detail: impl Into<String>) -> SmtError {
+    SmtError::Clif(format!("resource budget exceeded: {}", detail.into()))
+}
+
+fn is_budget_err(err: &SmtError) -> bool {
+    matches!(err, SmtError::Clif(msg) if msg.starts_with("resource budget exceeded:"))
+}
+
+// ---------------------------------------------------------------------------
 // Public data structures
 // ---------------------------------------------------------------------------
 
@@ -241,10 +265,14 @@ fn split_ws_top_level(s: &str) -> Vec<String> {
 fn parse_block_target(raw: &str) -> Result<ClifTarget, String> {
     let s = raw.trim();
     let (head, args) = if let Some(open) = s.find('(') {
-        let close = s
-            .rfind(')')
+        let close = s[open + 1..]
+            .find(')')
+            .map(|i| open + 1 + i)
             .ok_or_else(|| format!("missing ')' in block target '{s}'"))?;
         let inside = &s[open + 1..close];
+        if !s[close + 1..].trim().is_empty() {
+            return Err(format!("trailing tokens in block target '{s}'"));
+        }
         let args = split_top_level(inside, ',')
             .into_iter()
             .filter(|a| !a.is_empty())
@@ -266,8 +294,9 @@ fn parse_call_expr(raw: &str) -> Result<(String, Vec<String>), String> {
     let open = s
         .find('(')
         .ok_or_else(|| format!("malformed call expression '{raw}'"))?;
-    let close = s
-        .rfind(')')
+    let close = s[open + 1..]
+        .find(')')
+        .map(|i| open + 1 + i)
         .ok_or_else(|| format!("missing ')' in call expression '{raw}'"))?;
     let callee = s[..open].trim().to_string();
     let inside = &s[open + 1..close];
@@ -294,8 +323,9 @@ fn parse_block_header(line: &str) -> Result<(u32, bool, Vec<(String, ValType)>),
         .any(|w| w == "cold");
     let mut params = Vec::new();
     if let Some(open) = rest.find('(') {
-        let close = rest
-            .rfind(')')
+        let close = rest[open + 1..]
+            .find(')')
+            .map(|i| open + 1 + i)
             .ok_or_else(|| format!("missing ')' in block header '{line}'"))?;
         let inside = &rest[open + 1..close];
         if !inside.trim().is_empty() {
@@ -374,10 +404,9 @@ fn parse_rhs_instr(dests: Vec<String>, rhs: &str, raw: &str) -> Result<ClifInstr
         }
         "load" | "uload8" | "uload16" | "uload32" | "sload8" | "sload16" | "sload32" => {
             let toks = split_ws_top_level(rest);
-            if toks.is_empty() {
+            let Some(addr) = toks.last().cloned() else {
                 return Err(format!("missing load operand in '{raw}'"));
-            }
-            let addr = toks.last().unwrap().clone();
+            };
             instr.mem_addr = Some(addr);
             instr.flags = toks[..toks.len() - 1].to_vec();
             if instr.ty.is_none() {
@@ -397,10 +426,9 @@ fn parse_rhs_instr(dests: Vec<String>, rhs: &str, raw: &str) -> Result<ClifInstr
                 return Err(format!("store requires value, address: '{raw}'"));
             }
             let lhs_toks = split_ws_top_level(&parts[0]);
-            if lhs_toks.is_empty() {
+            let Some(val_tok) = lhs_toks.last().cloned() else {
                 return Err(format!("store missing value: '{raw}'"));
-            }
-            let val_tok = lhs_toks.last().unwrap().clone();
+            };
             instr.flags = lhs_toks[..lhs_toks.len() - 1].to_vec();
             instr.store_val = Some(val_tok);
             instr.mem_addr = Some(parts[1..].join(",").trim().to_string());
@@ -542,8 +570,9 @@ pub fn parse_clif_function(src: &str) -> Result<ClifFunction, String> {
     let open = h
         .find('(')
         .ok_or_else(|| "function header missing '('/signature".to_string())?;
-    let close = h
+    let close = h[open + 1..]
         .find(')')
+        .map(|i| open + 1 + i)
         .ok_or_else(|| "function header missing ')'".to_string())?;
     func.name = h[..open].trim().to_string();
     let params_inside = &h[open + 1..close];
@@ -592,6 +621,11 @@ pub fn parse_clif_function(src: &str) -> Result<ClifFunction, String> {
             if func.block_by_id.contains_key(&id) {
                 return Err(format!("duplicate block{id}"));
             }
+            if func.blocks.len() >= MAX_CFG_BLOCKS {
+                return Err(format!(
+                    "resource budget exceeded: function has more than {MAX_CFG_BLOCKS} blocks"
+                ));
+            }
             let pos = func.blocks.len();
             func.block_by_id.insert(id, pos);
             func.blocks.push(ClifBlock {
@@ -616,14 +650,16 @@ pub fn parse_clif_function(src: &str) -> Result<ClifFunction, String> {
                 }
                 if lhs.starts_with("sig") {
                     let expr = rhs.trim_end_matches('{').trim();
-                    let (pstr, rstr) = if let Some(close) = expr.find(')') {
-                        let p = expr
-                            .strip_prefix('(')
-                            .map(|_| &expr[1..close])
-                            .unwrap_or("");
-                        let rest = expr[close + 1..].trim();
-                        let r = rest.strip_prefix("->").unwrap_or("").trim();
-                        (p, r)
+                    let (pstr, rstr) = if let Some(open) = expr.find('(') {
+                        if let Some(rel_close) = expr[open + 1..].find(')') {
+                            let close = open + 1 + rel_close;
+                            let p = &expr[open + 1..close];
+                            let rest = expr[close + 1..].trim();
+                            let r = rest.strip_prefix("->").unwrap_or("").trim();
+                            (p, r)
+                        } else {
+                            ("", "")
+                        }
                     } else {
                         ("", "")
                     };
@@ -667,7 +703,9 @@ pub fn parse_clif_function(src: &str) -> Result<ClifFunction, String> {
             }
             continue;
         }
-        let bpos = cur_block.unwrap();
+        let Some(bpos) = cur_block else {
+            continue;
+        };
         if line.contains("->") && !line.contains('=') {
             let (dst, src) = line
                 .split_once("->")
@@ -770,6 +808,7 @@ struct SmtCtx {
     call_uf_decls: HashMap<String, String>,
     max_arity: usize,
     has_calls: bool,
+    budget_hit: bool,
 }
 
 impl SmtCtx {
@@ -786,16 +825,48 @@ impl SmtCtx {
             call_uf_decls: HashMap::new(),
             max_arity: meta.max_arity,
             has_calls: meta.has_calls,
+            budget_hit: false,
         }
+    }
+
+    fn budget_exhausted(&self) -> bool {
+        self.budget_hit
+            || self.next_id >= MAX_SMT_NODES
+            || self.extra_decls.len() >= MAX_SMT_NODES
+            || self.defs.len() >= MAX_SMT_DEF_BYTES
+    }
+
+    fn ensure_budget(&self) -> Result<(), SmtError> {
+        if self.budget_exhausted() {
+            Err(budget_err(format!(
+                "SMT context exceeded node/byte budget (nodes={}, defs_bytes={})",
+                self.next_id + self.extra_decls.len(),
+                self.defs.len()
+            )))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn note_budget_hit(&mut self) {
+        self.budget_hit = true;
     }
 
     fn fresh(&mut self, prefix: &str) -> String {
         let n = format!("{prefix}{}", self.next_id);
-        self.next_id += 1;
+        if self.budget_exhausted() {
+            self.note_budget_hit();
+        } else {
+            self.next_id += 1;
+        }
         n
     }
 
     fn declare(&mut self, name: &str, sort: &str) {
+        if self.budget_exhausted() {
+            self.note_budget_hit();
+            return;
+        }
         if self.decl_set.insert(name.to_string()) {
             self.extra_decls
                 .push(format!("(declare-const {name} {sort})"));
@@ -813,12 +884,21 @@ impl SmtCtx {
     }
 
     fn fresh_bv_const(&mut self, prefix: &str, width: u32) -> String {
+        if self.budget_exhausted() {
+            self.note_budget_hit();
+            return self.bv_lit(0, width);
+        }
         let name = self.fresh(prefix);
         self.declare_bv(&name, width);
         name
     }
 
     fn fresh_arr_const(&mut self, prefix: &str) -> String {
+        if self.budget_exhausted() {
+            self.note_budget_hit();
+            return "((as const (Array (_ BitVec 64) (_ BitVec 64))) (_ bv0 64))"
+                .to_string();
+        }
         let name = self.fresh(prefix);
         self.declare_arr(&name);
         name
@@ -840,6 +920,10 @@ impl SmtCtx {
         if let Some(v) = self.bv_cache.get(&key) {
             return v.clone();
         }
+        if self.budget_exhausted() {
+            self.note_budget_hit();
+            return self.bv_lit(0, width);
+        }
         let name = self.fresh("t");
         self.defs
             .push_str(&format!("(define-fun {name} () (_ BitVec {width}) {e})\n"));
@@ -858,6 +942,10 @@ impl SmtCtx {
         if let Some(v) = self.bool_cache.get(&e) {
             return v.clone();
         }
+        if self.budget_exhausted() {
+            self.note_budget_hit();
+            return "false".to_string();
+        }
         let name = self.fresh("p");
         self.defs
             .push_str(&format!("(define-fun {name} () Bool {e})\n"));
@@ -872,6 +960,10 @@ impl SmtCtx {
         }
         if let Some(v) = self.arr_cache.get(&e) {
             return v.clone();
+        }
+        if self.budget_exhausted() {
+            self.note_budget_hit();
+            return "((as const (Array (_ BitVec 64) (_ BitVec 64))) (_ bv0 64))".to_string();
         }
         let name = self.fresh("a");
         self.defs.push_str(&format!(
@@ -1126,6 +1218,11 @@ fn resolve_val(
     let mut cur = name.trim().to_string();
     let mut seen = HashSet::new();
     while !env.contains_key(&cur) {
+        if seen.len() >= MAX_ALIAS_CHAIN {
+            return Err(budget_err(format!(
+                "value alias chain for '{name}' exceeds {MAX_ALIAS_CHAIN} steps"
+            )));
+        }
         if !seen.insert(cur.clone()) {
             return Err(SmtError::Clif(format!("cyclic value alias '{name}'")));
         }
@@ -1135,7 +1232,9 @@ fn resolve_val(
             return Err(SmtError::Clif(format!("unbound SSA value '{name}'")));
         }
     }
-    Ok(env.get(&cur).unwrap().clone())
+    env.get(&cur)
+        .cloned()
+        .ok_or_else(|| SmtError::Clif(format!("unbound SSA value '{name}'")))
 }
 
 fn parse_addr_expr(raw: &str) -> Result<(String, i128), String> {
@@ -1435,7 +1534,12 @@ fn eval_instr(
                     };
                     return Ok(Some(tc));
                 }
-                _ => unreachable!(),
+                _ => {
+                    return Err(SmtError::Clif(format!(
+                        "unsupported CLIF instruction '{op}': {}",
+                        instr.raw
+                    )))
+                }
             };
             if let Some(d) = dest {
                 env.insert(d, SymVal::new(w, term));
@@ -1470,7 +1574,12 @@ fn eval_instr(
                     ctx.bind_bv(w, expr)
                 }
                 "popcnt" => popcnt_expr(ctx, &a.term, w),
-                _ => unreachable!(),
+                _ => {
+                    return Err(SmtError::Clif(format!(
+                        "unsupported CLIF instruction '{op}': {}",
+                        instr.raw
+                    )))
+                }
             };
             if let Some(d) = instr.dests.first() {
                 env.insert(d.clone(), SymVal::new(w, term));
@@ -1526,7 +1635,12 @@ fn eval_instr(
                     }
                     a.term.clone()
                 }
-                _ => unreachable!(),
+                _ => {
+                    return Err(SmtError::Clif(format!(
+                        "unsupported CLIF instruction '{op}': {}",
+                        instr.raw
+                    )))
+                }
             };
             if let Some(d) = instr.dests.first() {
                 env.insert(d.clone(), SymVal::new(w, term));
@@ -1680,7 +1794,12 @@ fn eval_instr(
                     let ovf = format!("(not (= {wide} {back}))");
                     (r, ovf)
                 }
-                _ => unreachable!(),
+                _ => {
+                    return Err(SmtError::Clif(format!(
+                        "unsupported CLIF instruction '{op}': {}",
+                        instr.raw
+                    )))
+                }
             };
             let ovf_bool = ctx.bind_bool(ovf_expr);
             let one = ctx.bv_lit(1, 8);
@@ -1870,50 +1989,78 @@ fn terminator_targets(t: &ClifTerm) -> Vec<u32> {
     }
 }
 
-fn analyze_cfg(func: &ClifFunction) -> CfgAnalysis {
+fn block_successors(func: &ClifFunction, block_id: u32) -> Result<Vec<u32>, SmtError> {
+    let pos = *func
+        .block_by_id
+        .get(&block_id)
+        .ok_or_else(|| SmtError::Clif(format!("unknown block{block_id}")))?;
+    let mut succ = Vec::new();
+    if let Some(t) = &func.blocks[pos].term {
+        for v in terminator_targets(t) {
+            if func.block_by_id.contains_key(&v) {
+                succ.push(v);
+            }
+        }
+    }
+    Ok(succ)
+}
+
+/// Iterative DFS (explicit work stack) with hard work/node budgets.
+fn analyze_cfg(func: &ClifFunction) -> Result<CfgAnalysis, SmtError> {
     let mut headers = HashSet::new();
     let mut reachable = HashSet::new();
     let mut state: HashMap<u32, u8> = HashMap::new();
-    fn dfs(
-        func: &ClifFunction,
-        u: u32,
-        state: &mut HashMap<u32, u8>,
-        headers: &mut HashSet<u32>,
-        reachable: &mut HashSet<u32>,
-    ) {
-        state.insert(u, 1);
-        reachable.insert(u);
-        if let Some(&pos) = func.block_by_id.get(&u) {
-            if let Some(t) = &func.blocks[pos].term {
-                for v in terminator_targets(t) {
-                    if !func.block_by_id.contains_key(&v) {
-                        continue;
-                    }
-                    match state.get(&v).copied().unwrap_or(0) {
-                        0 => dfs(func, v, state, headers, reachable),
-                        1 => {
-                            headers.insert(v);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        state.insert(u, 2);
+    if !func.block_by_id.contains_key(&func.entry_block) {
+        return Err(SmtError::Clif(format!(
+            "missing entry block{}",
+            func.entry_block
+        )));
     }
-    dfs(
-        func,
-        func.entry_block,
-        &mut state,
-        &mut headers,
-        &mut reachable,
-    );
+    let entry = func.entry_block;
+    state.insert(entry, 1);
+    reachable.insert(entry);
+    let mut stack: Vec<(u32, Vec<u32>, usize)> = Vec::new();
+    stack.push((entry, block_successors(func, entry)?, 0));
+    let mut work = 0usize;
+    while let Some((u, succ, idx)) = stack.last_mut() {
+        work = work.saturating_add(1);
+        if work > MAX_CFG_ANALYSIS_WORK {
+            return Err(budget_err(format!(
+                "CFG analysis exceeded {MAX_CFG_ANALYSIS_WORK} work units"
+            )));
+        }
+        let u = *u;
+        if *idx < succ.len() {
+            let v = succ[*idx];
+            *idx += 1;
+            match state.get(&v).copied().unwrap_or(0) {
+                0 => {
+                    if reachable.len() >= MAX_CFG_BLOCKS {
+                        return Err(budget_err(format!(
+                            "CFG analysis exceeds {MAX_CFG_BLOCKS} reachable blocks"
+                        )));
+                    }
+                    state.insert(v, 1);
+                    reachable.insert(v);
+                    let next = block_successors(func, v)?;
+                    stack.push((v, next, 0));
+                }
+                1 => {
+                    headers.insert(v);
+                }
+                _ => {}
+            }
+        } else {
+            state.insert(u, 2);
+            stack.pop();
+        }
+    }
     let has_cycle = !headers.is_empty();
-    CfgAnalysis {
+    Ok(CfgAnalysis {
         reachable,
         headers,
         has_cycle,
-    }
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -1964,10 +2111,10 @@ fn merge_bv_pairs(
         .filter(|(c, _)| c != "false")
         .cloned()
         .collect();
-    if active.is_empty() {
+    let Some((_, last)) = active.last() else {
         return Ok(SymVal::new(width, ctx.bv_lit(0, width)));
-    }
-    let mut res = active.last().unwrap().1.clone();
+    };
+    let mut res = last.clone();
     for (c, v) in active[..active.len() - 1].iter().rev() {
         if v.width != width || res.width != width {
             return Err(SmtError::Clif(format!(
@@ -1993,11 +2140,11 @@ fn merge_arr_pairs(ctx: &mut SmtCtx, pairs: &[(String, String)]) -> String {
         .filter(|(c, _)| c != "false")
         .cloned()
         .collect();
-    if active.is_empty() {
+    let Some((_, last)) = active.last() else {
         let zero_arr = "((as const (Array (_ BitVec 64) (_ BitVec 64))) (_ bv0 64))".to_string();
         return ctx.bind_arr(zero_arr);
-    }
-    let mut res = active.last().unwrap().1.clone();
+    };
+    let mut res = last.clone();
     for (c, v) in active[..active.len() - 1].iter().rev() {
         res = ctx.ite_arr(c, v, &res);
     }
@@ -2025,7 +2172,10 @@ fn merge_traces(ctx: &mut SmtCtx, pairs: &[(String, TraceState)]) -> TraceState 
         .map(|(c, t)| (c.clone(), t.ops.clone()))
         .collect();
     let ops = merge_arr_pairs(ctx, &ops_pairs);
-    let nargs = active.last().unwrap().1.args.len();
+    let nargs = active
+        .last()
+        .map(|(_, t)| t.args.len())
+        .unwrap_or(0);
     let mut args = Vec::new();
     for j in 0..nargs {
         let ap: Vec<(String, String)> = active
@@ -2047,45 +2197,58 @@ fn topo_order_with_cutpoints(
     start: u32,
     cutpoints: &HashSet<u32>,
 ) -> Result<Vec<u32>, SmtError> {
+    if !func.block_by_id.contains_key(&start) {
+        return Err(SmtError::Clif(format!("edge to unknown block{start}")));
+    }
+    let filter_succ = |u: u32| -> Result<Vec<u32>, SmtError> {
+        block_successors(func, u).map(|succ| {
+            succ.into_iter()
+                .filter(|v| !cutpoints.contains(v))
+                .collect()
+        })
+    };
     let mut state: HashMap<u32, u8> = HashMap::new();
     let mut order = Vec::new();
-    fn visit(
-        func: &ClifFunction,
-        u: u32,
-        cutpoints: &HashSet<u32>,
-        state: &mut HashMap<u32, u8>,
-        order: &mut Vec<u32>,
-    ) -> Result<(), SmtError> {
-        match state.get(&u).copied().unwrap_or(0) {
-            1 => {
-                return Err(SmtError::Clif(
-                    "cycle remains after cutpoint removal (unsupported nested/complex loop)".into(),
-                ))
-            }
-            2 => return Ok(()),
-            _ => {}
+    let mut stack: Vec<(u32, Vec<u32>, usize)> = Vec::new();
+    state.insert(start, 1);
+    stack.push((start, filter_succ(start)?, 0));
+    let mut work = 0usize;
+    while let Some((u, succ, idx)) = stack.last_mut() {
+        work = work.saturating_add(1);
+        if work > MAX_CFG_ANALYSIS_WORK {
+            return Err(budget_err(format!(
+                "topological sort exceeded {MAX_CFG_ANALYSIS_WORK} work units"
+            )));
         }
-        state.insert(u, 1);
-        let pos = func
-            .block_by_id
-            .get(&u)
-            .ok_or_else(|| SmtError::Clif(format!("edge to unknown block{u}")))?;
-        if let Some(t) = &func.blocks[*pos].term {
-            for v in terminator_targets(t) {
-                if !func.block_by_id.contains_key(&v) {
-                    continue;
+        let u = *u;
+        if *idx < succ.len() {
+            let v = succ[*idx];
+            *idx += 1;
+            match state.get(&v).copied().unwrap_or(0) {
+                1 => {
+                    return Err(SmtError::Clif(
+                        "cycle remains after cutpoint removal (unsupported nested/complex loop)"
+                            .into(),
+                    ))
                 }
-                if cutpoints.contains(&v) {
-                    continue;
+                2 => {}
+                _ => {
+                    if order.len() + stack.len() >= MAX_CFG_BLOCKS {
+                        return Err(budget_err(format!(
+                            "topological sort exceeds {MAX_CFG_BLOCKS} blocks"
+                        )));
+                    }
+                    state.insert(v, 1);
+                    let next = filter_succ(v)?;
+                    stack.push((v, next, 0));
                 }
-                visit(func, v, cutpoints, state, order)?;
             }
+        } else {
+            state.insert(u, 2);
+            order.push(u);
+            stack.pop();
         }
-        state.insert(u, 2);
-        order.push(u);
-        Ok(())
     }
-    visit(func, start, cutpoints, &mut state, &mut order)?;
     order.reverse();
     Ok(order)
 }
@@ -2142,6 +2305,7 @@ fn run_cfg(
     }
 
     for block_id in topo {
+        ctx.ensure_budget()?;
         let pos = *func
             .block_by_id
             .get(&block_id)
@@ -2195,6 +2359,7 @@ fn run_cfg(
             if live == "false" {
                 break;
             }
+            ctx.ensure_budget()?;
             let trap = eval_instr(
                 ctx,
                 func,
@@ -2474,6 +2639,12 @@ fn summarize_terms(
 // ---------------------------------------------------------------------------
 
 fn run_z3_raw(smt2: &str, z3_bin: &str, timeout_ms: u32) -> Result<(String, String), SmtError> {
+    if smt2.len() > MAX_SMT_SCRIPT_BYTES {
+        return Err(budget_err(format!(
+            "SMT script size {} bytes exceeds {MAX_SMT_SCRIPT_BYTES}",
+            smt2.len()
+        )));
+    }
     let timeout_arg = format!("-T:{}", (timeout_ms.div_ceil(1000)).max(1));
     let mut child = Command::new(z3_bin)
         .args(["-in", "-smt2", &timeout_arg])
@@ -2519,6 +2690,7 @@ fn check_script(
     z3_bin: &str,
     timeout_ms: u32,
 ) -> Result<SmtOutcome, SmtError> {
+    ctx.ensure_budget()?;
     let script = ctx.script(assertions);
     let (status, detail) = run_z3_raw(&script, z3_bin, timeout_ms)?;
     Ok(outcome_from_z3(&status, detail))
@@ -2530,6 +2702,7 @@ fn check_raw_sat(
     z3_bin: &str,
     timeout_ms: u32,
 ) -> Result<bool, SmtError> {
+    ctx.ensure_budget()?;
     let script = ctx.script(assertions);
     let (status, _detail) = run_z3_raw(&script, z3_bin, timeout_ms)?;
     Ok(status.starts_with("sat"))
@@ -2779,6 +2952,7 @@ fn eval_block_term_cond(
     let mut mem2 = mem.to_string();
     let mut trace2 = trace.clone();
     for instr in &block.instrs {
+        ctx.ensure_budget()?;
         let _ = eval_instr(
             ctx,
             func,
@@ -3297,7 +3471,12 @@ fn enumerate_bounded_paths(
         trace: TraceState,
         live: String,
         visits: HashMap<u32, usize>,
+        depth: usize,
     }
+    let max_outcomes = path_budget.clamp(1, MAX_BOUNDED_PATHS);
+    let max_steps = path_budget
+        .saturating_mul(8)
+        .clamp(256, MAX_BOUNDED_STEPS);
     let mut out = Vec::new();
     let mut stack = Vec::new();
     let entry_pos = *func
@@ -3321,12 +3500,21 @@ fn enumerate_bounded_paths(
         trace: trace0,
         live: "true".into(),
         visits: HashMap::new(),
+        depth: 0,
     });
     let mut steps = 0usize;
     while let Some(mut frame) = stack.pop() {
-        steps += 1;
-        if steps > path_budget * 20 {
-            return Err(SmtError::Clif("bounded unroll path budget exceeded".into()));
+        ctx.ensure_budget()?;
+        steps = steps.saturating_add(1);
+        if steps > max_steps {
+            return Err(budget_err(format!(
+                "bounded unroll step budget {max_steps} exceeded"
+            )));
+        }
+        if frame.depth > MAX_BOUNDED_DEPTH {
+            return Err(budget_err(format!(
+                "bounded unroll depth budget {MAX_BOUNDED_DEPTH} exceeded"
+            )));
         }
         let pos = *func
             .block_by_id
@@ -3346,6 +3534,7 @@ fn enumerate_bounded_paths(
             if frame.live == "false" {
                 break;
             }
+            ctx.ensure_budget()?;
             match eval_instr(
                 ctx,
                 func,
@@ -3358,6 +3547,11 @@ fn enumerate_bounded_paths(
                 Ok(Some(tc)) if tc != "false" => {
                     let trap_cond = ctx.and_bool(&frame.live, &tc);
                     if trap_cond != "false" {
+                        if forked_traps.len() >= max_outcomes {
+                            return Err(budget_err(format!(
+                                "bounded unroll trap outcome budget {max_outcomes} exceeded"
+                            )));
+                        }
                         forked_traps.push(BoundedOutcome {
                             cond: trap_cond,
                             trapped: true,
@@ -3383,8 +3577,10 @@ fn enumerate_bounded_paths(
         if frame.live == "false" {
             continue;
         }
-        if out.len() > path_budget {
-            return Err(SmtError::Clif("bounded unroll outcome budget exceeded".into()));
+        if out.len() > max_outcomes {
+            return Err(budget_err(format!(
+                "bounded unroll outcome budget {max_outcomes} exceeded"
+            )));
         }
         let term = block
             .term
@@ -3398,6 +3594,11 @@ fn enumerate_bounded_paths(
                     .block_by_id
                     .get(&target.block)
                     .ok_or_else(|| SmtError::Clif("bounded unroll: bad target".into()))?;
+                if stack.len() >= MAX_BOUNDED_STACK {
+                    return Err(budget_err(format!(
+                        "bounded unroll stack budget {MAX_BOUNDED_STACK} exceeded"
+                    )));
+                }
                 let mut env2 = frame.env.clone();
                 for (i, (pname, _ty)) in func.blocks[tpos].params.iter().enumerate() {
                     env2.insert(pname.clone(), params[i].clone());
@@ -3409,6 +3610,7 @@ fn enumerate_bounded_paths(
                     trace: frame.trace,
                     live: frame.live,
                     visits: frame.visits,
+                    depth: frame.depth.saturating_add(1),
                 });
             }
             ClifTerm::Brif {
@@ -3424,6 +3626,11 @@ fn enumerate_bounded_paths(
                 for (target, cond_t) in [(then_t, then_cond), (else_t, else_cond)] {
                     if cond_t == "false" {
                         continue;
+                    }
+                    if stack.len() >= MAX_BOUNDED_STACK {
+                        return Err(budget_err(format!(
+                            "bounded unroll stack budget {MAX_BOUNDED_STACK} exceeded"
+                        )));
                     }
                     let params =
                         eval_target_args(ctx, func, &frame.env, &func.aliases, target)?;
@@ -3442,6 +3649,7 @@ fn enumerate_bounded_paths(
                         trace: frame.trace.clone(),
                         live: cond_t,
                         visits: frame.visits.clone(),
+                        depth: frame.depth.saturating_add(1),
                     });
                 }
             }
@@ -3461,6 +3669,11 @@ fn enumerate_bounded_paths(
                     }
                     ret.push(v);
                 }
+                if out.len() >= max_outcomes {
+                    return Err(budget_err(format!(
+                        "bounded unroll outcome budget {max_outcomes} exceeded"
+                    )));
+                }
                 out.push(BoundedOutcome {
                     cond: frame.live,
                     trapped: false,
@@ -3470,6 +3683,11 @@ fn enumerate_bounded_paths(
                 });
             }
             ClifTerm::Trap { .. } => {
+                if out.len() >= max_outcomes {
+                    return Err(budget_err(format!(
+                        "bounded unroll outcome budget {max_outcomes} exceeded"
+                    )));
+                }
                 out.push(BoundedOutcome {
                     cond: frame.live,
                     trapped: true,
@@ -3494,13 +3712,29 @@ fn enumerate_bounded_paths(
                 )?;
                 let mut ret = Vec::new();
                 for (i, rv) in results.into_iter().enumerate() {
-                    let expected = func.returns.get(i).map(|t| t.width).unwrap_or(rv.width);
+                    let expected = func
+                        .returns
+                        .get(i)
+                        .map(|t| t.width)
+                        .ok_or_else(|| {
+                            SmtError::Clif("bounded unroll: return_call arity mismatch".into())
+                        })?;
                     if rv.width != expected {
                         return Err(SmtError::Clif(
                             "bounded unroll: return_call width mismatch".into(),
                         ));
                     }
                     ret.push(rv);
+                }
+                if ret.len() != func.returns.len() {
+                    return Err(SmtError::Clif(
+                        "bounded unroll: return_call arity mismatch".into(),
+                    ));
+                }
+                if out.len() >= max_outcomes {
+                    return Err(budget_err(format!(
+                        "bounded unroll outcome budget {max_outcomes} exceeded"
+                    )));
                 }
                 out.push(BoundedOutcome {
                     cond: frame.live,
@@ -3528,8 +3762,8 @@ fn bounded_disproof(
     let mut ctx = SmtCtx::new(meta);
     let (args, mem0, trace0) = declare_shared_inputs(&mut ctx, orig);
     let guard_term = build_guards_terms(&mut ctx, orig, &args, guards)?;
-    let orig_an = analyze_cfg(orig);
-    let cand_an = analyze_cfg(cand);
+    let orig_an = analyze_cfg(orig)?;
+    let cand_an = analyze_cfg(cand)?;
     let orig_params = entry_block_seed(&mut ctx, orig, &args)?;
     let cand_params = entry_block_seed(&mut ctx, cand, &args)?;
     let opaths = match enumerate_bounded_paths(
@@ -3540,7 +3774,7 @@ fn bounded_disproof(
         trace0.clone(),
         &orig_an.headers,
         max_iters,
-        4000,
+        MAX_BOUNDED_PATHS,
     ) {
         Ok(v) => v,
         Err(_) => return Ok(None),
@@ -3553,12 +3787,13 @@ fn bounded_disproof(
         trace0,
         &cand_an.headers,
         max_iters,
-        4000,
+        MAX_BOUNDED_PATHS,
     ) {
         Ok(v) => v,
         Err(_) => return Ok(None),
     };
     let mut violations = Vec::new();
+    let mut pair_count = 0usize;
     for op in &opaths {
         if op.cond == "false" {
             continue;
@@ -3567,6 +3802,11 @@ fn bounded_disproof(
             if cp.cond == "false" {
                 continue;
             }
+            pair_count = pair_count.saturating_add(1);
+            if pair_count > MAX_BOUNDED_PAIRS {
+                return Ok(None);
+            }
+            ctx.ensure_budget()?;
             let overlap = ctx.and_bool(&op.cond, &cp.cond);
             if overlap == "false" {
                 continue;
@@ -3617,6 +3857,7 @@ fn bounded_disproof(
         asserts.push(guard_term);
     }
     asserts.push(violation);
+    ctx.ensure_budget()?;
     let script = ctx.script(&asserts);
     let (status, detail) = run_z3_raw(&script, z3_bin, timeout_ms)?;
     if status.starts_with("sat") {
@@ -3662,8 +3903,8 @@ fn verify_loops(
     z3_bin: &str,
     timeout_ms: u32,
 ) -> Result<SmtOutcome, SmtError> {
-    let orig_an = analyze_cfg(orig);
-    let cand_an = analyze_cfg(cand);
+    let orig_an = analyze_cfg(orig)?;
+    let cand_an = analyze_cfg(cand)?;
 
     // --- 1. Pre-entry execution up to loop headers -------------------------
     let mut entry_ctx = SmtCtx::new(meta);
@@ -4220,12 +4461,28 @@ pub fn verify_clif_equiv(
     timeout_ms: u32,
     param_guards: &[ClifParamGuard],
 ) -> Result<SmtOutcome, SmtError> {
+    match verify_clif_equiv_inner(orig_clif, cand_clif, z3_bin, timeout_ms, param_guards) {
+        Ok(outcome) => Ok(outcome),
+        Err(err) if is_budget_err(&err) => Ok(SmtOutcome::Unknown {
+            detail: err.to_string(),
+        }),
+        Err(err) => Err(err),
+    }
+}
+
+fn verify_clif_equiv_inner(
+    orig_clif: &str,
+    cand_clif: &str,
+    z3_bin: &str,
+    timeout_ms: u32,
+    param_guards: &[ClifParamGuard],
+) -> Result<SmtOutcome, SmtError> {
     let orig = parse_clif_function(orig_clif).map_err(SmtError::Clif)?;
     let cand = parse_clif_function(cand_clif).map_err(SmtError::Clif)?;
     validate_signatures(&orig, &cand)?;
     let meta = collect_call_meta(&orig, &cand);
-    let orig_an = analyze_cfg(&orig);
-    let cand_an = analyze_cfg(&cand);
+    let orig_an = analyze_cfg(&orig)?;
+    let cand_an = analyze_cfg(&cand)?;
     if !orig_an.has_cycle && !cand_an.has_cycle {
         verify_acyclic(&orig, &cand, &meta, param_guards, z3_bin, timeout_ms)
     } else {

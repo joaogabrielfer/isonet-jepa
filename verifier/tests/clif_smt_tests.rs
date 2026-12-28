@@ -479,3 +479,142 @@ block11:
     let wrong_params = orig.replacen("(i64, i64)", "(i64, i64, i64)", 1);
     assert!(verify_clif_equiv(orig, &wrong_params, &z3_bin(), 1000, &[]).is_err());
 }
+
+#[test]
+fn test6_inflate_fast_go_multi_loop_crash_regression() {
+    // Real Milo `inflate_fast` (`fn_id=139`, `name=go`, 367 insts) multi-loop CFG
+    // that previously triggered exponential bounded-path enumeration/OOM and killed
+    // the persistent RPC process. Must return cleanly (budgeted Unknown is fine)
+    // and must NEVER falsely claim the check-dropping candidate is equivalent.
+    let orig = include_str!("fixtures/inflate_fast_go_orig.clif");
+    let cand = include_str!("fixtures/inflate_fast_go_cand.clif");
+    let parsed_orig = parse_clif_function(orig).expect("parse inflate_fast orig");
+    let parsed_cand = parse_clif_function(cand).expect("parse inflate_fast cand");
+    assert_eq!(parsed_orig.blocks.len(), 74);
+    assert_eq!(parsed_cand.blocks.len(), 74);
+
+    let outcome = verify_clif_equiv(orig, cand, &z3_bin(), 500, &[])
+        .expect("multi-loop crash reproducer must return cleanly");
+    assert!(
+        !matches!(outcome, SmtOutcome::ProvenEquivalent),
+        "dropping CFG checks must not be proven equivalent: {outcome:?}"
+    );
+}
+
+#[test]
+fn test7_range_proven_overflow_check_elimination() {
+    let bounded_orig = r#"
+function u0:0(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 256
+    v2 = icmp slt v0, v1
+    brif v2, block1, block2
+block1:
+    v3 = iconst.i64 1
+    v4, v5 = sadd_overflow.i64 v0, v3
+    brif v5, block3, block4
+block2:
+    v6 = iconst.i64 0
+    return v6
+block3:
+    trap user0
+block4:
+    return v4
+}
+"#;
+    let bounded_cand = r#"
+function u0:0(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 256
+    v2 = icmp slt v0, v1
+    brif v2, block1, block2
+block1:
+    v3 = iconst.i64 1
+    v4 = iadd.i64 v0, v3
+    jump block4
+block2:
+    v6 = iconst.i64 0
+    return v6
+block4:
+    return v4
+}
+"#;
+    assert!(
+        proven(bounded_orig, bounded_cand, &[]),
+        "overflow check inside v < 256 range must be eliminable (unsat)"
+    );
+
+    // Same rewrite on an unbounded value: v = i64::MAX traps in orig but wraps in cand.
+    let unbounded_orig = r#"
+function u0:0(i64) -> i64 tail {
+block0(v0: i64):
+    v3 = iconst.i64 1
+    v4, v5 = sadd_overflow.i64 v0, v3
+    brif v5, block2, block1
+block1:
+    return v4
+block2:
+    trap user0
+}
+"#;
+    let unbounded_cand = r#"
+function u0:0(i64) -> i64 tail {
+block0(v0: i64):
+    v3 = iconst.i64 1
+    v4 = iadd.i64 v0, v3
+    return v4
+}
+"#;
+    assert!(
+        disproven(unbounded_orig, unbounded_cand, &[]),
+        "removing overflow check on unbounded value must be disproven (sat)"
+    );
+}
+
+#[test]
+fn test8_cross_block_tag_fact_propagation() {
+    let tag1_orig = r#"
+function u0:0(i64) -> i64 tail {
+block0(v_val: i64):
+    v_tag = iconst.i64 1
+    jump block1(v_tag, v_val)
+block1(v_t: i64, v_x: i64):
+    v_t32 = ireduce.i32 v_t
+    v_one = iconst.i32 1
+    v_ok = icmp eq v_t32, v_one
+    brif v_ok, block2, block3
+block2:
+    return v_x
+block3:
+    v_err = iconst.i64 -1
+    return v_err
+}
+"#;
+    // block0 passes constant tag 1 into block1; folding the tag check to `jump block2`
+    // is range/tag-proven safe.
+    let tag1_cand = r#"
+function u0:0(i64) -> i64 tail {
+block0(v_val: i64):
+    v_tag = iconst.i64 1
+    jump block1(v_tag, v_val)
+block1(v_t: i64, v_x: i64):
+    jump block2
+block2:
+    return v_x
+block3:
+    v_err = iconst.i64 -1
+    return v_err
+}
+"#;
+    assert!(
+        proven(tag1_orig, tag1_cand, &[]),
+        "fold tag check when predecessor passes iconst 1 must be proven (unsat)"
+    );
+
+    // Same candidate folding, but predecessor now passes constant tag 2: folding is unsound.
+    let tag2_orig = tag1_orig.replace("v_tag = iconst.i64 1", "v_tag = iconst.i64 2");
+    assert!(
+        disproven(&tag2_orig, tag1_cand, &[]),
+        "folding tag check when predecessor passes iconst 2 must be disproven (sat)"
+    );
+}

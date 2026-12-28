@@ -667,7 +667,21 @@ fn main() -> io::Result<()> {
             continue;
         }
         let resp = match parse_request_line(trimmed) {
-            Ok(req) => handle_request(req),
+            Ok(req) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                handle_request(req)
+            })) {
+                Ok(resp) => resp,
+                Err(payload) => {
+                    let panic_msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                        (*s).to_string()
+                    } else if let Some(s) = payload.downcast_ref::<String>() {
+                        s.clone()
+                    } else {
+                        "unknown panic payload".to_string()
+                    };
+                    legacy_error(format!("internal panic while handling request: {panic_msg}"))
+                }
+            },
             Err(e) => legacy_error(format!("invalid JSON request: {e}")),
         };
         serde_json::to_writer(&mut out, &resp)?;
