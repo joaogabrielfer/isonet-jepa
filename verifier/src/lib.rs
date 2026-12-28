@@ -1,5 +1,7 @@
 pub mod baseline;
+pub mod clif_certs;
 pub mod clif_cost;
+pub mod clif_opt;
 pub mod clif_smt;
 pub mod fuzz;
 pub mod smt;

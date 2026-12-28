@@ -3,6 +3,11 @@ use data_gen::egraph::RuleSet;
 use data_gen::traces::{canonical_probes, run_execution_profile};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufWriter, Write};
+use std::path::PathBuf;
+use verifier::clif_certs::{
+    sample_witness, verify_rewrite_certificate, CertificateRegistry,
+};
+use verifier::clif_opt::{rewrite_clif_jsonl, ClifOptConfig};
 use verifier::clif_smt::verify_clif_region;
 use verifier::{
     check_equiv_z3_with_bounds, compile_clif_cost, egg_extract_candidates, egg_superoptimize,
@@ -724,7 +729,249 @@ fn handle_request(req: Request) -> WireResponse {
     }
 }
 
+fn print_cli_usage() {
+    eprintln!("verifier clif-opt --in <in.jsonl> --out <out.jsonl> [--verify-certs] [--stats-out <stats.json>] [--threads N] [--cert-cache <path>]");
+    eprintln!("verifier prove-certs [--out <certs.json>] [--force]");
+    eprintln!("verifier [--rpc]  (legacy JSONL RPC mode on stdin/stdout)");
+}
+
+fn take_arg_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
+    *i += 1;
+    args.get(*i)
+        .cloned()
+        .ok_or_else(|| format!("missing value for {flag}"))
+}
+
+fn run_clif_opt_cli(args: &[String]) -> Result<(), String> {
+    let mut in_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut stats_path: Option<PathBuf> = None;
+    let mut cert_cache: Option<PathBuf> = None;
+    let mut verify_certs = false;
+    let mut threads: Option<usize> = None;
+    let mut config = ClifOptConfig::default();
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--in" => in_path = Some(PathBuf::from(take_arg_value(args, &mut i, "--in")?)),
+            "--out" => out_path = Some(PathBuf::from(take_arg_value(args, &mut i, "--out")?)),
+            "--stats-out" => {
+                stats_path = Some(PathBuf::from(take_arg_value(args, &mut i, "--stats-out")?))
+            }
+            "--cert-cache" => {
+                cert_cache = Some(PathBuf::from(take_arg_value(args, &mut i, "--cert-cache")?))
+            }
+            "--threads" => {
+                let v = take_arg_value(args, &mut i, "--threads")?;
+                threads = Some(
+                    v.parse::<usize>()
+                        .map_err(|_| format!("invalid --threads value: {v}"))?,
+                );
+            }
+            "--verify-certs" => verify_certs = true,
+            "--help" | "-h" => {
+                print_cli_usage();
+                return Ok(());
+            }
+            other => {
+                if let Some(v) = other.strip_prefix("--in=") {
+                    in_path = Some(PathBuf::from(v));
+                } else if let Some(v) = other.strip_prefix("--out=") {
+                    out_path = Some(PathBuf::from(v));
+                } else if let Some(v) = other.strip_prefix("--stats-out=") {
+                    stats_path = Some(PathBuf::from(v));
+                } else if let Some(v) = other.strip_prefix("--cert-cache=") {
+                    cert_cache = Some(PathBuf::from(v));
+                } else if let Some(v) = other.strip_prefix("--threads=") {
+                    threads = Some(
+                        v.parse::<usize>()
+                            .map_err(|_| format!("invalid --threads value: {v}"))?,
+                    );
+                } else if let Some(v) = other.strip_prefix("--pass-config=") {
+                    // Optional JSON pass-mask override (bare or enable_* keys).
+                    let val: serde_json::Value = serde_json::from_str(v)
+                        .map_err(|e| format!("invalid --pass-config JSON: {e}"))?;
+                    if let Some(obj) = val.as_object() {
+                        for (k, v) in obj {
+                            let on = v.as_bool().unwrap_or(false);
+                            match k.as_str() {
+                                "select" | "enable_select" => config.select = on,
+                                "tag_prop" | "enable_tag_propagation" => config.tag_prop = on,
+                                "loop_hoist" | "enable_loop_hoist" => config.loop_hoist = on,
+                                "pow2" | "enable_pow2" => config.pow2 = on,
+                                "load_cse" | "enable_load_cse" => config.load_cse = on,
+                                "xblock_load_cse" | "enable_xblock_load_cse" => {
+                                    config.xblock_load_cse = on
+                                }
+                                "licm" | "enable_licm" => config.licm = on,
+                                "ovf_elim" | "enable_overflow_elim" => config.ovf_elim = on,
+                                "dead_prune" | "enable_dead_prune" => config.dead_prune = on,
+                                "signed_pow2" | "enable_signed_pow2" => config.signed_pow2 = on,
+                                "superblock" | "enable_superblock" => config.superblock = on,
+                                "peephole" | "enable_peephole" => config.peephole = on,
+                                "tnum" | "enable_tnum" => config.tnum = on,
+                                "sbbv" | "enable_sbbv" => config.sbbv = on,
+                                "max_passes" => {
+                                    if let Some(n) = v.as_u64() {
+                                        config.max_passes = n as usize;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                } else {
+                    return Err(format!("unknown clif-opt argument: {other}"));
+                }
+            }
+        }
+        i += 1;
+    }
+    let in_path = in_path.ok_or_else(|| "clif-opt requires --in <in.jsonl>".to_string())?;
+    let out_path = out_path.ok_or_else(|| "clif-opt requires --out <out.jsonl>".to_string())?;
+    let registry = if verify_certs {
+        let cache = cert_cache.unwrap_or_else(|| {
+            let env_cache = std::env::var("CLIF_CERT_CACHE").ok();
+            match env_cache {
+                Some(p) if !p.is_empty() => PathBuf::from(p),
+                _ => PathBuf::from("/tmp/opencode/clif_rule_certs_cache.json"),
+            }
+        });
+        Some(CertificateRegistry::build_or_load(&cache)?)
+    } else {
+        None
+    };
+    let stats = rewrite_clif_jsonl(
+        &in_path,
+        &out_path,
+        &config,
+        threads,
+        registry.as_ref(),
+    )?;
+    if let Some(sp) = stats_path {
+        if let Some(parent) = sp.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("mkdir stats dir: {e}"))?;
+            }
+        }
+        let json = serde_json::to_string_pretty(&stats)
+            .map_err(|e| format!("encode stats: {e}"))?;
+        std::fs::write(&sp, json).map_err(|e| format!("write stats: {e}"))?;
+    }
+    println!(
+        "[clif-opt] records={} rewritten={} elapsed={:.3}s branches_removed={} loads_removed={} signed_pow2={} superblock_merges={} trampolines={} dead_insts={}",
+        stats.records,
+        stats.functions_rewritten,
+        stats.elapsed_ms / 1000.0,
+        stats.branches_removed,
+        stats.loads_removed,
+        stats.signed_pow2_div_rem,
+        stats.superblock_merges,
+        stats.trampolines_threaded,
+        stats.dead_instructions_removed,
+    );
+    if registry.is_some() {
+        println!(
+            "[clif-opt] certificate kernel verified {}/{} witnesses",
+            stats.cert_witnesses_verified, stats.cert_witnesses_total
+        );
+    }
+    Ok(())
+}
+
+fn run_prove_certs_cli(args: &[String]) -> Result<(), String> {
+    let mut out_path: Option<PathBuf> = None;
+    let mut force = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--out" => out_path = Some(PathBuf::from(take_arg_value(args, &mut i, "--out")?)),
+            "--force" => force = true,
+            "--help" | "-h" => {
+                print_cli_usage();
+                return Ok(());
+            }
+            other => {
+                if let Some(v) = other.strip_prefix("--out=") {
+                    out_path = Some(PathBuf::from(v));
+                } else {
+                    return Err(format!("unknown prove-certs argument: {other}"));
+                }
+            }
+        }
+        i += 1;
+    }
+    let out_path = out_path.unwrap_or_else(|| PathBuf::from("clif_rule_certs.json"));
+    let registry = if force || !out_path.exists() {
+        let reg = CertificateRegistry::prove_all()?;
+        reg.save_cache(&out_path)?;
+        reg
+    } else {
+        CertificateRegistry::build_or_load(&out_path)?
+    };
+    let mut templates: Vec<_> = registry.entries.keys().copied().collect();
+    templates.sort();
+    let mut max_kernel_us = 0.0f64;
+    let mut total_proof_ms = 0.0f64;
+    for t in &templates {
+        let cert = &registry.entries[t];
+        total_proof_ms += cert.prove_ms;
+        let w = sample_witness(*t);
+        if !verify_rewrite_certificate(&registry, &w) {
+            return Err(format!("kernel check failed on sample witness for {t}"));
+        }
+        let iters = 256u32;
+        let t0 = std::time::Instant::now();
+        let mut all_ok = true;
+        for _ in 0..iters {
+            all_ok &= verify_rewrite_certificate(&registry, &w);
+        }
+        let elapsed_us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        if !all_ok {
+            return Err(format!("kernel check flaky on sample witness for {t}"));
+        }
+        max_kernel_us = max_kernel_us.max(elapsed_us);
+        println!(
+            "[cert] {:<26} status={:?} proof={:.3}ms kernel={:.3}us sha={}",
+            t,
+            cert.status,
+            cert.prove_ms,
+            elapsed_us,
+            &cert.smt_sha256[..16]
+        );
+    }
+    println!(
+        "[prove-certs] {} templates proven unsat; total_cpu_prove_ms={:.1} max_kernel={:.3}us -> {}",
+        templates.len(),
+        total_proof_ms,
+        max_kernel_us,
+        out_path.display()
+    );
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(cmd) = args.first().map(|s| s.as_str()) {
+        match cmd {
+            "clif-opt" => {
+                if let Err(e) = run_clif_opt_cli(&args[1..]) {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            "prove-certs" => {
+                if let Err(e) = run_prove_certs_cli(&args[1..]) {
+                    eprintln!("error: {e}");
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
