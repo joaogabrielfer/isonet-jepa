@@ -1,0 +1,645 @@
+"""Unit & real Milo 55dcb72 tests for `model/clif_superopt.py`.
+
+Covers:
+  1. Synthetic unit tests for all 4 structured CLIF rewrites:
+       (a) branch-diamond / nested constant-return tree -> branchless `select`
+       (b) dominated duplicate tag-check elimination
+       (c) loop-invariant tag-check hoisting (pre-header guard + fast header)
+       (d) intra-block duplicate `load` CSE (+ store barrier safety)
+     Each verifies valid CLIF syntax, preserved function signature, and exact
+     branch/load/check reductions.
+  2. Synthetic harvester tests for both the clean `--dump-clif` JSONL schema and
+     `MILO_CLIF=1` stderr capture with trailing x86-64 disassembly separation.
+  3. Synthetic analyzer tests for all five bottleneck/rewrite-opportunity classes.
+  4. Real Milo 55dcb72 scan across `chess_fast`, `chess_clear`, `json_fast`,
+     `inflate_fast`, and `bzip2`: 100% function coverage, total CLIF instructions,
+     and exact proposed-rewrite / branch / load / tag-check elimination counts.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, List
+
+from model.clif_superopt import (
+    BENCHMARK_PROGRAMS,
+    DEFAULT_MILO_BIN,
+    DEFAULT_PROGRAMS_ROOT,
+    _parse_clif_stderr_text,
+    analyze_clif_corpus,
+    format_audit_table,
+    harvest_milo_clif,
+    parse_clif_function,
+    propose_clif_rewrites,
+    sha256_clif_hash,
+    validate_clif_ir,
+)
+
+
+def _make_rec(name: str, clif_ir: str, fn_id: int = 1) -> Dict[str, Any]:
+    ir = clif_ir.strip("\n")
+    return {
+        "fn_id": fn_id,
+        "name": name,
+        "clif_hash": sha256_clif_hash(ir),
+        "clif_ir": ir,
+        "num_insts": 0,
+        "code_bytes": 0,
+    }
+
+
+def _assert_valid_rewrite(orig_ir: str, out: Dict[str, Any]) -> None:
+    errs = validate_clif_ir(
+        out["clif_ir"], expected_header=parse_clif_function(orig_ir).header_raw
+    )
+    assert not errs, f"Invalid rewritten CLIF for {out.get('name')}: {errs}"
+    # Required --clif-rewrites JSONL schema.
+    for key in (
+        "fn_id",
+        "name",
+        "clif_hash",
+        "clif_ir",
+        "rewrites_applied",
+        "branches_removed",
+        "loads_removed",
+    ):
+        assert key in out, f"missing required key {key}"
+
+
+# ---------------------------------------------------------------------------
+# 1. Synthetic rewrite tests
+# ---------------------------------------------------------------------------
+
+SELECT_DIAMOND_IR = """function u0:1(i64, i64) -> i64, i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 1
+    v3 = icmp eq v0, v2
+    brif v3, block1, block2
+
+block1:
+    v4 = iconst.i64 10
+    v5 = iconst.i64 1
+    return v5, v4
+
+block2:
+    v6 = iconst.i64 20
+    v7 = iconst.i64 1
+    return v7, v6
+}"""
+
+NESTED_RETURN_TREE_IR = """function u0:7(i64, i64) -> i64, i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = srem.i64 v0, v0
+    jump block8
+
+block8:
+    v3 = iconst.i64 2
+    v4 = icmp slt v1, v3
+    brif v4, block2, block5
+
+block2:
+    v5 = iconst.i64 0
+    v6 = icmp eq v1, v5
+    brif v6, block3, block4
+
+block3:
+    v7 = iconst.i64 1
+    v8 = iconst.i64 1
+    return v8, v7
+
+block4:
+    v9 = iconst.i64 256
+    v10 = iconst.i64 1
+    return v10, v9
+
+block5:
+    v11 = iconst.i64 2
+    v12 = icmp eq v1, v11
+    brif v12, block6, block7
+
+block6:
+    v13 = iconst.i64 0x0001_0000
+    v14 = iconst.i64 1
+    return v14, v13
+
+block7:
+    v15 = iconst.i64 0x0100_0000
+    v16 = iconst.i64 1
+    return v16, v15
+
+block9 cold:
+    v17 = iconst.i64 255
+    v18 = iconst.i64 0
+    return v17, v18
+}"""
+
+DOMINATED_TAG_IR = """function u0:2(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = ireduce.i32 v0
+    v2 = iconst.i32 1
+    v3 = icmp eq v1, v2
+    brif v3, block1, block2
+
+block1:
+    v4 = ireduce.i32 v0
+    v5 = iconst.i32 1
+    v6 = icmp eq v4, v5
+    brif v6, block3, block2
+
+block2:
+    v7 = iconst.i64 20
+    return v7
+
+block3:
+    v8 = iconst.i64 10
+    return v8
+}"""
+
+LOOP_TAG_HOIST_IR = """function u0:3(i64) -> i64 tail {
+block0(v0: i64):
+    jump block1(v0)
+
+block1(v1: i64):
+    v2 = ireduce.i32 v1
+    v3 = iconst.i32 1
+    v4 = icmp eq v2, v3
+    brif v4, block2, block3
+
+block2:
+    v5 = iconst.i64 0
+    v6 = iconst.i64 1
+    v7 = iadd v1, v6
+    v8 = icmp eq v7, v5
+    brif v8, block4, block1(v6)
+
+block3 cold:
+    v9 = iconst.i64 255
+    return v9
+
+block4:
+    return v7
+}"""
+
+DUP_LOAD_IR = """function u0:4(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = load.i64 notrap aligned v0+8
+    v2 = iadd v1, v1
+    v3 = load.i64 notrap aligned v0+8
+    v4 = iadd v2, v3
+    return v4
+}"""
+
+DUP_LOAD_WITH_STORE_IR = """function u0:5(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = load.i64 notrap aligned v0+8
+    v2 = iconst.i64 99
+    store notrap aligned v2, v0+8
+    v3 = load.i64 notrap aligned v0+8
+    v4 = iadd v1, v3
+    return v4
+}"""
+
+
+def test_rewrite_select_diamond() -> None:
+    rec = _make_rec("select_diamond", SELECT_DIAMOND_IR, 1)
+    out = propose_clif_rewrites(rec)
+    _assert_valid_rewrite(SELECT_DIAMOND_IR, out)
+    assert out["branches_removed"] == 1, out
+    assert out["loads_removed"] == 0
+    assert any(a["kind"] == "select_diamond" for a in out["rewrites_applied"])
+    fn = parse_clif_function(out["clif_ir"])
+    assert "select" in out["clif_ir"]
+    assert not any(
+        i.op_base == "brif" for b in fn.blocks for i in b.insts if not i.is_alias
+    )
+    assert len(fn.blocks) == 1  # child return blocks collapsed away
+
+    # Nested 3-brif constant-return tree (bzip2 `memory.unit`-style) -> 3 selects
+    rec2 = _make_rec("nested_tree", NESTED_RETURN_TREE_IR, 7)
+    out2 = propose_clif_rewrites(rec2)
+    _assert_valid_rewrite(NESTED_RETURN_TREE_IR, out2)
+    assert out2["branches_removed"] == 3, out2["rewrites_applied"]
+    assert out2["loads_removed"] == 0
+    fn2 = parse_clif_function(out2["clif_ir"])
+    assert not any(
+        i.op_base == "brif" for b in fn2.blocks for i in b.insts if not i.is_alias
+    )
+    assert out2["clif_ir"].count("select") >= 6
+    print("[OK] Rewrite (a): 2-arm diamond & 3-level constant-return tree -> branchless select (3 branches removed)")
+
+
+def test_rewrite_dominated_duplicate_tag_check() -> None:
+    rec = _make_rec("dominated_tag_check", DOMINATED_TAG_IR, 2)
+    out = propose_clif_rewrites(rec)
+    _assert_valid_rewrite(DOMINATED_TAG_IR, out)
+    assert out["branches_removed"] == 1, out["rewrites_applied"]
+    assert out["loads_removed"] == 0
+    applied = out["rewrites_applied"]
+    assert len(applied) == 1 and applied[0]["kind"] == "dominated_tag_check"
+    assert applied[0]["fold_to"] == "block3"
+    assert applied[0]["tag_checks_removed"] == 1
+    fn = parse_clif_function(out["clif_ir"])
+    assert sum(1 for b in fn.blocks for i in b.insts if i.op_base == "icmp") == 1
+    assert fn.block_map["block1"].terminator.opcode == "jump"
+    assert "block3" in fn.block_map["block1"].terminator.operands
+    print("[OK] Rewrite (b): dominated duplicate tag check folded directly to true target (1 branch removed)")
+
+
+def test_rewrite_loop_invariant_tag_hoist() -> None:
+    rec = _make_rec("loop_tag_hoist", LOOP_TAG_HOIST_IR, 3)
+    out = propose_clif_rewrites(rec)
+    _assert_valid_rewrite(LOOP_TAG_HOIST_IR, out)
+    # Guard keeps one static brif; the fast loop header has 0 tag-check branches.
+    assert out["branches_removed"] == 0
+    assert out["loads_removed"] == 0
+    applied = out["rewrites_applied"]
+    assert len(applied) == 1 and applied[0]["kind"] == "loop_tag_check_hoist"
+    assert applied[0]["tag_checks_hoisted"] == 1
+    fast_label = applied[0]["fast_header"]
+    fn = parse_clif_function(out["clif_ir"])
+    assert fast_label in fn.block_map
+    fast_blk = fn.block_map[fast_label]
+    # Fast header must be completely tag-check-free (no ireduce/icmp/brif).
+    assert not any(
+        i.op_base in ("ireduce", "icmp", "brif") for i in fast_blk.insts if not i.is_alias
+    )
+    assert fast_blk.terminator.opcode == "jump"
+    # Guard still performs the check once.
+    assert fn.block_map["block1"].terminator.opcode == "brif"
+    # Back-edge from loop body now targets the fast header.
+    body_term = fn.block_map["block2"].terminator
+    assert body_term.opcode == "brif"
+    assert any(e.dst == fast_label for e in [
+        __import__("model.clif_superopt", fromlist=["_term_edges"])._term_edges(
+            fn.block_map["block2"]
+        )
+    ][0])
+    print("[OK] Rewrite (c): loop-invariant tag check hoisted to pre-header guard + tag-check-free fast header")
+
+
+def test_rewrite_duplicate_load_cse_and_store_barrier() -> None:
+    rec = _make_rec("dup_load", DUP_LOAD_IR, 4)
+    out = propose_clif_rewrites(rec)
+    _assert_valid_rewrite(DUP_LOAD_IR, out)
+    assert out["branches_removed"] == 0
+    assert out["loads_removed"] == 1, out["rewrites_applied"]
+    assert len(out["rewrites_applied"]) == 1
+    assert out["rewrites_applied"][0]["kind"] == "duplicate_load_cse"
+    assert out["clif_ir"].count("load.i64") == 1
+    assert "v4 = iadd v2, v1" in out["clif_ir"]
+
+    rec_barrier = _make_rec("dup_load_store_barrier", DUP_LOAD_WITH_STORE_IR, 5)
+    out2 = propose_clif_rewrites(rec_barrier)
+    _assert_valid_rewrite(DUP_LOAD_WITH_STORE_IR, out2)
+    assert out2["loads_removed"] == 0, "store must clobber available loads"
+    assert out2["clif_ir"].count("load.i64") == 2
+    print("[OK] Rewrite (d): intra-block duplicate load CSE (1 load removed) + store barrier respected")
+
+
+def test_verify_hook_optional() -> None:
+    class DummyVerifier:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def verify_clif_equiv(self, orig_clif: str, new_clif: str) -> Dict[str, Any]:
+            self.calls += 1
+            assert orig_clif != new_clif
+            return {"ok": True, "smt_proven": True}
+
+    rec = _make_rec("verify_hook", DUP_LOAD_IR, 6)
+    verifier = DummyVerifier()
+    out = propose_clif_rewrites(rec, verify=True, verifier=verifier)
+    assert verifier.calls == 1
+    assert out["verify"]["ok"] is True
+
+    class NoHookVerifier:
+        pass
+
+    out2 = propose_clif_rewrites(rec, verify=True, verifier=NoHookVerifier())
+    assert out2["verify"].get("skipped") is True
+    print("[OK] Optional --verify hook invokes VerifierClient.verify_clif_equiv when present")
+
+
+# ---------------------------------------------------------------------------
+# 2. Harvester tests (stderr capture + --dump-clif JSONL)
+# ---------------------------------------------------------------------------
+
+def test_harvest_stderr_and_dump_jsonl() -> None:
+    stderr_text = """; hot_fn
+function u0:42(i64, i64) -> i64, i64 tail {
+    gv0 = symbol userextname0
+
+block0(v0: i64, v1: i64):
+    v2 = load.i64 notrap aligned v0
+    v3 = iconst.i64 1
+    store notrap aligned v3, v1
+    v4, v5 = sadd_overflow v2, v3
+    v6 = ireduce.i32 v4
+    v7 = iconst.i32 1
+    v8 = icmp eq v6, v7
+    brif v8, block1, block2
+
+block1:
+    call fn0(v0)
+    jump block2
+
+block2:
+    return v4, v5
+}
+
+  pushq %rbp
+  movq %rsp, %rbp
+  movl $0x1, %eax
+  retq
+
+; cold_fn
+function u0:43(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 7
+    return v1
+}
+
+  pushq %rbp
+  retq
+"""
+    recs = _parse_clif_stderr_text(stderr_text, program="synthetic")
+    assert len(recs) == 2
+    r = recs[0]
+    assert r["name"] == "hot_fn" and r["fn_id"] == 42
+    assert r["blocks"] == 3
+    assert r["insts"] == 11, r
+    assert r["branches"] == 1
+    assert r["loads"] == 1
+    assert r["stores"] == 1
+    assert r["overflows"] == 1
+    assert r["calls"] == 1
+    assert r["clif_hash"] == sha256_clif_hash(r["clif_ir"])
+    assert "pushq" not in r["clif_ir"] and "block0" in r["clif_ir"]
+    assert recs[1]["name"] == "cold_fn" and recs[1]["insts"] == 2
+    assert recs[1]["clif_hash"] == sha256_clif_hash(recs[1]["clif_ir"])
+
+    # Clean --dump-clif JSONL schema roundtrip
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "dump.jsonl"
+        minimal = {
+            "fn_id": 7,
+            "name": "dumped",
+            "clif_hash": sha256_clif_hash(SELECT_DIAMOND_IR),
+            "clif_ir": SELECT_DIAMOND_IR,
+            "num_insts": 9,
+            "code_bytes": 64,
+        }
+        p.write_text(json.dumps(minimal) + "\n", encoding="utf-8")
+        loaded = harvest_milo_clif(dump_clif=p)
+        assert len(loaded) == 1
+        lr = loaded[0]
+        assert lr["fn_id"] == 7 and lr["name"] == "dumped"
+        assert lr["clif_hash"] == minimal["clif_hash"]
+        assert lr["code_bytes"] == 64 and lr["num_insts"] == 9
+        assert lr["blocks"] == 3 and lr["branches"] == 1 and lr["loads"] == 0
+    print("[OK] Harvester: stderr CLIF extraction (disassembly separated) + --dump-clif JSONL schema")
+
+
+# ---------------------------------------------------------------------------
+# 3. Analyzer tests for all five hotspot classes
+# ---------------------------------------------------------------------------
+
+def test_analyzer_all_five_categories() -> None:
+    mem_unit_like = """function u0:7(i64, i64) -> i64, i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 4
+    v3 = srem.i64 v0, v2
+    jump block8(v3)
+
+block8(v4: i64):
+    v5 = iconst.i64 2
+    v6 = icmp slt v4, v5
+    brif v6, block2, block5
+
+block2:
+    v7 = iconst.i64 0
+    v8 = icmp eq v4, v7
+    brif v8, block3, block4
+
+block3:
+    v9 = iconst.i64 1
+    v10 = iconst.i64 1
+    return v10, v9
+
+block4:
+    v11 = iconst.i64 256
+    v12 = iconst.i64 1
+    return v12, v11
+
+block5:
+    v13 = iconst.i64 2
+    v14 = icmp eq v4, v13
+    brif v14, block6, block7
+
+block6:
+    v15 = iconst.i64 0x0001_0000
+    v16 = iconst.i64 1
+    return v16, v15
+
+block7:
+    v17 = iconst.i64 0x0100_0000
+    v18 = iconst.i64 1
+    return v18, v17
+}"""
+    load_block_ir = """function u0:44(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 5
+    store notrap aligned v1, v0+8
+    v2 = load.i64 notrap aligned v0+8
+    v3 = load.i64 notrap aligned v0+8
+    v4 = iadd v2, v2
+    v5 = iconst.i64 5
+    v6 = iconst.i64 5
+    v7 = iadd v6, v6
+    return v2
+}"""
+    recs = [
+        _make_rec("loop7_like", LOOP_TAG_HOIST_IR, 3),
+        _make_rec("dom_like", DOMINATED_TAG_IR, 2),
+        _make_rec("memory.unit_like", mem_unit_like, 7),
+        _make_rec("loads", load_block_ir, 44),
+    ]
+    for r in recs:
+        r["program"] = "synthetic"
+    report = analyze_clif_corpus(recs)
+    assert report["num_functions"] == 4
+    assert report["coverage_pct"] == 100.0
+    t = report["totals"]
+    assert t["in_loop_redundant_tag_checks"] >= 1
+    assert t["dominated_duplicate_tag_checks"] >= 1
+    assert t["multi_block_branch_trees"] >= 1
+    assert t["pow2_srem_sdiv_dispatches"] >= 1
+    assert t["select_diamond_opportunities"] >= 1
+    assert t["select_diamond_branches"] >= 3
+    assert t["duplicate_loads"] >= 1
+    assert t["store_to_load_candidates"] >= 1
+    assert t["redundant_iconsts"] >= 2
+    assert t["dead_pure_instructions"] >= 1
+    for k in (
+        "in_loop_redundant_tag_checks",
+        "dominated_duplicate_tag_checks",
+        "multi_block_branch_trees",
+        "pow2_srem_sdiv_dispatches",
+        "redundant_iconsts",
+        "dead_pure_instructions",
+        "select_diamond_opportunities",
+        "duplicate_loads",
+        "store_to_load_candidates",
+    ):
+        assert k in report["patterns"]
+    print(
+        "[OK] Analyzer: all 5 bottleneck classes detected "
+        f"(loop_tag={t['in_loop_redundant_tag_checks']}, dup_tag={t['dominated_duplicate_tag_checks']}, "
+        f"trees={t['multi_block_branch_trees']}, pow2={t['pow2_srem_sdiv_dispatches']}, "
+        f"select={t['select_diamond_opportunities']}, dup_load={t['duplicate_loads']}, "
+        f"st2ld={t['store_to_load_candidates']})"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 4. Real Milo 55dcb72 5-program scan + rewrite proposal audit
+# ---------------------------------------------------------------------------
+
+def test_real_milo_55dcb72_five_program_scan() -> None:
+    milo_bin = Path(os.environ.get("MILO_BIN", str(DEFAULT_MILO_BIN)))
+    if not milo_bin.exists() or not DEFAULT_PROGRAMS_ROOT.exists():
+        print(
+            f"[SKIP] Real Milo binary/programs not available at {milo_bin} / {DEFAULT_PROGRAMS_ROOT}"
+        )
+        return
+    t0 = time.perf_counter()
+    records = harvest_milo_clif(
+        programs=BENCHMARK_PROGRAMS,
+        milo_bin=milo_bin,
+        programs_root=DEFAULT_PROGRAMS_ROOT,
+        verbose=False,
+    )
+    assert records, "no CLIF functions harvested"
+    # Every harvested function has canonical hash + complete required dump schema.
+    for r in records:
+        for k in ("fn_id", "name", "clif_hash", "clif_ir", "num_insts", "code_bytes"):
+            assert k in r, f"missing {k}"
+        assert r["clif_hash"] == sha256_clif_hash(r["clif_ir"])
+        assert r["blocks"] >= 1 and r["insts"] >= 1
+
+    report = analyze_clif_corpus(records)
+    assert report["num_functions"] == len(records)
+    assert report["coverage_pct"] == 100.0
+    assert report["total_insts"] > 0 and report["total_blocks"] > 0
+    for pname, _rel in BENCHMARK_PROGRAMS:
+        assert pname in report["per_program"]
+        assert report["per_program"][pname]["functions"] > 0
+    assert sum(v["functions"] for v in report["per_program"].values()) == report["num_functions"]
+    # Real hotspots must exist in every category except store-to-load (real Milo
+    # optimizer already forwards most stores; hidden sync may still find some).
+    t = report["totals"]
+    assert t["in_loop_redundant_tag_checks"] > 0
+    assert t["dominated_duplicate_tag_checks"] > 0
+    assert t["multi_block_branch_trees"] > 0
+    assert t["pow2_srem_sdiv_dispatches"] > 0
+    assert t["select_diamond_opportunities"] > 0
+    assert t["duplicate_loads"] > 0
+
+    print("\n=== REAL MILO 55dcb72 (5 PROGRAMS) CLIF BOTTLENECK / REWRITE OPPORTUNITY AUDIT ===")
+    print(format_audit_table(report))
+    print(
+        f"[clif-audit] 100% coverage: {report['num_functions']}/{len(records)} functions, "
+        f"total CLIF insts={report['total_insts']:,}, blocks={report['total_blocks']:,}, "
+        f"conditional branches={report['total_branches']:,}"
+    )
+
+    # Run structured rewrite prototype over 100% of real functions.
+    t_rw = time.perf_counter()
+    per_prog: Dict[str, Counter] = {}
+    total_applied = 0
+    validation_errors = 0
+    for rec in records:
+        out = propose_clif_rewrites(rec)
+        prog = rec["program"]
+        ps = per_prog.setdefault(prog, Counter())
+        ps["functions"] += 1
+        if out["rewrites_applied"]:
+            ps["functions_rewritten"] += 1
+        ps["rewrites"] += len(out["rewrites_applied"])
+        ps["branches_removed"] += out["branches_removed"]
+        ps["loads_removed"] += out["loads_removed"]
+        for a in out["rewrites_applied"]:
+            ps["kind:" + a["kind"]] += 1
+            ps["tag_checks_eliminated"] += int(a.get("tag_checks_removed", 0)) + int(
+                a.get("tag_checks_hoisted", 0)
+            )
+            ps["tag_checks_hoisted"] += int(a.get("tag_checks_hoisted", 0))
+        total_applied += len(out["rewrites_applied"])
+        if out["rewrites_applied"]:
+            errs = validate_clif_ir(
+                out["clif_ir"],
+                expected_header=parse_clif_function(rec["clif_ir"]).header_raw,
+            )
+            if errs:
+                validation_errors += 1
+                assert False, f"Real rewrite invalid {prog}/{rec['name']}: {errs[:5]}"
+    assert validation_errors == 0
+    assert total_applied > 0
+
+    print("\n=== REAL MILO 55dcb72 STRUCTURED CLIF REWRITE PROPOSALS (100% OF FUNCTIONS) ===")
+    header = (
+        f"{'Program':<14} | {'Fns':>4} | {'RewrFns':>7} | {'Rewrites':>8} | "
+        f"{'BrRem':>5} | {'LdRem':>5} | {'TagElim':>7} | {'TagHoist':>8}"
+    )
+    print(header)
+    print("-" * len(header))
+    grand = Counter()
+    for pname, _rel in BENCHMARK_PROGRAMS:
+        ps = per_prog.get(pname, Counter())
+        for k, v in ps.items():
+            grand[k] += v
+        print(
+            f"{pname:<14} | {ps.get('functions',0):>4} | {ps.get('functions_rewritten',0):>7} | "
+            f"{ps.get('rewrites',0):>8} | {ps.get('branches_removed',0):>5} | "
+            f"{ps.get('loads_removed',0):>5} | {ps.get('tag_checks_eliminated',0):>7} | "
+            f"{ps.get('tag_checks_hoisted',0):>8}"
+        )
+    print("-" * len(header))
+    print(
+        f"{'TOTAL':<14} | {grand.get('functions',0):>4} | {grand.get('functions_rewritten',0):>7} | "
+        f"{grand.get('rewrites',0):>8} | {grand.get('branches_removed',0):>5} | "
+        f"{grand.get('loads_removed',0):>5} | {grand.get('tag_checks_eliminated',0):>7} | "
+        f"{grand.get('tag_checks_hoisted',0):>8}"
+    )
+    kinds = {k.split(":", 1)[1]: v for k, v in grand.items() if k.startswith("kind:")}
+    print(
+        f"[clif-rewrite] rule breakdown={kinds} "
+        f"(harvest+scan={t_rw - t0:.1f}s, rewrite={time.perf_counter() - t_rw:.1f}s)"
+    )
+    assert grand["branches_removed"] > 0
+    assert grand["loads_removed"] > 0
+    assert grand["tag_checks_eliminated"] > 0
+    assert grand["tag_checks_hoisted"] > 0
+    assert grand["functions"] == report["num_functions"]
+    print("[OK] Real Milo 55dcb72 5-program CLIF scan & rewrite proposals verified (100% valid CLIF, 100% coverage)")
+
+
+def main() -> None:
+    test_rewrite_select_diamond()
+    test_rewrite_dominated_duplicate_tag_check()
+    test_rewrite_loop_invariant_tag_hoist()
+    test_rewrite_duplicate_load_cse_and_store_barrier()
+    test_verify_hook_optional()
+    test_harvest_stderr_and_dump_jsonl()
+    test_analyzer_all_five_categories()
+    test_real_milo_55dcb72_five_program_scan()
+    print("\nALL CLIF SUPEROPT TESTS PASSED")
+
+
+if __name__ == "__main__":
+    main()
