@@ -320,6 +320,12 @@
           "size_bytes": 406031,
           "sha256": "dd02168a4a8c28784e7205115659015c260330624ba4e2d6b89eae636aef4483",
           "note": "Phase B MemoryPlanHead trained on frozen m5_hardware_6pass_v5.pt over 18,676 unique Milo 644d2b7 fns (100% certified by Rust verify_memory_plan in 3.01s): unseen val has_eliminable_alloc AUROC 0.982 / F1 0.784 (vs No-JEPA 0.927 / 0.484), has_stack_or_arena AUROC 0.981 / F1 0.780 (vs 0.310), has_perceus_reuse AUROC 0.981 / F1 0.451 (vs 0.000), unbox_return Acc 88.8% / AUROC 0.961 / F1 0.856 (vs 62.2% / 0.656 / 0.343), borrowed_ratio MAE 0.1945 (vs 0.2478)"
+        },
+        "clif_jepa_v5": {
+          "local_path": "checkpoints/v5/clif_jepa_v5.pt",
+          "size_bytes": 20844035,
+          "sha256": "40801e60f9ba1df5726bd4d77abbc85ba8386c76f855c2ffe944c0a2ae1fc19f",
+          "note": "First Neural Cranelift CLIF-JEPA backbone (ElasticLoopedV5Backbone d=256 + ClifCostHead + Residual ClifRewriteJepaHead + ClifBenefitHead per-fn selector) trained locally ($0, 600 steps) on 6,041 real compiled Milo 3c83887 CLIF functions (0.00% tokenizer UNK, strict leak-free clif_hash split, n_val=1,199): unseen code_bytes pairwise acc 93.00% (vs No-JEPA 69.91%, +23.09 pp), num_branches pairwise acc 92.83% (vs 72.02%, +20.81 pp), high-impact selector AUROC 0.9215 / acc 82.49% (vs 0.7096 / 74.06%)"
         }
       },
       "benchmarks": {

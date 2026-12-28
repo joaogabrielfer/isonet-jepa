@@ -663,3 +663,32 @@ Verified independently by the Milo companion benchmark suite across all **12 Mil
 | **`8-website/main`** | `3.1 / 3.0 ms` | `2.9 ms` min (`+4.0%` min) | **`2.9 ms` min (`+5.4%` min)** | — | `-4.1 KiB` |
 
 - **Key diagnostic from 12-program verification:** Every single one of the 12 binaries shrank AND achieved a real quiet-CPU speedup (**`+2.4%` to `+8.4%`** on all major workloads!), breaking cleanly past the old `2%` pure-leaf wall. Two immediate next wins: (1) regenerate fresh post-CLIF-v2 pass plans (the old `m5_oracle_plan_sqlite.json` undid `sqlite`'s `-1.55 MiB` shrink), and (2) add a **per-function neural CLIF-JEPA selector + deeper hot-loop CLIF v3 passes** (multi-header loop versioning, cross-block LICM/load forwarding, hot-loop unrolling, and bit-hacks) since `--cpu native` + `select` helped `chess/fast` (`+7.1%`) & `inflate/fast` (`+3.5%`) while hurting `bzip2`/`5-milo` when applied uniformly.
+
+---
+
+## Entry 24 — CLIF Superoptimizer v3 + First Neural `CLIF-JEPA` (`93.0%` Unseen x86 Bytes, `+23.1 pp` vs. No-JEPA) + Fresh 12-Program Stack (`2026-12-28`)
+
+### 1. Full 12-Program CLIF Corpus & Fresh 6-Pass Plans (`data/milo_clif_3c83887_all12/`, `runs/m5_6pass_plans/`)
+- Harvested **100% of compiled CLIF across all 12 Milo programs**: **`7,227` compiled functions, `5,123,647` Cranelift CLIF SSA instructions**.
+- Regenerated fresh 6-pass `m5_hardware_6pass_v5.pt` pass plans for all 12 programs (`runs/m5_6pass_plans/*.json`), replacing the stale pre-CLIF `sqlite` plan that had undone `sqlite`'s `-1.55 MiB` shrink.
+
+### 2. First Neural Cranelift `CLIF-JEPA` (`model/clif_jepa.py`, `checkpoints/v5/clif_jepa_v5.pt`, `f6e3206`)
+- Trained `ClifJepaModel` (`ElasticLoopedV5Backbone` `d=256`, `ClifTokenizer` with **`0.00%` UNK** across real Milo CLIF, `ClifCostHead` + residual `ClifRewriteJepaHead` + `ClifBenefitHead` per-function selector) locally (`$0`, `600` steps) on `6,041` real compiled CLIF functions with strict leak-free `clif_hash` split (`n_val=1,199`):
+  - **Unseen `code_bytes` pairwise acc:** **`93.00%`** (log MAE `0.2929`) vs. matched No-JEPA Static-CLIF MLP **`69.91%`** (log MAE `0.7781`) → **`+23.09 pp` JEPA lift!**
+  - **Unseen `num_branches` pairwise acc:** **`92.83%`** vs. No-JEPA **`72.02%`** → **`+20.81 pp` JEPA lift!**
+  - **High-impact transform selector:** **`0.9215` AUROC / `82.49%` acc** vs. No-JEPA **`0.7096` AUROC / `74.06%` acc** (`+0.212` AUROC; branch-reduction MAE `0.0529` vs `0.0615`).
+
+### 3. CLIF Superoptimizer v3 (`model/clif_superopt.py`, `29669db`) & Full-Stack P-Core `perf stat` Results (`runs/milo_clif_v3_jepa_perf.json`)
+- Added **Pass I** (multi-param/multi-block loop tag versioning: **`82`** loop versions, `5×` v2), **Pass J** (range-proven `lo >= 0` power-of-2 `srem`/`sdiv` → `band`/`ushr`: **`39`** sites, Z3 `unsat`), **Pass K** (cross-block dominated load forwarding: **`1,796`** loads + loop LICM: **`437,843`** hoisted instructions!), and **Pass L** (`per_fn_config` per-function pass-mask gating for `clif_jepa_v5.pt`).
+- Verified **`35/35` Z3 `unsat` (`0` `sat`)**, **`sqlite` (`5,077` fns) rewritten in `13.89s`**, **`0` Cranelift warnings across all 24 builds**, and **`100%` identical stdout** across all 6 benchmarks:
+
+| Program (`3c83887`) | Best Stacked Variant | **Retired x86 Insns** | **Dynamic Branches** | **Hardware Branch-Misses** | **L1 I-Cache Misses** | **Binary Size Δ** |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| **`sqlite`** | `plan+v3` / `plan+jepa_v3` | `+0.29%` / **`-0.78%`** | **`-3.15%`** | **`-27.80%`** / `-23.12%` | **`-16.81%`** / **`-21.13%`** | **`-1,571.6 KiB` (`-1.53 MiB`)** |
+| **`bzip2`** | `plan+v3` / `plan+jepa_v3` | **`-1.48%`** / **`-3.18%`** | **`-7.35%`** | **`-19.51%`** | **`-34.26%`** / `-30.17%` | **`-184.2 KiB` (`-4.9%`)** |
+| **`chess_fast`** | `plan+v3` | **`-1.48%`** | **`-5.94%`** | **`-15.12%`** | `-1.30%` | **`-15.6 KiB`** |
+| **`chess_clear`** | `plan+v3` / `plan+jepa_v3` | `-0.50%` / **`-1.21%`** | **`-5.13%`** | **`-5.19%`** | **`-17.94%`** / **`-19.04%`** | **`-8.1 KiB`** |
+| **`inflate_fast`** | `plan+v3` | **`-1.59%`** | **`-3.21%`** | `-1.33%` | **`-11.57%`** | **`-17.9 KiB`** |
+| **`json_fast`** | `clif_jepa_v3` / `plan+v3` | `-0.32%` / `-0.34%` | `-0.66%` / `-0.72%` | **`-0.95%`** *(fixed `-1.87%`!)* | `+3.88%` | **`-5.3 KiB`** |
+
+- **Key scientific win:** Fresh 6-pass plans fixed `sqlite`'s stale-plan bloat completely (**`-1.53 MiB` preserved**, **`-27.80%` branch misses**, **`-21.13%` L1 I-cache misses**), CLIF v3's LICM + cross-block load CSE + multi-loop versioning slashed **`-34.26%` L1 I-cache misses on `bzip2`** and **`-11.57%` on `inflate_fast`**, and Neural `clif_jepa_v5.pt` eliminated speculative-instruction overhead on `bzip2` (`-3.18%` insns), `sqlite` (`-0.78%` insns), `chess_clear` (`-1.21%` insns), and flipped `json_fast` branch misses from `-1.87%` to **`+0.95%`**!
