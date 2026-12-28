@@ -1,4 +1,4 @@
-"""Unit & real Milo CLIF v3 tests for `model/clif_superopt.py`.
+"""Unit & real Milo CLIF v4 tests for `model/clif_superopt.py`.
 
 Covers:
   1. Synthetic unit tests for all v1 structured CLIF rewrites:
@@ -16,10 +16,18 @@ Covers:
      and exact proposed-rewrite / branch / load / tag-check elimination counts.
   5. CLIF v3 synthetic + real validation: multi-param/multi-block loop tag
      versioning, Z3-proven non-negative pow2 `srem`/`sdiv` strength reduction,
-     cross-block load CSE with store/call barriers, loop LICM, per-function
-     pass-mask gating, 6-program corpus rewrite (<25s sqlite), Z3 spot-check
-     (0 sat miscompilations), and `milo build --clif-rewrites` 0-warning /
+     cross-block load CSE with store/call barriers, per-function pass-mask
+     gating, 6-program corpus rewrite (<25s sqlite), Z3 spot-check (0 sat
+     miscompilations), and `milo build --clif-rewrites` 0-warning /
      identical-stdout verification on all 6 programs including sqlite.
+  6. CLIF v4 synthetic + real validation: register-pressure-safe LICM (never
+     hoist `iconst`, expensive ops capped at <=4/loop, invariant notrap load in
+     write-free loops), exact 64-bit signed power-of-two `sdiv`/`srem`
+     replacement proven `unsat` by Z3 over ALL signed i64 (incl. negatives and
+     INT64_MIN; shorter fast path when `lo >= 0` proven), empty-trampoline
+     jump threading, single-predecessor superblock merging with alias param
+     rebinding + post-merge intra-block CSE/peephole/DCE, algebraic peepholes,
+     >=45 Z3 spot-checks, and 6-program `milo build --clif-rewrites` check.
 """
 
 from __future__ import annotations
@@ -245,7 +253,10 @@ def test_rewrite_select_diamond() -> None:
 
 def test_rewrite_dominated_duplicate_tag_check() -> None:
     rec = _make_rec("dominated_tag_check", DOMINATED_TAG_IR, 2)
-    out = propose_clif_rewrites(rec)
+    out = propose_clif_rewrites(
+        rec,
+        pass_config={"superblock": False, "peephole": False, "signed_pow2": False},
+    )
     _assert_valid_rewrite(DOMINATED_TAG_IR, out)
     assert out["branches_removed"] == 1, out["rewrites_applied"]
     assert out["loads_removed"] == 0
@@ -262,7 +273,10 @@ def test_rewrite_dominated_duplicate_tag_check() -> None:
 
 def test_rewrite_loop_invariant_tag_hoist() -> None:
     rec = _make_rec("loop_tag_hoist", LOOP_TAG_HOIST_IR, 3)
-    out = propose_clif_rewrites(rec)
+    out = propose_clif_rewrites(
+        rec,
+        pass_config={"superblock": False, "peephole": False, "signed_pow2": False},
+    )
     _assert_valid_rewrite(LOOP_TAG_HOIST_IR, out)
     # Guard keeps one static brif; the fast loop header has 0 tag-check branches.
     assert out["branches_removed"] == 0
@@ -886,6 +900,9 @@ def _v2_opts(**overrides: Any) -> Dict[str, Any]:
         enable_tag_propagation=False,
         enable_overflow_elim=False,
         enable_dead_prune=False,
+        enable_signed_pow2=False,
+        enable_superblock=False,
+        enable_peephole=False,
     )
     opts.update(overrides)
     return opts
@@ -1010,6 +1027,9 @@ _V3_PASS_KEYS = (
     "licm",
     "ovf_elim",
     "dead_prune",
+    "signed_pow2",
+    "superblock",
+    "peephole",
 )
 
 
@@ -1017,6 +1037,10 @@ def _v3_opts(**enabled: bool) -> Dict[str, bool]:
     cfg = {k: False for k in _V3_PASS_KEYS}
     cfg.update(enabled)
     return cfg
+
+
+def _v4_opts(**enabled: bool) -> Dict[str, bool]:
+    return _v3_opts(**enabled)
 
 
 V3_MULTI_PARAM_LOOP_IR = """function u0:50(i64, i64) -> i64 tail {
@@ -1364,26 +1388,29 @@ def test_v3_pass_k_cross_block_load_and_licm() -> None:
             a["kind"] == "cross_block_load_cse" for a in out_b["rewrites_applied"]
         ), (nm, out_b["rewrites_applied"])
         assert out_b["clif_ir"].count("load.i64") == 2, nm
-    # LICM hoists pure loop-invariant constants/arith/symbol_value, not loads.
+    # v4 register-pressure-safe LICM: hoists only expensive ops (symbol_value +
+    # invariant notrap load in a write-free loop), never cheap iconst/iadd.
     out_l = propose_clif_rewrites(
         _make_rec("licm_loop", V3_LICM_IR, 59), pass_config=_v3_opts(licm=True)
     )
     _assert_valid_rewrite(V3_LICM_IR, out_l)
     licm = [a for a in out_l["rewrites_applied"] if a["kind"] == "loop_licm"]
     assert len(licm) == 1, out_l["rewrites_applied"]
-    assert licm[0]["instructions_hoisted"] >= 4, licm[0]
+    assert licm[0]["instructions_hoisted"] == 2, licm[0]
+    assert licm[0]["hoisted_values"] <= 4, licm[0]
+    assert set(licm[0]["ops"]) == {"symbol_value", "load"}, licm[0]
     fn = parse_clif_function(out_l["clif_ir"])
     b0 = fn.block_map["block0"]
     b1 = fn.block_map["block1"]
-    assert any(i.op_base == "iadd" and i.results == ["v4"] for i in b0.code_insts)
     assert any(i.op_base == "symbol_value" for i in b0.code_insts)
-    assert not any(i.op_base in ("iconst", "symbol_value") for i in b1.code_insts)
-    assert not any(i.results == ["v4"] for i in b1.code_insts)
-    assert any(i.op_base == "load" for i in b1.code_insts)
+    assert any(i.op_base == "load" for i in b0.code_insts)
+    assert not any(i.op_base in ("symbol_value", "load") for i in b1.code_insts)
+    assert any(i.results == ["v4"] for i in b1.code_insts), "cheap iadd stays in loop"
+    assert any(i.op_base == "iconst" and i.results == ["v2"] for i in b1.code_insts)
     assert b1.terminator is not None and b1.terminator.opcode == "brif"
     print(
         "[OK] Pass K: dominated cross-block load forwarding (+ store/call barriers) "
-        "and loop LICM pure hoisting (loads kept in loop)"
+        "and register-safe loop LICM (expensive ops only, no iconst)"
     )
 
 
@@ -1440,6 +1467,524 @@ def test_v3_pass_l_per_fn_config_gating() -> None:
     print(
         "[OK] Pass L: per-function pass_config gating (propose + rewrite_clif_records "
         "list/callable/map/global) and legacy call compatibility"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 5c. v4 synthetic tests: register-safe LICM (Pass K v4), exact signed pow2
+#     sdiv/srem + Z3 over ALL i64 (Pass M), trampoline threading (Pass N2),
+#     single-predecessor superblock merging (Pass N3), algebraic peepholes.
+# ---------------------------------------------------------------------------
+
+V4_LICM_CAP_IR = """function u0:70(i64, i64) -> i64 tail {
+    gv0 = symbol userextname0
+
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 3
+    jump block1(v0)
+
+block1(v3: i64):
+    v4 = iconst.i64 7
+    v5 = symbol_value.i64 gv0
+    v6 = imul.i64 v0, v2
+    v7 = imul.i64 v6, v2
+    v8 = imul.i64 v7, v2
+    v9 = imul.i64 v8, v2
+    v10 = clz.i64 v0
+    v11 = iadd v3, v4
+    v12 = icmp eq v11, v1
+    brif v12, block2, block1(v11)
+
+block2:
+    v13 = iadd v5, v10
+    return v13
+}"""
+
+V4_LICM_LOAD_FREE_IR = """function u0:71(i64) -> i64 tail {
+block0(v0: i64):
+    jump block1(v0)
+
+block1(v1: i64):
+    v2 = load.i64 notrap aligned v0
+    v3 = iconst.i64 1
+    v4 = iadd v1, v3
+    v5 = icmp eq v4, v0
+    brif v5, block2, block1(v4)
+
+block2:
+    return v2
+}"""
+
+V4_LICM_LOAD_STORE_IR = """function u0:72(i64) -> i64 tail {
+block0(v0: i64):
+    jump block1(v0)
+
+block1(v1: i64):
+    v2 = load.i64 notrap aligned v0
+    v3 = iconst.i64 1
+    store notrap aligned v1, v0+8
+    v4 = iadd v1, v3
+    v5 = icmp eq v4, v0
+    brif v5, block2, block1(v4)
+
+block2:
+    return v2
+}"""
+
+V4_POW2_NONNEG_FAST_IR = """function u0:80(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 255
+    v2 = band.i64 v0, v1
+    v3 = iconst.i64 8
+    v4 = sdiv.i64 v2, v3
+    return v4
+}"""
+
+V4_TRAMPOLINE_IR = """function u0:81(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = icmp slt v0, v2
+    brif v3, block1(v0), block2(v1)
+
+block1(v4: i64):
+    v5 -> v4
+    jump block3(v5)
+
+block2(v6: i64):
+    jump block3(v6)
+
+block3(v7: i64):
+    v8 = iadd v7, v7
+    return v8
+}"""
+
+V4_SUPERBLOCK_IR = """function u0:82(i64) -> i64 tail {
+block0(v0: i64):
+    jump block1(v0)
+
+block1(v1: i64):
+    v2 = load.i64 notrap aligned v1
+    v3 = iconst.i64 0
+    v4 = iadd v2, v3
+    jump block2(v4)
+
+block2(v5: i64):
+    v6 = load.i64 notrap aligned v0
+    v7 = iadd v5, v6
+    return v7
+}"""
+
+
+def test_v4_pass_k_register_safe_licm() -> None:
+    # Cap <= 4 hoisted values, NO iconst hoisting, expensive imul/symbol only.
+    out = propose_clif_rewrites(
+        _make_rec("licm_cap", V4_LICM_CAP_IR, 70),
+        pass_config=_v4_opts(licm=True),
+    )
+    _assert_valid_rewrite(V4_LICM_CAP_IR, out)
+    licm = [a for a in out["rewrites_applied"] if a["kind"] == "loop_licm"]
+    assert len(licm) == 1, out["rewrites_applied"]
+    rec = licm[0]
+    assert rec["instructions_hoisted"] == 4, rec
+    assert rec["hoisted_values"] == 4, rec
+    assert rec["hoist_cap"] == 4, rec
+    assert "iconst" not in rec["ops"], rec
+    assert set(rec["ops"]) == {"symbol_value", "imul"}, rec
+    fn = parse_clif_function(out["clif_ir"])
+    b0 = fn.block_map["block0"]
+    b1 = fn.block_map["block1"]
+    b0_ops = [i.op_base for i in b0.code_insts]
+    assert b0_ops.count("imul") == 3 and "symbol_value" in b0_ops, b0_ops
+    assert "iconst" not in b0_ops or all(
+        i.results != ["v4"] for i in b0.code_insts
+    )
+    b1_results = {r for i in b1.code_insts for r in i.results}
+    assert "v4" in b1_results, "cheap loop iconst v4 must stay in loop"
+    assert "v5" not in b1_results and "v6" not in b1_results
+    assert "v9" in b1_results and "v10" in b1_results, "cap must leave extra ops in loop"
+    assert any(i.op_base == "iconst" and i.results == ["v4"] for i in b1.code_insts)
+
+    # Invariant notrap load in a write-free loop IS hoisted.
+    out_l = propose_clif_rewrites(
+        _make_rec("licm_load_free", V4_LICM_LOAD_FREE_IR, 71),
+        pass_config=_v4_opts(licm=True),
+    )
+    _assert_valid_rewrite(V4_LICM_LOAD_FREE_IR, out_l)
+    recs_l = [a for a in out_l["rewrites_applied"] if a["kind"] == "loop_licm"]
+    assert len(recs_l) == 1 and recs_l[0]["ops"] == ["load"], recs_l
+    fn_l = parse_clif_function(out_l["clif_ir"])
+    assert any(i.op_base == "load" for i in fn_l.block_map["block0"].code_insts)
+    assert not any(i.op_base == "load" for i in fn_l.block_map["block1"].code_insts)
+    assert any(
+        i.op_base == "iconst" for i in fn_l.block_map["block1"].code_insts
+    ), "cheap iconst must never be hoisted"
+
+    # A store in the loop makes it non-write-free -> invariant load NOT hoisted.
+    out_s = propose_clif_rewrites(
+        _make_rec("licm_load_store", V4_LICM_LOAD_STORE_IR, 72),
+        pass_config=_v4_opts(licm=True),
+    )
+    _assert_valid_rewrite(V4_LICM_LOAD_STORE_IR, out_s)
+    assert not any(a["kind"] == "loop_licm" for a in out_s["rewrites_applied"])
+    fn_s = parse_clif_function(out_s["clif_ir"])
+    assert any(i.op_base == "load" for i in fn_s.block_map["block1"].code_insts)
+    assert not any(i.op_base == "load" for i in fn_s.block_map["block0"].code_insts)
+    print(
+        "[OK] Pass K v4: register-safe LICM (iconst never hoisted, cap=4, "
+        "symbol_value/imul hoisted, invariant notrap load hoisted iff write-free)"
+    )
+
+
+def test_v4_pass_m_exact_signed_pow2_z3() -> None:
+    cfg = _v4_opts(signed_pow2=True, dead_prune=True)
+    vc = _verifier_client_or_none()
+    z3_checked = 0
+    try:
+        for k in (1, 2, 3, 4, 8):
+            C = 1 << k
+            for op in ("sdiv", "srem"):
+                name = f"signed_{op}_pow2_{C}"
+                ir = f"""function u0:100(i64) -> i64 tail {{
+block0(v0: i64):
+    v1 = iconst.i64 {C}
+    v2 = {op}.i64 v0, v1
+    return v2
+}}"""
+                out = propose_clif_rewrites(
+                    _make_rec(name, ir, 100 + k), pass_config=cfg
+                )
+                _assert_valid_rewrite(ir, out)
+                apps = [
+                    a
+                    for a in out["rewrites_applied"]
+                    if a["kind"] == "signed_pow2_div_rem"
+                ]
+                assert len(apps) == 1, (name, out["rewrites_applied"])
+                assert apps[0]["signed_unbounded"] is True, apps[0]
+                assert apps[0]["shift"] == k and apps[0]["divisor"] == C
+                assert f"{op}.i64" not in out["clif_ir"], out["clif_ir"]
+                if op == "srem":
+                    assert "ishl.i64" in out["clif_ir"] and "isub.i64" in out["clif_ir"]
+                else:
+                    assert "sshr.i64" in out["clif_ir"] and "iadd.i64" in out["clif_ir"]
+                if k == 1:
+                    # k=1 special: bias is ushr.i64 a, 63 directly (no sshr a,63).
+                    assert "sshr.i64 v0" not in out["clif_ir"], out["clif_ir"]
+                if vc is not None:
+                    res = vc.verify_clif_equiv(
+                        ir, out["clif_ir"], timeout_ms=10000
+                    )
+                    assert res.get("ok") is True, res
+                    assert res.get("status") == "unsat", (name, res)
+                    z3_checked += 1
+        # Proven lo>=0 keeps the shorter 2-op ushr fast path even with only
+        # signed_pow2 enabled (pow2 disabled).
+        out_fast = propose_clif_rewrites(
+            _make_rec("signed_nonneg_fast", V4_POW2_NONNEG_FAST_IR, 83),
+            pass_config=_v4_opts(signed_pow2=True, dead_prune=True),
+        )
+        _assert_valid_rewrite(V4_POW2_NONNEG_FAST_IR, out_fast)
+        apps_f = [
+            a
+            for a in out_fast["rewrites_applied"]
+            if a["kind"] == "signed_pow2_div_rem"
+        ]
+        assert len(apps_f) == 1, out_fast["rewrites_applied"]
+        assert apps_f[0]["signed_unbounded"] is False, apps_f[0]
+        assert "nonneg_fast" in apps_f[0]["rule"], apps_f[0]
+        assert "ushr.i64" in out_fast["clif_ir"]
+        assert "sdiv" not in out_fast["clif_ir"]
+        if vc is not None:
+            res_f = vc.verify_clif_equiv(
+                V4_POW2_NONNEG_FAST_IR, out_fast["clif_ir"], timeout_ms=10000
+            )
+            assert res_f.get("ok") is True and res_f.get("status") == "unsat", res_f
+            z3_checked += 1
+    finally:
+        if vc is not None:
+            try:
+                vc.close()
+            except Exception:
+                pass
+    if vc is None:
+        print("[SKIP] Z3 exact signed pow2 proof (verifier unavailable)")
+    else:
+        assert z3_checked == 11, z3_checked
+    print(
+        f"[OK] Pass M v4: exact signed pow2 sdiv/srem Z3 unsat over ALL i64 "
+        f"(k=1,2,3,4,8; {z3_checked} unsat proofs) + lo>=0 ushr fast path"
+    )
+
+
+def test_v4_pass_n_trampoline_threading() -> None:
+    cfg = _v4_opts(superblock=True, dead_prune=True)
+    out = propose_clif_rewrites(
+        _make_rec("trampoline_thread", V4_TRAMPOLINE_IR, 81), pass_config=cfg
+    )
+    _assert_valid_rewrite(V4_TRAMPOLINE_IR, out)
+    sb = [a for a in out["rewrites_applied"] if a["kind"] == "superblock_merge"]
+    assert len(sb) == 1, out["rewrites_applied"]
+    # Both block1 (with alias) and block2 are empty trampolines into block3.
+    assert sb[0]["trampolines_threaded"] == 2, sb[0]
+    assert sb[0]["superblock_merges"] == 0, sb[0]
+    assert sb[0]["trampoline_edges_redirected"] == 2, sb[0]
+    fn = parse_clif_function(out["clif_ir"])
+    assert "block1" not in fn.block_map and "block2" not in fn.block_map
+    assert "block3" in fn.block_map
+    from model.clif_superopt import _term_edges
+    b0_edges = _term_edges(fn.block_map["block0"])
+    assert len(b0_edges) == 2
+    true_edge = next(e for e in b0_edges if e.kind == "true")
+    false_edge = next(e for e in b0_edges if e.kind == "false")
+    assert true_edge.dst == "block3" and true_edge.args == ["v0"], true_edge
+    assert false_edge.dst == "block3" and false_edge.args == ["v1"], false_edge
+    vc = _verifier_client_or_none()
+    if vc is not None:
+        try:
+            res = vc.verify_clif_equiv(
+                V4_TRAMPOLINE_IR, out["clif_ir"], timeout_ms=5000
+            )
+            assert res.get("ok") is True and res.get("status") == "unsat", res
+        finally:
+            try:
+                vc.close()
+            except Exception:
+                pass
+    print(
+        "[OK] Pass N v4 (trampoline): 2 empty trampolines (incl. alias) threaded "
+        "to block3 with distinct args substituted (Z3 unsat)"
+    )
+
+
+def test_v4_pass_n_superblock_merge_and_reoptimize() -> None:
+    cfg = _v4_opts(
+        superblock=True, load_cse=True, peephole=True, dead_prune=True
+    )
+    out = propose_clif_rewrites(
+        _make_rec("superblock_merge", V4_SUPERBLOCK_IR, 82), pass_config=cfg
+    )
+    _assert_valid_rewrite(V4_SUPERBLOCK_IR, out)
+    sb = [a for a in out["rewrites_applied"] if a["kind"] == "superblock_merge"]
+    assert len(sb) == 1, out["rewrites_applied"]
+    assert sb[0]["superblock_merges"] == 2, sb[0]
+    fn = parse_clif_function(out["clif_ir"])
+    assert len(fn.blocks) == 1 and "block0" in fn.block_map
+    merged = fn.block_map["block0"]
+    alias_raw = [i.raw for i in merged.insts if i.is_alias]
+    assert any(a.startswith("v1 -> v0") for a in alias_raw), alias_raw
+    assert any(a.startswith("v5 -> v4") for a in alias_raw), alias_raw
+    # Post-merge intra-block load CSE + peephole + DCE see one superblock.
+    assert out["loads_removed"] >= 1, out["rewrites_applied"]
+    assert any(
+        a["kind"] == "duplicate_load_cse" for a in out["rewrites_applied"]
+    ), out["rewrites_applied"]
+    ph = [a for a in out["rewrites_applied"] if a["kind"] == "peephole"]
+    assert ph and ph[0]["peepholes"] >= 1, out["rewrites_applied"]
+    assert out["clif_ir"].count("load.i64") == 1, out["clif_ir"]
+    vc = _verifier_client_or_none()
+    if vc is not None:
+        try:
+            res = vc.verify_clif_equiv(
+                V4_SUPERBLOCK_IR, out["clif_ir"], timeout_ms=5000
+            )
+            assert res.get("ok") is True and res.get("status") == "unsat", res
+        finally:
+            try:
+                vc.close()
+            except Exception:
+                pass
+    print(
+        "[OK] Pass N v4 (superblock): 2 single-pred blocks inlined with alias "
+        "param rebinding + post-merge load CSE/peephole/DCE (Z3 unsat)"
+    )
+
+
+def test_v4_pass_n_algebraic_peepholes() -> None:
+    cfg = _v4_opts(peephole=True, dead_prune=True)
+    cases = [
+        (
+            "iadd_zero",
+            "iadd_zero",
+            """function u0:110(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = iadd v0, v1
+    return v2
+}""",
+        ),
+        (
+            "isub_zero",
+            "isub_zero",
+            """function u0:111(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = isub v0, v1
+    return v2
+}""",
+        ),
+        (
+            "imul_one",
+            "imul_one",
+            """function u0:112(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 1
+    v2 = imul v0, v1
+    return v2
+}""",
+        ),
+        (
+            "imul_zero",
+            "imul_zero",
+            """function u0:113(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = imul v0, v1
+    return v2
+}""",
+        ),
+        (
+            "imul_pow2_to_ishl",
+            "imul_pow2_to_ishl",
+            """function u0:114(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 8
+    v2 = imul v0, v1
+    return v2
+}""",
+        ),
+        (
+            "band_allones",
+            "band_allones",
+            """function u0:115(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 -1
+    v2 = band v0, v1
+    return v2
+}""",
+        ),
+        (
+            "band_zero",
+            "band_zero",
+            """function u0:116(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = band v0, v1
+    return v2
+}""",
+        ),
+        (
+            "bor_zero",
+            "bor_zero",
+            """function u0:117(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = bor v0, v1
+    return v2
+}""",
+        ),
+        (
+            "bxor_zero",
+            "bxor_zero",
+            """function u0:118(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = bxor v0, v1
+    return v2
+}""",
+        ),
+        (
+            "ishl_zero",
+            "ishl_zero",
+            """function u0:119(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = ishl.i64 v0, v1
+    return v2
+}""",
+        ),
+        (
+            "ushr_zero",
+            "ushr_zero",
+            """function u0:120(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = ushr.i64 v0, v1
+    return v2
+}""",
+        ),
+        (
+            "sshr_zero",
+            "sshr_zero",
+            """function u0:121(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = sshr.i64 v0, v1
+    return v2
+}""",
+        ),
+        (
+            "select_same_arm",
+            "select_same_arm",
+            """function u0:122(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = select v1, v0, v0
+    return v2
+}""",
+        ),
+        (
+            "select_const_true",
+            "select_const_true",
+            """function u0:123(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 1
+    v3 = select v2, v0, v1
+    return v3
+}""",
+        ),
+        (
+            "select_const_false",
+            "select_const_false",
+            """function u0:124(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0
+    v3 = select v2, v0, v1
+    return v3
+}""",
+        ),
+    ]
+    seen_rules: Counter = Counter()
+    for name, want_rule, ir in cases:
+        out = propose_clif_rewrites(
+            _make_rec(name, ir, 110), pass_config=cfg
+        )
+        _assert_valid_rewrite(ir, out)
+        ph = [a for a in out["rewrites_applied"] if a["kind"] == "peephole"]
+        assert len(ph) == 1, (name, out["rewrites_applied"])
+        assert ph[0]["rule_counts"].get(want_rule, 0) >= 1, (name, ph[0])
+        assert ph[0]["peepholes"] >= 1, ph[0]
+        seen_rules.update(ph[0]["rule_counts"])
+        if want_rule == "imul_pow2_to_ishl":
+            assert "ishl.i64" in out["clif_ir"] and "imul" not in out["clif_ir"]
+        else:
+            assert "imul" not in out["clif_ir"]
+        if want_rule.startswith("select_"):
+            assert "select" not in out["clif_ir"], (name, out["clif_ir"])
+        if want_rule in (
+            "iadd_zero",
+            "isub_zero",
+            "band_allones",
+            "bor_zero",
+            "bxor_zero",
+            "ishl_zero",
+            "ushr_zero",
+            "sshr_zero",
+        ):
+            op = want_rule.split("_")[0]
+            assert f"= {op}" not in out["clif_ir"], (name, out["clif_ir"])
+    assert len(seen_rules) == 15, seen_rules
+    print(
+        "[OK] Pass N v4 (peepholes): all 15 algebraic CLIF peephole rules "
+        "(identity/absorbing/imul-pow2->ishl/select const+same-arm)"
     )
 
 
@@ -1544,6 +2089,19 @@ def test_real_milo_clif_3c83887_all_corpora() -> None:
             metrics["licm_hoists"] += sum(
                 int(a.get("licm_hoists", 0)) for a in o["rewrites_applied"]
             )
+            metrics["signed_pow2_div_rem"] += sum(
+                int(a.get("signed_pow2_div_rem", 0)) for a in o["rewrites_applied"]
+            )
+            metrics["superblock_merges"] += sum(
+                int(a.get("superblock_merges", 0)) for a in o["rewrites_applied"]
+            )
+            metrics["trampolines_threaded"] += sum(
+                int(a.get("trampolines_threaded", 0))
+                for a in o["rewrites_applied"]
+            )
+            metrics["peepholes"] += sum(
+                int(a.get("peepholes", 0)) for a in o["rewrites_applied"]
+            )
             metrics["overflow_checks"] += sum(
                 int(a.get("overflow_checks_eliminated", 0))
                 for a in o["rewrites_applied"]
@@ -1559,16 +2117,18 @@ def test_real_milo_clif_3c83887_all_corpora() -> None:
         grand_kinds.update(kinds)
         grand_metrics.update(metrics)
         print(
-            f"[clif-v3] {name:<13} fns={len(records):>5} rewrite={elapsed:6.2f}s "
-            f"br={metrics['branches_removed']:>6} tag_checks={metrics['tag_checks']:>5} "
-            f"loop_versions={metrics['loop_versions']:>4} pow2={metrics['pow2_div_rem']:>4} "
-            f"xblock_loads={metrics['cross_block_loads']:>5} licm_hoists={metrics['licm_hoists']:>7} "
-            f"ovf_elim={metrics['overflow_checks']:>5} dead_cold_blocks={metrics['dead_cold_blocks']:>5} "
-            f"dead_insts={metrics['dead_instructions']:>5}"
+            f"[clif-v4] {name:<13} fns={len(records):>5} rewrite={elapsed:6.2f}s "
+            f"br={metrics['branches_removed']:>6} signed_pow2={metrics['signed_pow2_div_rem']:>5} "
+            f"pow2={metrics['pow2_div_rem']:>4} superblock_merges={metrics['superblock_merges']:>6} "
+            f"trampolines={metrics['trampolines_threaded']:>6} peepholes={metrics['peepholes']:>4} "
+            f"dead_cold_blocks={metrics['dead_cold_blocks']:>5} "
+            f"tag_checks={metrics['tag_checks']:>5} loop_versions={metrics['loop_versions']:>4} "
+            f"xblock_loads={metrics['cross_block_loads']:>5} licm_hoists={metrics['licm_hoists']:>6} "
+            f"ovf_elim={metrics['overflow_checks']:>5} dead_insts={metrics['dead_instructions']:>5}"
         )
         if name == "sqlite":
             print(
-                f"[clif-v3] sqlite rewrite <25s verified: {elapsed:.2f}s; "
+                f"[clif-v4] sqlite rewrite <25s verified: {elapsed:.2f}s; "
                 f"rules={dict(kinds)}"
             )
     assert grand_kinds["overflow_check_elimination"] > 0
@@ -1579,17 +2139,29 @@ def test_real_milo_clif_3c83887_all_corpora() -> None:
     assert grand_kinds["pow2_div_rem"] > 0
     assert grand_kinds["cross_block_load_cse"] > 0
     assert grand_kinds["loop_licm"] > 0
+    assert grand_kinds["signed_pow2_div_rem"] > 0
+    assert grand_kinds["superblock_merge"] > 0
+    assert grand_kinds["peephole"] > 0
+    assert grand_metrics["signed_pow2_div_rem"] > 4000, grand_metrics
+    assert grand_metrics["superblock_merges"] > 50000, grand_metrics
+    assert grand_metrics["trampolines_threaded"] > 30000, grand_metrics
+    assert grand_metrics["peepholes"] > 50, grand_metrics
     print(
         "[OK] Real milo 3c83887 corpora (incl. sqlite <25s) rewritten & 100% valid CLIF; "
-        f"v3 totals: branches={grand_metrics['branches_removed']} "
+        f"v4 totals: branches={grand_metrics['branches_removed']} "
+        f"signed_pow2={grand_metrics['signed_pow2_div_rem']} "
+        f"pow2={grand_metrics['pow2_div_rem']} "
+        f"superblock_merges={grand_metrics['superblock_merges']} "
+        f"trampolines={grand_metrics['trampolines_threaded']} "
+        f"peepholes={grand_metrics['peepholes']} "
         f"tag_checks={grand_metrics['tag_checks']} loop_versions={grand_metrics['loop_versions']} "
-        f"pow2={grand_metrics['pow2_div_rem']} xblock_loads={grand_metrics['cross_block_loads']} "
-        f"licm_hoists={grand_metrics['licm_hoists']} ovf_elim={grand_metrics['overflow_checks']} "
+        f"xblock_loads={grand_metrics['cross_block_loads']} licm_hoists={grand_metrics['licm_hoists']} "
+        f"ovf_elim={grand_metrics['overflow_checks']} "
         f"dead_cold_blocks={grand_metrics['dead_cold_blocks']}"
     )
 
 
-def test_v3_real_verifier_spot_check_30() -> None:
+def test_v4_real_verifier_spot_check_40() -> None:
     cdir = _clif_corpus_dir()
     if cdir is None:
         print("[SKIP] milo_clif_3c83887 corpus / verifier not available for spot check")
@@ -1600,11 +2172,21 @@ def test_v3_real_verifier_spot_check_30() -> None:
         return
     unsupported = ("trapz", "br_table", "f64", "f32")
     cands: List[Any] = []
-    for name in ["chess_fast", "chess_clear", "json_fast", "inflate_fast", "bzip2"]:
+    for name in [
+        "chess_fast",
+        "chess_clear",
+        "json_fast",
+        "inflate_fast",
+        "bzip2",
+        "sqlite",
+    ]:
         path = cdir / f"{name}.jsonl"
         if not path.exists():
             continue
-        for line in path.open("r", encoding="utf-8"):
+        max_recs = 500 if name == "sqlite" else None
+        for li, line in enumerate(path.open("r", encoding="utf-8")):
+            if max_recs is not None and li >= max_recs:
+                break
             if not line.strip():
                 continue
             r = json.loads(line)
@@ -1613,24 +2195,38 @@ def test_v3_real_verifier_spot_check_30() -> None:
                 continue
             if any(tok in out["clif_ir"] for tok in unsupported):
                 continue
-            cands.append((len(r["clif_ir"]), name, r, out))
+            has_signed = any(
+                int(a.get("signed_pow2_div_rem", 0)) > 0
+                for a in out["rewrites_applied"]
+            )
+            cands.append((len(r["clif_ir"]), name, r, out, has_signed))
     cands.sort(key=lambda x: x[0])
+    signed_cands = [c for c in cands if c[4]][:12]
+    other_cands = [c for c in cands if not c[4]][:45]
+    selected = signed_cands + other_cands
+    selected.sort(key=lambda x: x[0])
     checked = 0
     unsat = 0
     unknown = 0
     sat = 0
+    signed_checked = 0
+    isa_checked = 0
     try:
-        for _sz, name, r, out in cands:
-            if checked >= 35:
+        for _sz, name, r, out, has_signed in selected:
+            if checked >= 55:
                 break
             try:
-                res = vc.verify_clif_equiv(r["clif_ir"], out["clif_ir"], timeout_ms=3000)
+                res = vc.verify_clif_equiv(
+                    r["clif_ir"], out["clif_ir"], timeout_ms=3000
+                )
             except Exception:
                 continue
             if res.get("ok") is not True:
                 continue
             status = res.get("status")
-            if status == "sat" or res.get("smt_proven") is False and status == "unsat":
+            if status == "sat" or (
+                res.get("smt_proven") is False and status == "unsat"
+            ):
                 sat += 1
                 raise AssertionError(
                     f"Z3 counterexample for {name}/{r['name']}: {res}"
@@ -1640,16 +2236,25 @@ def test_v3_real_verifier_spot_check_30() -> None:
                 unsat += 1
             else:
                 unknown += 1
+            if has_signed:
+                signed_checked += 1
+            if "block" in out["clif_ir"] and any(
+                a["kind"] == "superblock_merge"
+                for a in out["rewrites_applied"]
+            ):
+                isa_checked += 1
     finally:
         try:
             vc.close()
         except Exception:
             pass
-    assert checked >= 30, f"only {checked} rewritten functions verified"
+    assert checked >= 45, f"only {checked} rewritten functions verified"
     assert sat == 0
+    assert signed_checked >= 5, f"only {signed_checked} signed_pow2 functions verified"
     print(
-        f"[OK] Real Milo v3 verifier spot-check: {checked} rewritten functions, "
-        f"0 sat miscompilations (unsat={unsat}, unknown={unknown})"
+        f"[OK] Real Milo v4 verifier spot-check: {checked} rewritten functions, "
+        f"0 sat miscompilations (unsat={unsat}, unknown={unknown}; "
+        f"signed_pow2_checked={signed_checked}, superblock_checked={isa_checked})"
     )
 
 
@@ -1699,8 +2304,8 @@ def test_milo_build_clif_rewrites_five_programs() -> None:
             r2 = subprocess.run([str(opt_bin)], cwd=cwd, capture_output=True, text=True, timeout=60)
             assert r1.returncode == 0 and r2.returncode == 0, f"{prog} run rc {r1.returncode}/{r2.returncode}"
             assert r1.stdout == r2.stdout, f"{prog}: stdout differs after --clif-rewrites"
-            print(f"[clif-v3-build] {prog:<13} 0 warnings, identical stdout ({len(r1.stdout.splitlines())} lines)")
-    print("[OK] milo build --clif-rewrites verified: 0 warnings & 100% identical stdout on 6 programs (incl. sqlite)")
+            print(f"[clif-v4-build] {prog:<13} 0 warnings, identical stdout ({len(r1.stdout.splitlines())} lines)")
+    print("[OK] milo build --clif-rewrites verified: 0 warnings & 100% identical stdout on ALL 6 programs (incl. sqlite)")
 
 
 def main() -> None:
@@ -1719,11 +2324,16 @@ def main() -> None:
     test_v3_pass_j_pow2_div_rem_nonneg_and_z3()
     test_v3_pass_k_cross_block_load_and_licm()
     test_v3_pass_l_per_fn_config_gating()
+    test_v4_pass_k_register_safe_licm()
+    test_v4_pass_m_exact_signed_pow2_z3()
+    test_v4_pass_n_trampoline_threading()
+    test_v4_pass_n_superblock_merge_and_reoptimize()
+    test_v4_pass_n_algebraic_peepholes()
     test_real_milo_55dcb72_five_program_scan()
     test_real_milo_clif_3c83887_all_corpora()
-    test_v3_real_verifier_spot_check_30()
+    test_v4_real_verifier_spot_check_40()
     test_milo_build_clif_rewrites_five_programs()
-    print("\nALL CLIF SUPEROPT TESTS PASSED")
+    print("\nALL CLIF SUPEROPT v4 TESTS PASSED")
 
 
 if __name__ == "__main__":

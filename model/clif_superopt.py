@@ -10,7 +10,7 @@ This module works directly on REAL Cranelift CLIF emitted by Milo (55dcb72):
     branch trees & power-of-two `srem`/`sdiv` dispatches, redundant `iconst` / dead
     pure instructions / branch-diamond `select` opportunities, and intra-block
     store-to-load / duplicate-load candidates.
-  * Structured CLIF rewrite pass prototype implementing CLIF Superoptimizer v3:
+  * Structured CLIF rewrite pass prototype implementing CLIF Superoptimizer v4:
       (a) branch-diamond / constant-return-tree -> branchless `select` chains
           with safe gating (<=3 pure instructions per arm, never cold),
       (b) dominated duplicate tag/value-check elimination (O(N) dominance sweep),
@@ -24,7 +24,17 @@ This module works directly on REAL Cranelift CLIF emitted by Milo (55dcb72):
       (h) dead unreachable block / dead pure instruction pruning,
       (J) non-negative power-of-two `srem`/`sdiv` -> `band`/`ushr` strength
           reduction gated by sound signed-64 interval proofs (`lo >= 0`),
-      (K2) loop-invariant pure code motion (LICM) into unique preheaders,
+      (K2) register-pressure-safe loop-invariant code motion (LICM): only
+          expensive ops (`symbol_value`, `imul`, `sdiv/udiv/srem/urem`,
+          `clz/ctz/popcnt`, invariant `notrap` load in write-free loops),
+          never cheap `iconst` literals, capped at <=4 hoisted values/loop,
+      (M) exact 64-bit signed power-of-two `sdiv`/`srem` replacement valid for
+          ALL signed 64-bit integers (including negatives and INT64_MIN):
+          sign-bias arithmetic right shift, no `lo >= 0` guard required
+          (shorter 2-op `ushr`/`band` fast path kept when `lo >= 0` proven),
+      (N) empty-trampoline jump threading, single-predecessor superblock
+          merging (params rebound via SSA aliases + post-merge intra-block
+          CSE/peephole/DCE), and algebraic CLIF peepholes,
       (L) per-function pass-mask gating (`pass_config` / `per_fn_config`).
   * CFG/dominator engine uses Cooper-Harvey-Kennedy iterative dominators on
     reverse postorder with Euler interval dominance queries (O(N) per function).
@@ -42,7 +52,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -68,7 +78,7 @@ BENCHMARK_PROGRAMS: Tuple[Tuple[str, str], ...] = (
     ("bzip2", "6-bzip2/main.milo"),
 )
 
-# Per-function pass-mask keys (CLIF v3, for neural CLIF-JEPA pass selection).
+# Per-function pass-mask keys (CLIF v4, for neural CLIF-JEPA pass selection).
 PASS_CONFIG_KEYS: Tuple[str, ...] = (
     "select",
     "tag_prop",
@@ -78,6 +88,9 @@ PASS_CONFIG_KEYS: Tuple[str, ...] = (
     "licm",
     "ovf_elim",
     "dead_prune",
+    "signed_pow2",
+    "superblock",
+    "peephole",
 )
 PASS_CONFIG_TO_ENABLE: Dict[str, str] = {
     "select": "enable_select",
@@ -88,6 +101,9 @@ PASS_CONFIG_TO_ENABLE: Dict[str, str] = {
     "licm": "enable_licm",
     "ovf_elim": "enable_overflow_elim",
     "dead_prune": "enable_dead_prune",
+    "signed_pow2": "enable_signed_pow2",
+    "superblock": "enable_superblock",
+    "peephole": "enable_peephole",
 }
 
 # ---------------------------------------------------------------------------
@@ -5240,7 +5256,7 @@ def _rewrite_pow2_div_rem(
         return False
 
     prov = _IntervalProver(fn, facts, cfg, seeds)
-    fresh = _FreshIds(max(facts.max_v, _max_value_id(fn)))
+    fresh = _FreshIds(facts.max_v)
     by_block: Dict[str, List[Tuple[ClifInst, str, int, int]]] = {}
     for blk_label, inst, a_tok, C, k in candidates:
         by_block.setdefault(blk_label, []).append((inst, a_tok, C, k))
@@ -5305,6 +5321,273 @@ def _rewrite_pow2_div_rem(
                     ),
                 }
             )
+        if block_changed:
+            blk.insts = new_insts
+            blk.invalidate()
+    if changed:
+        fn._block_map = {b.label: b for b in fn.blocks}
+    return changed
+
+
+# ---------------------------------------------------------------------------
+# Pass M (v4): exact 64-bit signed power-of-two sdiv/srem replacement
+# ---------------------------------------------------------------------------
+
+def _is_64bit_signed_divrem_inst(
+    inst: ClifInst, divisor_tok: str, facts: ValueFacts
+) -> bool:
+    op = inst.opcode
+    if op in ("sdiv.i64", "srem.i64", "udiv.i64", "urem.i64"):
+        return True
+    if op not in ("sdiv", "srem", "udiv", "urem"):
+        return False
+    # Unsuffixed ops infer their width from operands. Inspect the constant
+    # divisor / other operand producers; only rewrite 64-bit operations.
+    for tok in (divisor_tok,):
+        rv = facts.resolve(tok.strip())
+        prod = facts.producer.get(rv)
+        if prod is not None and prod._op_base == "iconst":
+            if prod.opcode.endswith(".i32"):
+                return False
+            if prod.opcode.endswith(".i64"):
+                return True
+    if ".i32" in op or ".i16" in op or ".i8" in op:
+        return False
+    return True
+
+
+def _signed_pow2_universal_lines(
+    a_tok: str, res: str, is_rem: bool, k: int, fresh: _FreshIds
+) -> List[str]:
+    """Emit exact CLIF for q = trunc(a / 2^k) or r = a - q*2^k over ALL i64."""
+    lines: List[str] = []
+    if k == 1:
+        # sign bit itself is the bias (1 for negative, 0 for non-negative).
+        v63 = fresh.new()
+        v1 = fresh.new()
+        vbias = fresh.new()
+        vadj = fresh.new()
+        lines.append(f"{v63} = iconst.i64 63")
+        lines.append(f"{v1} = iconst.i64 1")
+        lines.append(f"{vbias} = ushr.i64 {a_tok}, {v63}")
+        lines.append(f"{vadj} = iadd.i64 {a_tok}, {vbias}")
+        if not is_rem:
+            lines.append(f"{res} = sshr.i64 {vadj}, {v1}")
+        else:
+            vq = fresh.new()
+            vmul = fresh.new()
+            lines.append(f"{vq} = sshr.i64 {vadj}, {v1}")
+            lines.append(f"{vmul} = ishl.i64 {vq}, {v1}")
+            lines.append(f"{res} = isub.i64 {a_tok}, {vmul}")
+        return lines
+    v63 = fresh.new()
+    vsign = fresh.new()
+    v64mk = fresh.new()
+    vbias = fresh.new()
+    vk = fresh.new()
+    vadj = fresh.new()
+    lines.append(f"{v63} = iconst.i64 63")
+    lines.append(f"{vsign} = sshr.i64 {a_tok}, {v63}")
+    lines.append(f"{v64mk} = iconst.i64 {64 - k}")
+    lines.append(f"{vbias} = ushr.i64 {vsign}, {v64mk}")
+    lines.append(f"{vk} = iconst.i64 {k}")
+    lines.append(f"{vadj} = iadd.i64 {a_tok}, {vbias}")
+    if not is_rem:
+        lines.append(f"{res} = sshr.i64 {vadj}, {vk}")
+    else:
+        vq = fresh.new()
+        vmul = fresh.new()
+        lines.append(f"{vq} = sshr.i64 {vadj}, {vk}")
+        lines.append(f"{vmul} = ishl.i64 {vq}, {vk}")
+        lines.append(f"{res} = isub.i64 {a_tok}, {vmul}")
+    return lines
+
+
+def _rewrite_signed_pow2_div_rem(
+    fn: ClifFunction,
+    facts: ValueFacts,
+    cfg: Optional[Dict[str, Any]],
+    applied: List[Dict[str, Any]],
+    *,
+    prove_ranges: bool = True,
+) -> bool:
+    """Pass M (v4): exact signed 64-bit sdiv/srem by 2^k for ALL integers.
+
+    Unlike Pass J (which requires a `lo >= 0` range proof and emits 2-op
+    `ushr`/`band`), this pass handles negative dividends and INT64_MIN via
+    sign-bias correction:
+
+        v_sign = sshr.i64 a, v_63               ; 0 if a>=0 else -1
+        v_bias = ushr.i64 v_sign, v_64_minus_k  ; 0 or 2^k - 1
+        v_adj  = iadd.i64 a, v_bias
+        q      = sshr.i64 v_adj, v_k            ; truncating signed division
+        r      = isub.i64 a, ishl.i64 q, v_k
+
+    When `lo >= 0` IS proven it still emits the shorter 2-op `ushr`/`band`
+    fast path. When `k == 1` the bias is simply `ushr.i64 a, 63`.
+    """
+    if cfg is None:
+        cfg = _build_cfg(fn)
+    resolve = facts.resolve
+    producer = facts.producer
+
+    def const_token(tok: str) -> Optional[int]:
+        tok = tok.strip()
+        c = facts.get_const(tok)
+        if c is not None:
+            return c
+        rv = resolve(tok)
+        c = facts.const.get(rv)
+        if c is not None:
+            return c
+        p = producer.get(rv)
+        if p is not None and p._op_base == "iconst":
+            c = _parse_int_imm(p.operands)
+            if c is not None:
+                facts.const[rv] = c
+                return c
+        return _parse_int_imm(tok)
+
+    candidates: List[Tuple[str, ClifInst, str, int, int]] = []
+    seeds: List[str] = []
+    for blk in fn.blocks:
+        for inst in blk.code_insts:
+            if inst.opcode not in (
+                "srem",
+                "srem.i64",
+                "sdiv",
+                "sdiv.i64",
+            ):
+                continue
+            if len(inst.results) != 1:
+                continue
+            parts = _split_top_level(inst.operands)
+            if len(parts) != 2:
+                continue
+            a_tok = parts[0].strip()
+            c_tok = parts[1].strip()
+            c_val_raw = const_token(c_tok)
+            if c_val_raw is None:
+                continue
+            if not _is_64bit_signed_divrem_inst(inst, c_tok, facts):
+                continue
+            C = _to_signed64(c_val_raw)
+            if C <= 0 or not _const_power_of_two(C):
+                continue
+            k = C.bit_length() - 1
+            if not (1 <= k <= 62):
+                continue
+            candidates.append((blk.label, inst, a_tok, C, k))
+            seeds.append(a_tok)
+    if not candidates:
+        return False
+
+    prov = _IntervalProver(fn, facts, cfg, seeds) if prove_ranges else None
+    fresh = _FreshIds(max(facts.max_v, _max_value_id(fn)))
+    by_block: Dict[str, List[Tuple[ClifInst, str, int, int]]] = {}
+    for blk_label, inst, a_tok, C, k in candidates:
+        by_block.setdefault(blk_label, []).append((inst, a_tok, C, k))
+
+    changed = False
+    for blk in fn.blocks:
+        entries = by_block.get(blk.label)
+        if not entries:
+            continue
+        bi = cfg["idx"].get(blk.label)
+        if bi is None or not cfg["reachable"][bi]:
+            continue
+        entry_map = {id(inst): (inst, a_tok, C, k) for inst, a_tok, C, k in entries}
+        local: Dict[str, Tuple[int, int]] = {}
+        new_insts: List[ClifInst] = []
+        block_changed = False
+        for inst in blk.insts:
+            ent = entry_map.get(id(inst))
+            if ent is None:
+                new_insts.append(inst)
+                continue
+            inst, a_tok, C, k = ent
+            if prov is not None:
+                iv = prov.interval_of(a_tok, bi, local)
+            else:
+                iv = (-9223372036854775808, 9223372036854775807)
+            res = inst.results[0]
+            opb = inst.op_base
+            is_rem = opb == "srem"
+            if iv[0] >= 0:
+                # Even shorter 2-op fast path when non-negativity is proven.
+                if is_rem:
+                    maskv = fresh.new()
+                    mask_inst = ClifInst.parse(f"{maskv} = iconst.i64 {C - 1}")
+                    new_inst = ClifInst.parse(
+                        f"{res} = band.i64 {a_tok}, {maskv}"
+                    )
+                    lines = [mask_inst, new_inst]
+                    repl = f"band.i64 {a_tok}, {C - 1}"
+                    rule = "signed_pow2_division_strength_reduction_nonneg_fast"
+                else:
+                    shiftv = fresh.new()
+                    shift_inst = ClifInst.parse(f"{shiftv} = iconst.i64 {k}")
+                    new_inst = ClifInst.parse(
+                        f"{res} = ushr.i64 {a_tok}, {shiftv}"
+                    )
+                    lines = [shift_inst, new_inst]
+                    repl = f"ushr.i64 {a_tok}, {k}"
+                    rule = "signed_pow2_division_strength_reduction_nonneg_fast"
+                new_insts.extend(lines)
+                desc = (
+                    f"proved {a_tok} in [{iv[0]},{iv[1]}] (>=0); replaced "
+                    f"{inst.opcode} {res}, {C} with {repl}"
+                )
+                rec: Dict[str, Any] = {
+                    "kind": "signed_pow2_div_rem",
+                    "rule": rule,
+                    "block": blk.label,
+                    "op": inst.opcode,
+                    "result": res,
+                    "divisor": C,
+                    "shift": k,
+                    "operand": a_tok,
+                    "operand_range": [iv[0], iv[1]],
+                    "replacement": repl,
+                    "signed_pow2_div_rem": 1,
+                    "signed_pow2_div_rem_rewrites": 1,
+                    "div_rem_strength_reduced": 1,
+                    "signed_unbounded": False,
+                    "branches_removed": 0,
+                    "description": desc,
+                }
+            else:
+                out_lines = _signed_pow2_universal_lines(
+                    a_tok, res, is_rem, k, fresh
+                )
+                for ln in out_lines:
+                    new_insts.append(ClifInst.parse(ln))
+                repl = " ; ".join(out_lines)
+                rec = {
+                    "kind": "signed_pow2_div_rem",
+                    "rule": "signed_pow2_division_strength_reduction",
+                    "block": blk.label,
+                    "op": inst.opcode,
+                    "result": res,
+                    "divisor": C,
+                    "shift": k,
+                    "operand": a_tok,
+                    "operand_range": [-9223372036854775808, 9223372036854775807],
+                    "replacement": repl,
+                    "signed_pow2_div_rem": 1,
+                    "signed_pow2_div_rem_rewrites": 1,
+                    "div_rem_strength_reduced": 1,
+                    "signed_unbounded": True,
+                    "branches_removed": 0,
+                    "description": (
+                        f"replaced signed {inst.opcode} {res}, {C} with exact "
+                        f"64-bit sign-bias {k}-shift sequence (all i64 incl. "
+                        f"negatives/INT64_MIN)"
+                    ),
+                }
+            applied.append(rec)
+            block_changed = True
+            changed = True
         if block_changed:
             blk.insts = new_insts
             blk.invalidate()
@@ -5535,21 +5818,48 @@ def _rewrite_cross_block_loads(
 
 
 # ---------------------------------------------------------------------------
-# Pass K2: Loop-invariant pure code motion (LICM)
+# Pass K2 (v4): Register-pressure-safe loop-invariant code motion (LICM)
 # ---------------------------------------------------------------------------
 
-_LICM_DISALLOWED_OPS = {
-    "get_stack_pointer",
-    "get_frame_pointer",
-    "get_pinned_reg",
-    "stack_addr",
-    "stack_load",
-    "stack_store",
-    "load",
-    "store",
-    "call",
-    "symbol",
+# Only genuinely expensive loop-invariant operations may be hoisted. Cheap
+# `iconst` literals are NEVER hoisted: x86-64 encodes small immediates directly
+# in instructions with zero registers, and hoisting them out of hot loops
+# increases live register pressure enough to cause stack spills.
+_LICM_EXPENSIVE_OPS = {
+    "symbol_value",
+    "imul",
+    "sdiv",
+    "udiv",
+    "srem",
+    "urem",
+    "clz",
+    "ctz",
+    "popcnt",
 }
+_LICM_LOAD_OPS = {
+    "load",
+    "uload8",
+    "uload16",
+    "uload32",
+    "sload8",
+    "sload16",
+    "sload32",
+}
+_LICM_TRAPPING_OPS = {"sdiv", "udiv", "srem", "urem"}
+_LICM_MAX_HOISTS_PER_LOOP = 4
+
+
+def _loop_is_write_free(bmap: Dict[str, ClifBlock], nodes: Set[str]) -> bool:
+    for lab in nodes:
+        blk = bmap.get(lab)
+        if blk is None:
+            continue
+        for inst in blk.code_insts:
+            if inst.op_base == "alias":
+                continue
+            if _is_memory_barrier(inst):
+                return False
+    return True
 
 
 def _rewrite_loop_licm(
@@ -5596,33 +5906,87 @@ def _rewrite_loop_licm(
     loops.sort(key=lambda x: x[0])
 
     changed = False
-    is_pure = _is_pure_instance
     for _sz, h, nodes, pre in loops:
         if pre not in bmap or h not in bmap:
             continue
+        pre_blk = bmap[pre]
+        pre_term = pre_blk.terminator
+        pre_uncond_header = False
+        if pre_term is not None and pre_term.op_base == "jump":
+            pe = _term_edges(pre_blk, pre_term)
+            if pe and pe[0].dst == h:
+                pre_uncond_header = True
+        write_free = _loop_is_write_free(bmap, nodes)
+        # Blocks guaranteed to execute on loop entry before any branch (header
+        # plus straight-line unconditional-jump chain within the loop).
+        entry_guaranteed: Set[str] = {h}
+        cur_guar = h
+        for _step in range(len(nodes)):
+            gblk = bmap.get(cur_guar)
+            if gblk is None:
+                break
+            gterm = gblk.terminator
+            if gterm is None or gterm.op_base != "jump":
+                break
+            ge = _term_edges(gblk, gterm)
+            if len(ge) != 1 or ge[0].dst not in nodes:
+                break
+            nxt = ge[0].dst
+            if nxt in entry_guaranteed:
+                break
+            entry_guaranteed.add(nxt)
+            cur_guar = nxt
+
         moved: List[Tuple[str, ClifInst]] = []
         moved_ids: Set[int] = set()
-        pre_blk = bmap[pre]
+        hoisted_values = 0
         for _round in range(32):
+            if hoisted_values >= _LICM_MAX_HOISTS_PER_LOOP:
+                break
             round_moved = False
             ordered = sorted(
                 (lab for lab in nodes if lab in bmap),
                 key=lambda lab: tin[idx[lab]] if idx.get(lab) is not None and tin[idx[lab]] != -1 else (1 << 30),
             )
             for lab in ordered:
+                if hoisted_values >= _LICM_MAX_HOISTS_PER_LOOP:
+                    break
                 blk = bmap.get(lab)
                 if blk is None:
                     continue
                 term = blk.terminator
                 for inst in blk.code_insts:
+                    if hoisted_values >= _LICM_MAX_HOISTS_PER_LOOP:
+                        break
                     if inst is term or id(inst) in moved_ids:
                         continue
                     if inst.is_alias or not inst.results or not inst.opcode:
                         continue
                     opb = inst.op_base
-                    if opb in _LICM_DISALLOWED_OPS:
+                    if opb == "iconst":
+                        # Register-pressure-safe LICM: never hoist cheap literals.
                         continue
-                    if opb not in ("iconst", "symbol_value") and not is_pure(inst):
+                    is_load = opb in _LICM_LOAD_OPS or opb.startswith("load")
+                    if opb in _LICM_EXPENSIVE_OPS:
+                        if opb in _LICM_TRAPPING_OPS:
+                            # Trapping arithmetic may only be hoisted from an
+                            # entry-guaranteed block when the preheader
+                            # unconditionally enters the loop (preserves the
+                            # first-iteration trap behavior).
+                            if lab not in entry_guaranteed or not pre_uncond_header:
+                                continue
+                    elif is_load:
+                        if not write_free:
+                            continue
+                        is_notrap = "notrap" in inst.operands
+                        if not (
+                            is_notrap
+                            or (lab in entry_guaranteed and pre_uncond_header)
+                        ):
+                            continue
+                    else:
+                        # Cheap / non-allowlisted ops (iadd, isub, iconst, ...)
+                        # stay in the loop to avoid x86-64 register spills.
                         continue
                     ok = True
                     for u in inst.uses_values():
@@ -5635,8 +5999,12 @@ def _rewrite_loop_licm(
                             break
                     if not ok:
                         continue
+                    nvals = len(inst.results)
+                    if hoisted_values + nvals > _LICM_MAX_HOISTS_PER_LOOP:
+                        continue
                     moved.append((lab, inst))
                     moved_ids.add(id(inst))
+                    hoisted_values += nvals
                     for r in inst.results:
                         facts.def_block[r] = pre
                     round_moved = True
@@ -5664,22 +6032,705 @@ def _rewrite_loop_licm(
         applied.append(
             {
                 "kind": "loop_licm",
-                "rule": "loop_invariant_pure_hoisting",
+                "rule": "register_pressure_safe_loop_invariant_hoisting",
                 "header": h,
                 "hoisted_to": pre,
                 "instructions_hoisted": len(moved),
                 "licm_hoists": len(moved),
+                "hoisted_values": hoisted_values,
+                "hoist_cap": _LICM_MAX_HOISTS_PER_LOOP,
                 "ops": ops,
                 "branches_removed": 0,
                 "description": (
-                    f"hoisted {len(moved)} loop-invariant pure instruction(s) "
-                    f"from loop {h} into preheader {pre}"
+                    f"hoisted {len(moved)} expensive loop-invariant "
+                    f"instruction(s) (cap {_LICM_MAX_HOISTS_PER_LOOP}, no "
+                    f"iconst) from loop {h} into preheader {pre}"
                 ),
             }
         )
     if changed:
         fn._block_map = {b.label: b for b in fn.blocks}
     return changed
+
+
+# ---------------------------------------------------------------------------
+# Pass N (v4): algebraic peepholes + trampoline threading + superblocks
+# ---------------------------------------------------------------------------
+
+def _peephole_type_of(
+    inst: ClifInst, toks: Sequence[str], facts: ValueFacts
+) -> str:
+    op = inst.opcode
+    dot = op.find(".")
+    if dot != -1:
+        return op[dot + 1 :]
+    for tok in toks:
+        tv = tok.strip()
+        if not _VALUE_RE.fullmatch(tv):
+            continue
+        rv = facts.resolve(tv)
+        prod = facts.producer.get(rv)
+        if prod is not None and "." in prod.opcode:
+            return prod.opcode.split(".", 1)[1]
+        ty = facts.param_types.get(rv)
+        if ty:
+            return ty
+    return "i64"
+
+
+def _rewrite_peepholes(
+    fn: ClifFunction,
+    applied: List[Dict[str, Any]],
+    facts: Optional[ValueFacts] = None,
+) -> bool:
+    """Pass N1 (v4): algebraic CLIF peepholes (identity/absorbing/select)."""
+    if facts is None:
+        cand_ops = {
+            "iadd",
+            "isub",
+            "imul",
+            "band",
+            "bor",
+            "bxor",
+            "ishl",
+            "ushr",
+            "sshr",
+            "select",
+        }
+        has_cand = False
+        for blk in fn.blocks:
+            for inst in blk.code_insts:
+                if inst.op_base in cand_ops:
+                    has_cand = True
+                    break
+            if has_cand:
+                break
+        if not has_cand:
+            return False
+        facts = ValueFacts(fn)
+    total = 0
+    rule_counts: Counter = Counter()
+    next_v = facts.max_v
+
+    def new_v() -> str:
+        nonlocal next_v
+        next_v += 1
+        return f"v{next_v}"
+
+    for blk in fn.blocks:
+        local_alias: Dict[str, str] = {}
+        local_const: Dict[str, int] = {}
+
+        def canon(tok: str) -> str:
+            t = tok.strip()
+            seen = 0
+            while t in local_alias and seen < 32:
+                nt = local_alias[t]
+                if nt == t:
+                    break
+                t = nt
+                seen += 1
+            if t in local_const:
+                return t
+            return facts.resolve(t)
+
+        def const_of(tok: str) -> Optional[int]:
+            t = tok.strip()
+            c = local_const.get(t)
+            if c is not None:
+                return c
+            ct = canon(tok)
+            c = local_const.get(ct)
+            if c is not None:
+                local_const[t] = c
+                return c
+            c = facts.get_const(ct)
+            if c is not None:
+                local_const[ct] = c
+                return c
+            c = facts.get_const(t.strip())
+            if c is not None:
+                local_const[t] = c
+                return c
+            return _parse_int_imm(t)
+
+        def is_val_token(tok: str) -> bool:
+            return bool(_VALUE_RE.fullmatch(tok.strip()))
+
+        new_insts: List[ClifInst] = []
+        block_changed = False
+        for inst in blk.insts:
+            if (
+                inst.is_alias
+                or not inst.opcode
+                or len(inst.results) != 1
+                or not inst.operands
+            ):
+                new_insts.append(inst)
+                continue
+            opb = inst.op_base
+            if opb not in (
+                "iadd",
+                "isub",
+                "imul",
+                "band",
+                "bor",
+                "bxor",
+                "ishl",
+                "ushr",
+                "sshr",
+                "select",
+            ):
+                new_insts.append(inst)
+                continue
+            res = inst.results[0]
+            parts = _split_top_level(inst.operands)
+            ty = _peephole_type_of(inst, parts, facts)
+            suffix = inst.opcode.split(".", 1)[1] if "." in inst.opcode else ty
+
+            alias_target: Optional[str] = None
+            alias_const: Optional[int] = None
+            alias_rule = ""
+            repl_insts: Optional[List[ClifInst]] = None
+            repl_rule = ""
+            zero_tok: Optional[str] = None
+
+            def forward(target: str, rule: str, cval: Optional[int] = None) -> None:
+                nonlocal alias_target, alias_const, alias_rule
+                if not is_val_token(target):
+                    return
+                alias_target = target.strip()
+                alias_rule = rule
+                if cval is not None:
+                    alias_const = cval
+                else:
+                    alias_const = const_of(alias_target)
+
+            def zero_forward(hint: Optional[str], rule: str) -> None:
+                nonlocal zero_tok
+                if hint is not None and is_val_token(hint):
+                    forward(hint, rule, cval=0)
+                    return
+                z = new_v()
+                zero_tok = z
+                forward(z, rule, cval=0)
+
+            if opb == "iadd" and len(parts) == 2:
+                a, b = parts[0].strip(), parts[1].strip()
+                ca, cb = const_of(a), const_of(b)
+                if cb == 0:
+                    forward(a, "iadd_zero")
+                elif ca == 0:
+                    forward(b, "iadd_zero")
+            elif opb == "isub" and len(parts) == 2:
+                a, b = parts[0].strip(), parts[1].strip()
+                if const_of(b) == 0:
+                    forward(a, "isub_zero")
+            elif opb == "imul" and len(parts) == 2:
+                a, b = parts[0].strip(), parts[1].strip()
+                ca, cb = const_of(a), const_of(b)
+                if ca == 0:
+                    zero_forward(a, "imul_zero")
+                elif cb == 0:
+                    zero_forward(b, "imul_zero")
+                elif ca == 1:
+                    forward(b, "imul_one")
+                elif cb == 1:
+                    forward(a, "imul_one")
+                else:
+                    cnc: Optional[int] = None
+                    xc: Optional[str] = None
+                    if ca is not None:
+                        cnc, xc = _to_signed64(ca), b
+                    elif cb is not None:
+                        cnc, xc = _to_signed64(cb), a
+                    if (
+                        cnc is not None
+                        and cnc > 1
+                        and (cnc & (cnc - 1)) == 0
+                        and xc is not None
+                        and is_val_token(xc)
+                    ):
+                        k = cnc.bit_length() - 1
+                        max_k = 30 if ty == "i32" else 62
+                        if 1 <= k <= max_k:
+                            fk = new_v()
+                            repl_insts = [
+                                ClifInst.parse(f"{fk} = iconst.{ty} {k}"),
+                                ClifInst.parse(
+                                    f"{res} = ishl.{suffix} {xc.strip()}, {fk}"
+                                ),
+                            ]
+                            repl_rule = "imul_pow2_to_ishl"
+            elif opb == "band" and len(parts) == 2:
+                a, b = parts[0].strip(), parts[1].strip()
+                ca, cb = const_of(a), const_of(b)
+                if ca is not None and _to_signed64(ca) == -1:
+                    forward(b, "band_allones")
+                elif cb is not None and _to_signed64(cb) == -1:
+                    forward(a, "band_allones")
+                elif ca == 0:
+                    zero_forward(a, "band_zero")
+                elif cb == 0:
+                    zero_forward(b, "band_zero")
+            elif opb in ("bor", "bxor") and len(parts) == 2:
+                a, b = parts[0].strip(), parts[1].strip()
+                ca, cb = const_of(a), const_of(b)
+                if cb == 0:
+                    forward(a, f"{opb}_zero")
+                elif ca == 0:
+                    forward(b, f"{opb}_zero")
+            elif opb in ("ishl", "ushr", "sshr") and len(parts) == 2:
+                a, b = parts[0].strip(), parts[1].strip()
+                if const_of(b) == 0:
+                    forward(a, f"{opb}_zero")
+            elif opb == "select" and len(parts) == 3:
+                c, t, f = parts[0].strip(), parts[1].strip(), parts[2].strip()
+                if canon(t) == canon(f):
+                    forward(t, "select_same_arm")
+                else:
+                    cc = const_of(c)
+                    if cc == 1:
+                        forward(t, "select_const_true")
+                    elif cc == 0:
+                        forward(f, "select_const_false")
+
+            if repl_insts is not None:
+                new_insts.extend(repl_insts)
+                rule_counts[repl_rule] += 1
+                total += 1
+                block_changed = True
+                continue
+            if alias_target is not None:
+                if zero_tok is not None:
+                    new_insts.append(
+                        ClifInst.parse(f"{zero_tok} = iconst.{ty} 0")
+                    )
+                raw = f"{res} -> {alias_target}"
+                if inst.comment:
+                    raw += inst.comment
+                new_insts.append(ClifInst.parse(raw))
+                local_alias[res] = alias_target
+                if alias_const is not None:
+                    local_const[res] = alias_const
+                    local_const[alias_target] = alias_const
+                    if zero_tok is not None:
+                        local_const[zero_tok] = 0
+                rule_counts[alias_rule] += 1
+                total += 1
+                block_changed = True
+                continue
+            new_insts.append(inst)
+        if block_changed:
+            blk.insts = new_insts
+            blk.invalidate()
+    if not total:
+        return False
+    applied.append(
+        {
+            "kind": "peephole",
+            "rule": "algebraic_clif_peephole",
+            "peepholes": total,
+            "rule_counts": dict(rule_counts),
+            "branches_removed": 0,
+            "description": (
+                f"applied {total} algebraic CLIF peephole(s): "
+                + ", ".join(f"{k}={v}" for k, v in sorted(rule_counts.items()))
+            ),
+        }
+    )
+    fn._block_map = {b.label: b for b in fn.blocks}
+    return True
+
+
+def _subst_value_tokens(text: str, mapping: Dict[str, str]) -> str:
+    if not mapping or "v" not in text:
+        return text
+    cur = text
+    for _ in range(32):
+        nxt = _VALUE_RE.sub(
+            lambda m: mapping.get(m.group(0), m.group(0)), cur
+        )
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _rewrite_superblock_merge(
+    fn: ClifFunction,
+    applied: List[Dict[str, Any]],
+    facts: Optional[ValueFacts] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> bool:
+    """Pass N2/N3 (v4): empty-trampoline threading + single-pred superblocks.
+
+    Phase 1 threads empty trampoline blocks `B(p...) { aliases; jump C(args) }`
+    directly to `C` by substituting B's params/aliases into each predecessor's
+    branch/brif target.  Phase 2 inlines any block B with exactly one
+    predecessor A (where A ends `jump B(args)`) directly into A, rebinding B's
+    params via SSA aliases `param -> arg` and preserving all value names.
+    """
+    bmap = fn.block_map
+    order = [b.label for b in fn.blocks]
+    if not order:
+        return False
+    entry = "block0" if "block0" in bmap else order[0]
+    alive: Dict[str, bool] = {lab: True for lab in order}
+    out_targets: Dict[str, List[str]] = {}
+    preds: Dict[str, List[str]] = {lab: [] for lab in order}
+    for blk in fn.blocks:
+        tg = [e.dst for e in _term_edges(blk)]
+        out_targets[blk.label] = tg
+        for t in tg:
+            if t in preds:
+                preds[t].append(blk.label)
+    # Global value use counts (maintained incrementally in Phase 1 so empty
+    # trampoline qualification is O(|B|), not O(|function|)).
+    use_count: Dict[str, int] = {}
+    for blk in fn.blocks:
+        for inst in blk.insts:
+            if not inst.is_alias and not inst.opcode:
+                continue
+            for v in inst.uses_values():
+                use_count[v] = use_count.get(v, 0) + 1
+
+    def adjust_uses(inst: Any, delta: int) -> None:
+        if not inst.is_alias and not inst.opcode:
+            return
+        for v in inst.uses_values():
+            nv = use_count.get(v, 0) + delta
+            if nv <= 0:
+                use_count.pop(v, None)
+            else:
+                use_count[v] = nv
+
+    def remove_one(lst: Optional[List[str]], item: str) -> None:
+        if not lst:
+            return
+        try:
+            lst.remove(item)
+        except ValueError:
+            pass
+
+    trampolines_threaded = 0
+    trampoline_edges = 0
+    superblock_merges = 0
+
+    # ---- Phase 1: empty trampoline jump-threading -------------------------
+    work = deque(order)
+    queued: Set[str] = set(order)
+
+    def push(lab: str) -> None:
+        if alive.get(lab, False) and lab not in queued:
+            queued.add(lab)
+            work.append(lab)
+
+    def trampoline_info(
+        B: str,
+    ) -> Optional[Tuple[ClifBlock, str, List[Tuple[str, List[str]]]]]:
+        if B == entry or B == "block0" or not alive.get(B, False):
+            return None
+        blk = bmap.get(B)
+        if blk is None:
+            return None
+        code = blk.code_insts
+        if len(code) != 1:
+            return None
+        term = code[0]
+        if term is not blk.terminator or term.op_base != "jump":
+            return None
+        edges = _term_edges(blk, term)
+        if len(edges) != 1:
+            return None
+        e0 = edges[0]
+        C = e0.dst
+        if C == B or not alive.get(C, False):
+            return None
+        # No value defined by block B (params or aliases) may be used outside B.
+        defined: Set[str] = {pv for pv, _ty in blk.params}
+        for inst in blk.insts:
+            if inst.is_alias and inst.results:
+                defined.add(inst.results[0])
+        if defined:
+            local_uses: Dict[str, int] = {}
+            for inst in blk.insts:
+                if not inst.is_alias and not inst.opcode:
+                    continue
+                for u in inst.uses_values():
+                    if u in defined:
+                        local_uses[u] = local_uses.get(u, 0) + 1
+            for name in defined:
+                if use_count.get(name, 0) > local_uses.get(name, 0):
+                    return None
+        plist = [p for p in set(preds.get(B, [])) if alive.get(p, False)]
+        if not plist:
+            return None
+        for P in plist:
+            pblk = bmap.get(P)
+            if pblk is None:
+                return None
+            pterm = pblk.terminator
+            if pterm is None or pterm.op_base not in ("jump", "brif"):
+                return None
+            for pe in _term_edges(pblk, pterm):
+                if pe.dst == B and len(pe.args) != len(blk.params):
+                    return None
+        return blk, C, []
+
+    while work:
+        B = work.popleft()
+        queued.discard(B)
+        if not alive.get(B, False):
+            continue
+        info = trampoline_info(B)
+        if info is None:
+            continue
+        blk_B, C, _ = info
+        b_edges = _term_edges(blk_B)
+        if len(b_edges) != 1:
+            continue
+        b_tgt_args = b_edges[0].args
+        alias_raw: Dict[str, str] = {}
+        for inst in blk_B.insts:
+            if inst.is_alias and inst.results and inst.alias_target:
+                alias_raw[inst.results[0]] = inst.alias_target.strip()
+
+        def compute_new_spec(edge_args: List[str]) -> Optional[str]:
+            mapping: Dict[str, str] = {}
+            for i, (pv, _ty) in enumerate(blk_B.params):
+                mapping[pv] = edge_args[i].strip()
+            for a_res, a_tgt in alias_raw.items():
+                mapping[a_res] = _subst_value_tokens(a_tgt, mapping)
+            new_args = [
+                _subst_value_tokens(a.strip(), mapping) for a in b_tgt_args
+            ]
+            if new_args:
+                return f"{C}(" + ", ".join(new_args) + ")"
+            return C
+
+        plist = [
+            p for p in dict.fromkeys(preds.get(B, [])) if alive.get(p, False)
+        ]
+        if not plist:
+            continue
+        # Precompute rewrites for every predecessor; abort cleanly on any issue.
+        planned: List[Tuple[str, ClifInst, List[str], int]] = []
+        bad = False
+        for P in plist:
+            pblk = bmap.get(P)
+            if pblk is None:
+                bad = True
+                break
+            pterm = pblk.terminator
+            if pterm is None or pterm.op_base not in ("jump", "brif"):
+                bad = True
+                break
+            op = pterm.op_base
+            redirected = 0
+            if op == "jump":
+                spec = pterm.operands.strip()
+                lab, args = _parse_block_spec(spec)
+                if lab != B:
+                    bad = True
+                    break
+                if len(args) != len(blk_B.params):
+                    bad = True
+                    break
+                ns = compute_new_spec(args)
+                if ns is None or ns == spec:
+                    bad = True
+                    break
+                new_code = f"{pterm.opcode} {ns}"
+                redirected = 1
+            else:
+                parts = _split_top_level(pterm.operands)
+                if len(parts) != 3:
+                    bad = True
+                    break
+                cond = parts[0].strip()
+                new_specs: List[str] = []
+                for sp in (parts[1].strip(), parts[2].strip()):
+                    lab, args = _parse_block_spec(sp)
+                    if lab != B:
+                        new_specs.append(sp)
+                        continue
+                    if len(args) != len(blk_B.params):
+                        bad = True
+                        break
+                    ns = compute_new_spec(args)
+                    if ns is None:
+                        bad = True
+                        break
+                    new_specs.append(ns)
+                    redirected += 1
+                if bad:
+                    break
+                if redirected == 0:
+                    bad = True
+                    break
+                new_code = (
+                    f"{pterm.opcode} {cond}, {new_specs[0]}, {new_specs[1]}"
+                )
+            if pterm.comment:
+                new_code = new_code + pterm.comment
+            planned.append((P, ClifInst.parse(new_code), list(out_targets[P]), redirected))
+        if bad:
+            continue
+        # Apply planned predecessor rewrites.
+        for P, new_term, old_targets, redirected in planned:
+            pblk = bmap[P]
+            old_term = pblk.terminator
+            if old_term is not None:
+                adjust_uses(old_term, -1)
+                for i in range(len(pblk.insts) - 1, -1, -1):
+                    inst = pblk.insts[i]
+                    if inst is old_term:
+                        pblk.insts[i] = new_term
+                        break
+                pblk.invalidate()
+                adjust_uses(new_term, 1)
+            for t in old_targets:
+                if t in preds:
+                    remove_one(preds[t], P)
+            new_edges = _term_edges(pblk)
+            new_targets = [e.dst for e in new_edges]
+            out_targets[P] = new_targets
+            for t in new_targets:
+                if t in preds:
+                    preds[t].append(P)
+            trampoline_edges += redirected
+            push(P)
+        # Remove B and its outgoing edge from the predecessor map.
+        for inst in blk_B.insts:
+            adjust_uses(inst, -1)
+        for t in out_targets.get(B, []):
+            if t in preds:
+                remove_one(preds[t], B)
+        out_targets.pop(B, None)
+        preds.pop(B, None)
+        alive[B] = False
+        trampolines_threaded += 1
+        push(C)
+
+    # ---- Phase 2: single-predecessor superblock merging -------------------
+    work = deque(order)
+    queued = set(order)
+    while work:
+        B = work.popleft()
+        queued.discard(B)
+        if not alive.get(B, False):
+            continue
+        if B == entry or B == "block0":
+            continue
+        plist = preds.get(B, [])
+        if len(plist) != 1:
+            continue
+        A = plist[0]
+        if A == B or not alive.get(A, False):
+            continue
+        ablk = bmap.get(A)
+        bblk = bmap.get(B)
+        if ablk is None or bblk is None:
+            continue
+        aterm = ablk.terminator
+        if aterm is None or aterm.op_base != "jump":
+            continue
+        aedges = _term_edges(ablk, aterm)
+        if len(aedges) != 1 or aedges[0].dst != B:
+            continue
+        aargs = aedges[0].args
+        if len(aargs) != len(bblk.params):
+            continue
+        if any(not _VALUE_RE.fullmatch(a.strip()) for a in aargs):
+            continue
+        bterm = bblk.terminator
+        if bterm is None:
+            continue
+        # Inline B into A: remove A's jump, bind B params via aliases, move B.
+        ti = -1
+        for i in range(len(ablk.insts) - 1, -1, -1):
+            if ablk.insts[i] is aterm:
+                ti = i
+                break
+        if ti == -1:
+            continue
+        alias_insts: List[ClifInst] = []
+        for (pv, _ty), arg in zip(bblk.params, aargs):
+            raw = f"{pv} -> {arg.strip()}"
+            alias_insts.append(ClifInst.parse(raw))
+        # Moving B's terminator to A requires recomputing its edge cache.
+        try:
+            bterm._edges = None
+        except Exception:
+            pass
+        # In-place tail edit avoids O(N^2) copying when block0 absorbs a long
+        # chain of single-predecessor superblocks.
+        trailing = ablk.insts[ti + 1 :]
+        del ablk.insts[ti:]
+        ablk.insts.extend(alias_insts)
+        ablk.insts.extend(bblk.insts)
+        if trailing:
+            ablk.insts.extend(trailing)
+        ablk.invalidate()
+        b_targets = list(out_targets.get(B, []))
+        # Remove A -> B predecessor entry.
+        remove_one(preds.get(B), A)
+        # Replace B with A as predecessor of B's successors.
+        for t in b_targets:
+            lst = preds.get(t)
+            if lst is None:
+                continue
+            try:
+                idx = lst.index(B)
+            except ValueError:
+                continue
+            lst[idx] = A
+        new_targets = [e.dst for e in _term_edges(ablk)]
+        # Fallback safety: if B had no edges, ensure old state consistency.
+        if not b_targets and new_targets:
+            for t in new_targets:
+                if t in preds:
+                    preds[t].append(A)
+        out_targets[A] = new_targets
+        out_targets.pop(B, None)
+        preds.pop(B, None)
+        alive[B] = False
+        superblock_merges += 1
+        push(A)
+        for t in new_targets:
+            push(t)
+
+    if superblock_merges == 0 and trampolines_threaded == 0:
+        return False
+    fn.blocks = [b for b in fn.blocks if alive.get(b.label, False)]
+    fn._block_map = {b.label: b for b in fn.blocks}
+    applied.append(
+        {
+            "kind": "superblock_merge",
+            "rule": "trampoline_threading_and_single_pred_superblock_merge",
+            "superblock_merges": superblock_merges,
+            "trampolines_threaded": trampolines_threaded,
+            "trampoline_edges_redirected": trampoline_edges,
+            "blocks_removed": superblock_merges + trampolines_threaded,
+            "branches_removed": 0,
+            "description": (
+                f"threaded {trampolines_threaded} empty trampoline block(s) "
+                f"({trampoline_edges} edge(s)) and inlined "
+                f"{superblock_merges} single-predecessor superblock(s)"
+            ),
+        }
+    )
+    return True
+
+
+def _rewrite_trampoline_and_superblock(
+    fn: ClifFunction,
+    applied: List[Dict[str, Any]],
+    facts: Optional[ValueFacts] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> bool:
+    return _rewrite_superblock_merge(fn, applied, facts=facts, cfg=cfg)
 
 
 # ---------------------------------------------------------------------------
@@ -6377,6 +7428,9 @@ def _propose_clif_rewrites_impl(
     enable_dead_prune: bool = True,
     enable_pow2: bool = True,
     enable_licm: bool = True,
+    enable_signed_pow2: bool = True,
+    enable_superblock: bool = True,
+    enable_peephole: bool = True,
     pass_config: Optional[Dict[str, bool]] = None,
     max_passes: int = 4,
 ) -> Dict[str, Any]:
@@ -6401,6 +7455,12 @@ def _propose_clif_rewrites_impl(
             enable_overflow_elim = bool(pc["ovf_elim"])
         if "dead_prune" in pc:
             enable_dead_prune = bool(pc["dead_prune"])
+        if "signed_pow2" in pc:
+            enable_signed_pow2 = bool(pc["signed_pow2"])
+        if "superblock" in pc:
+            enable_superblock = bool(pc["superblock"])
+        if "peephole" in pc:
+            enable_peephole = bool(pc["peephole"])
         # Accept enable_* aliases defensively.
         if "enable_select" in pc:
             enable_select = bool(pc["enable_select"])
@@ -6421,6 +7481,12 @@ def _propose_clif_rewrites_impl(
             enable_overflow_elim = bool(pc["enable_overflow_elim"])
         if "enable_dead_prune" in pc:
             enable_dead_prune = bool(pc["enable_dead_prune"])
+        if "enable_signed_pow2" in pc:
+            enable_signed_pow2 = bool(pc["enable_signed_pow2"])
+        if "enable_superblock" in pc:
+            enable_superblock = bool(pc["enable_superblock"])
+        if "enable_peephole" in pc:
+            enable_peephole = bool(pc["enable_peephole"])
     parse_fn = parse_clif_function
     if isinstance(fn_rec, ClifFunction):
         orig_text = fn_rec.to_clif_ir()
@@ -6476,6 +7542,13 @@ def _propose_clif_rewrites_impl(
         nonlocal facts, cfg, checks
         facts = None
         cfg = None
+        checks = None
+
+    def invalidate_facts_only() -> None:
+        # Non-CFG-changing instruction rewrites keep the CFG/dominator data
+        # valid (saves rebuilding huge dominator trees on multi-MB functions).
+        nonlocal facts, checks
+        facts = None
         checks = None
 
     def invalidate_cfg_checks() -> None:
@@ -6555,33 +7628,88 @@ def _propose_clif_rewrites_impl(
         if _rewrite_loop_licm(fn, applied, ensure_facts(), ensure_cfg()):
             changed_any = True
             dce_clean = False
-            invalidate_facts()
+            invalidate_facts_only()
 
     # (d/K1) Intra-block + dominated cross-block duplicate load CSE.
     if enable_load_cse and max_passes > 0:
         if _rewrite_duplicate_loads(fn, applied, ensure_facts()):
             changed_any = True
             dce_clean = False
-            invalidate_facts()
+            invalidate_facts_only()
         if _rewrite_cross_block_loads(
             fn, applied, ensure_facts(), ensure_cfg()
         ):
             changed_any = True
             dce_clean = False
-            invalidate_facts()
+            invalidate_facts_only()
+
+    _has_divrem = any(
+        inst.op_base in ("sdiv", "srem")
+        for blk in fn.blocks
+        for inst in blk.code_insts
+    )
+    pow2_proved_ranges = False
 
     # (J) Non-negative power-of-two srem/sdiv strength reduction.
-    if enable_pow2 and max_passes > 0:
+    if enable_pow2 and max_passes > 0 and _has_divrem:
+        pow2_proved_ranges = True
         if _rewrite_pow2_div_rem(fn, ensure_facts(), ensure_cfg(), applied):
             changed_any = True
             dce_clean = False
-            invalidate_facts()
+            invalidate_facts_only()
+            _has_divrem = any(
+                inst.op_base in ("sdiv", "srem")
+                for blk in fn.blocks
+                for inst in blk.code_insts
+            )
+
+    # (M) Exact 64-bit signed power-of-two sdiv/srem (all i64 incl. negatives).
+    # When Pass J already ran its interval prover, every remaining provably
+    # non-negative site was already emitted via its 2-op fast path.
+    if enable_signed_pow2 and max_passes > 0 and _has_divrem:
+        if _rewrite_signed_pow2_div_rem(
+            fn,
+            ensure_facts(),
+            ensure_cfg(),
+            applied,
+            prove_ranges=not pow2_proved_ranges,
+        ):
+            changed_any = True
+            dce_clean = False
+            invalidate_facts_only()
 
     # (f) Range-proven overflow-check elimination (Pass F).
     if enable_overflow_elim and max_passes > 0:
-        if _rewrite_overflow_checks(fn, ensure_facts(), ensure_cfg(), applied):
+        _has_overflow = any(
+            "overflow" in inst.opcode
+            for blk in fn.blocks
+            for inst in blk.code_insts
+        )
+        if _has_overflow and _rewrite_overflow_checks(
+            fn, ensure_facts(), ensure_cfg(), applied
+        ):
             changed_any = True
             dce_clean = False
+            invalidate_facts()
+
+    # (N2/N3) Trampoline threading + single-predecessor superblock merging,
+    # then re-run intra-block load CSE on the newly formed straight-line blocks.
+    if enable_superblock and max_passes > 0:
+        if _rewrite_superblock_merge(fn, applied):
+            changed_any = True
+            dce_clean = False
+            invalidate_facts()
+            if enable_load_cse:
+                if _rewrite_duplicate_loads(fn, applied, ensure_facts()):
+                    changed_any = True
+                    invalidate_facts_only()
+
+    # (N1) Algebraic CLIF peepholes (after superblock merging + load CSE).
+    if enable_peephole and max_passes > 0:
+        if _rewrite_peepholes(fn, applied):
+            changed_any = True
+            dce_clean = False
+            invalidate_facts_only()
 
     # (h) Dead unreachable block & dead pure instruction pruning (Pass H).
     if enable_dead_prune and max_passes > 0:
@@ -6590,16 +7718,17 @@ def _propose_clif_rewrites_impl(
             dce_clean = False
             invalidate_facts()
         if not dce_clean:
-            ensure_facts()
+            # DCE builds its own lightweight producer/def map (factoring in
+            # current alias targets directly) without rescanning full ValueFacts.
             if dominated_changed:
                 # Preserve v1 dominated-check rewrite list contract (dead chain
                 # cleanup stays implicit; dead cold blocks are still reported).
-                if _prune_dead_instructions(fn, None, alias_keep, facts, compact=False):
+                if _prune_dead_instructions(fn, None, None, None, compact=False):
                     changed_any = True
-                    invalidate_facts()
-            elif _prune_dead_instructions(fn, applied, alias_keep, facts, compact=False):
+                    invalidate_facts_only()
+            elif _prune_dead_instructions(fn, applied, None, None, compact=False):
                 changed_any = True
-                invalidate_facts()
+                invalidate_facts_only()
 
     if changed_any:
         final_text = fn.to_clif_ir()
@@ -6638,6 +7767,9 @@ def propose_clif_rewrites(
     enable_dead_prune: bool = True,
     enable_pow2: bool = True,
     enable_licm: bool = True,
+    enable_signed_pow2: bool = True,
+    enable_superblock: bool = True,
+    enable_peephole: bool = True,
     pass_config: Optional[Dict[str, bool]] = None,
     max_passes: int = 4,
 ) -> Dict[str, Any]:
@@ -6645,7 +7777,8 @@ def propose_clif_rewrites(
 
     `pass_config` (optional) gates individual pass families for neural CLIF-JEPA
     selection: keys `select`, `tag_prop`, `loop_hoist`, `pow2`, `load_cse`,
-    `licm`, `ovf_elim`, `dead_prune` (all default True).
+    `licm`, `ovf_elim`, `dead_prune`, `signed_pow2`, `superblock`, `peephole`
+    (all default True).
 
     Returns the exact `--clif-rewrites` JSONL schema:
       {"fn_id", "name", "clif_hash", "clif_ir", "rewrites_applied",
@@ -6668,6 +7801,9 @@ def propose_clif_rewrites(
             enable_dead_prune=enable_dead_prune,
             enable_pow2=enable_pow2,
             enable_licm=enable_licm,
+            enable_signed_pow2=enable_signed_pow2,
+            enable_superblock=enable_superblock,
+            enable_peephole=enable_peephole,
             pass_config=pass_config,
             max_passes=max_passes,
         )
@@ -6802,7 +7938,9 @@ def rewrite_clif_records(
         _PAR_KW = dict(kwargs)
         _PAR_CFGS = cfgs
         ctx = mp.get_context("fork")
-        chunksize = max(1, n // (workers * 8))
+        # Small dynamic chunks keep huge single functions from straggling behind
+        # a 50-record static chunk on the I/O wall of the process pool.
+        chunksize = max(1, min(8, n // (workers * 16)))
         with ctx.Pool(processes=workers) as pool:
             out = list(pool.imap(_parallel_rewrite_index, range(n), chunksize=chunksize))
         _PAR_RECS = None
