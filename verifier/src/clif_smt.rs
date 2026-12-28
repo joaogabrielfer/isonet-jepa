@@ -67,25 +67,25 @@ pub struct ClifParamGuard {
     pub val: i64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ClifSig {
     pub params: Vec<ValType>,
     pub returns: Vec<ValType>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClifFnDecl {
     pub key: String,
     pub sig: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClifTarget {
     pub block: u32,
     pub args: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClifTerm {
     Jump {
         target: ClifTarget,
@@ -108,7 +108,7 @@ pub enum ClifTerm {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClifInstr {
     pub dests: Vec<String>,
     pub op: String,
@@ -123,7 +123,7 @@ pub struct ClifInstr {
     pub raw: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClifBlock {
     pub id: u32,
     pub cold: bool,
@@ -420,7 +420,7 @@ fn parse_rhs_instr(dests: Vec<String>, rhs: &str, raw: &str) -> Result<ClifInstr
                 }
             }
         }
-        "store" => {
+        "store" | "istore8" | "istore16" | "istore32" | "istore64" => {
             let parts = split_top_level(rest, ',');
             if parts.len() < 2 {
                 return Err(format!("store requires value, address: '{raw}'"));
@@ -432,6 +432,18 @@ fn parse_rhs_instr(dests: Vec<String>, rhs: &str, raw: &str) -> Result<ClifInstr
             instr.flags = lhs_toks[..lhs_toks.len() - 1].to_vec();
             instr.store_val = Some(val_tok);
             instr.mem_addr = Some(parts[1..].join(",").trim().to_string());
+            if instr.ty.is_none() {
+                let bits = match base_op.as_str() {
+                    "istore8" => Some(8),
+                    "istore16" => Some(16),
+                    "istore32" => Some(32),
+                    "istore64" => Some(64),
+                    _ => None,
+                };
+                if let Some(w) = bits {
+                    instr.ty = Some(ValType { width: w });
+                }
+            }
         }
         "call" => {
             let (callee, args) = parse_call_expr(rest)?;
@@ -782,18 +794,28 @@ impl SymVal {
     }
 }
 
-#[derive(Clone, Debug)]
-struct TraceState {
-    len: String,
-    ops: String,
-    args: Vec<String>,
-}
-
 #[derive(Clone, Debug, Default)]
 struct CallMeta {
     callee_ids: BTreeMap<String, u64>,
     max_arity: usize,
     has_calls: bool,
+}
+
+const MEM_SORT: &str = "(Array (_ BitVec 64) (_ BitVec 8))";
+const MEM_ZERO: &str = "((as const (Array (_ BitVec 64) (_ BitVec 8))) (_ bv0 8))";
+const TRACE_SORT: &str = "(Array (_ BitVec 64) (_ BitVec 64))";
+const TRACE_ZERO: &str = "((as const (Array (_ BitVec 64) (_ BitVec 64))) (_ bv0 64))";
+const TRACE_MEM_SORT: &str =
+    "(Array (_ BitVec 64) (Array (_ BitVec 64) (_ BitVec 8)))";
+const TRACE_MEM_ZERO: &str =
+    "((as const (Array (_ BitVec 64) (Array (_ BitVec 64) (_ BitVec 8)))) ((as const (Array (_ BitVec 64) (_ BitVec 8))) (_ bv0 8)))";
+
+#[derive(Clone, Debug)]
+struct TraceState {
+    len: String,
+    ops: String,
+    args: Vec<String>,
+    mems: String,
 }
 
 struct SmtCtx {
@@ -803,11 +825,12 @@ struct SmtCtx {
     decl_set: HashSet<String>,
     bv_cache: HashMap<(u32, String), String>,
     bool_cache: HashMap<String, String>,
-    arr_cache: HashMap<String, String>,
+    arr_cache: HashMap<(String, String), String>,
     callee_ids: BTreeMap<String, u64>,
     call_uf_decls: HashMap<String, String>,
+    call_mem_uf_decls: HashMap<String, String>,
     max_arity: usize,
-    has_calls: bool,
+    uses_uf: bool,
     budget_hit: bool,
 }
 
@@ -823,8 +846,9 @@ impl SmtCtx {
             arr_cache: HashMap::new(),
             callee_ids: meta.callee_ids.clone(),
             call_uf_decls: HashMap::new(),
+            call_mem_uf_decls: HashMap::new(),
             max_arity: meta.max_arity,
-            has_calls: meta.has_calls,
+            uses_uf: meta.has_calls,
             budget_hit: false,
         }
     }
@@ -878,9 +902,27 @@ impl SmtCtx {
         name.to_string()
     }
 
-    fn declare_arr(&mut self, name: &str) -> String {
-        self.declare(name, "(Array (_ BitVec 64) (_ BitVec 64))");
+    fn declare_arr_sort(&mut self, name: &str, sort: &str) -> String {
+        self.declare(name, sort);
         name.to_string()
+    }
+
+    fn declare_mem_arr(&mut self, name: &str) -> String {
+        self.declare_arr_sort(name, MEM_SORT)
+    }
+
+    fn declare_uf(&mut self, name: &str, arg_sorts: &[String], ret_sort: &str) {
+        self.uses_uf = true;
+        if self.budget_exhausted() {
+            self.note_budget_hit();
+            return;
+        }
+        if self.decl_set.insert(name.to_string()) {
+            self.extra_decls.push(format!(
+                "(declare-fun {name} ({}) {ret_sort})",
+                arg_sorts.join(" ")
+            ));
+        }
     }
 
     fn fresh_bv_const(&mut self, prefix: &str, width: u32) -> String {
@@ -893,15 +935,22 @@ impl SmtCtx {
         name
     }
 
-    fn fresh_arr_const(&mut self, prefix: &str) -> String {
+    fn fresh_arr_const_sort(&mut self, prefix: &str, sort: &str, zero: &str) -> String {
         if self.budget_exhausted() {
             self.note_budget_hit();
-            return "((as const (Array (_ BitVec 64) (_ BitVec 64))) (_ bv0 64))"
-                .to_string();
+            return zero.to_string();
         }
         let name = self.fresh(prefix);
-        self.declare_arr(&name);
+        self.declare_arr_sort(&name, sort);
         name
+    }
+
+    fn fresh_mem_arr_const(&mut self, prefix: &str) -> String {
+        self.fresh_arr_const_sort(prefix, MEM_SORT, MEM_ZERO)
+    }
+
+    fn fresh_trace_arr_const(&mut self, prefix: &str) -> String {
+        self.fresh_arr_const_sort(prefix, TRACE_SORT, TRACE_ZERO)
     }
 
     fn bind_bv(&mut self, width: u32, expr: String) -> String {
@@ -953,24 +1002,32 @@ impl SmtCtx {
         name
     }
 
-    fn bind_arr(&mut self, expr: String) -> String {
+    fn bind_arr_sort(&mut self, sort: &str, zero: &str, expr: String) -> String {
         let e = expr.trim().to_string();
         if is_atomic_term(&e) || e.starts_with("((as const") {
             return e;
         }
-        if let Some(v) = self.arr_cache.get(&e) {
+        let key = (sort.to_string(), e.clone());
+        if let Some(v) = self.arr_cache.get(&key) {
             return v.clone();
         }
         if self.budget_exhausted() {
             self.note_budget_hit();
-            return "((as const (Array (_ BitVec 64) (_ BitVec 64))) (_ bv0 64))".to_string();
+            return zero.to_string();
         }
         let name = self.fresh("a");
-        self.defs.push_str(&format!(
-            "(define-fun {name} () (Array (_ BitVec 64) (_ BitVec 64)) {e})\n"
-        ));
-        self.arr_cache.insert(e, name.clone());
+        self.defs
+            .push_str(&format!("(define-fun {name} () {sort} {e})\n"));
+        self.arr_cache.insert(key, name.clone());
         name
+    }
+
+    fn bind_mem_arr(&mut self, expr: String) -> String {
+        self.bind_arr_sort(MEM_SORT, MEM_ZERO, expr)
+    }
+
+    fn bind_trace_arr(&mut self, expr: String) -> String {
+        self.bind_arr_sort(TRACE_SORT, TRACE_ZERO, expr)
     }
 
     fn not_bool(&mut self, a: &str) -> String {
@@ -1036,7 +1093,7 @@ impl SmtCtx {
         self.bind_bv(width, format!("(ite {c} {t} {e})"))
     }
 
-    fn ite_arr(&mut self, c: &str, t: &str, e: &str) -> String {
+    fn ite_arr_sort(&mut self, sort: &str, zero: &str, c: &str, t: &str, e: &str) -> String {
         if t == e {
             return t.to_string();
         }
@@ -1046,7 +1103,7 @@ impl SmtCtx {
         if c == "false" {
             return e.to_string();
         }
-        self.bind_arr(format!("(ite {c} {t} {e})"))
+        self.bind_arr_sort(sort, zero, format!("(ite {c} {t} {e})"))
     }
 
     fn bv_lit(&self, val: u128, width: u32) -> String {
@@ -1081,10 +1138,13 @@ impl SmtCtx {
                 out.push(self.bind_bool(format!("(not (= {sa} {sb}))")));
             }
         }
+        if a.mems != b.mems {
+            out.push(self.bind_bool(format!("(not (= {} {}))", a.mems, b.mems)));
+        }
     }
 
     fn script(&self, assertions: &[String]) -> String {
-        let logic = if self.has_calls {
+        let logic = if self.uses_uf {
             "QF_AUFBV"
         } else {
             "QF_ABV"
@@ -1104,27 +1164,39 @@ impl SmtCtx {
     }
 
     fn empty_trace(&mut self) -> TraceState {
-        let zero_arr = "((as const (Array (_ BitVec 64) (_ BitVec 64))) (_ bv0 64))".to_string();
-        let ops = self.bind_arr(zero_arr.clone());
+        let ops = self.bind_trace_arr(TRACE_ZERO.to_string());
         let mut args = Vec::new();
         for _ in 0..self.max_arity {
-            args.push(self.bind_arr(zero_arr.clone()));
+            args.push(self.bind_trace_arr(TRACE_ZERO.to_string()));
         }
+        let mems = self.bind_arr_sort(
+            TRACE_MEM_SORT,
+            TRACE_MEM_ZERO,
+            TRACE_MEM_ZERO.to_string(),
+        );
         TraceState {
             len: self.bv_lit(0, 64),
             ops,
             args,
+            mems,
         }
     }
 
     fn fresh_trace_consts(&mut self, prefix: &str) -> TraceState {
         let len = self.fresh_bv_const(&format!("{prefix}len"), 64);
-        let ops = self.fresh_arr_const(&format!("{prefix}ops"));
+        let ops = self.fresh_trace_arr_const(&format!("{prefix}ops"));
         let mut args = Vec::new();
         for _ in 0..self.max_arity {
-            args.push(self.fresh_arr_const(&format!("{prefix}arg")));
+            args.push(self.fresh_trace_arr_const(&format!("{prefix}arg")));
         }
-        TraceState { len, ops, args }
+        let mems =
+            self.fresh_arr_const_sort(&format!("{prefix}mem"), TRACE_MEM_SORT, TRACE_MEM_ZERO);
+        TraceState {
+            len,
+            ops,
+            args,
+            mems,
+        }
     }
 }
 
@@ -1299,6 +1371,7 @@ fn emit_call_with_trace(
     callee: &str,
     arg_vals: &[SymVal],
     ret_types: &[ValType],
+    mem: &mut String,
     trace: &mut TraceState,
 ) -> Result<Vec<SymVal>, SmtError> {
     let key = callee_key(func, callee);
@@ -1306,11 +1379,12 @@ fn emit_call_with_trace(
         .callee_ids
         .get(&key)
         .ok_or_else(|| SmtError::Clif(format!("unregistered callee '{key}'")))?;
+    let pre_mem = mem.clone();
 
-    // 1. Append ordered trace event.
+    // 1. Append ordered trace event (including the pre-call memory state).
     let old_len = trace.len.clone();
     let id_lit = ctx.bv_lit(callee_id as u128, 64);
-    let new_ops = ctx.bind_arr(format!("(store {} {old_len} {id_lit})", trace.ops));
+    let new_ops = ctx.bind_trace_arr(format!("(store {} {old_len} {id_lit})", trace.ops));
     let new_len = ctx.bind_bv(64, format!("(bvadd {old_len} {})", ctx.bv_lit(1, 64)));
     let mut new_args = Vec::new();
     for j in 0..ctx.max_arity {
@@ -1324,19 +1398,30 @@ fn emit_call_with_trace(
             .get(j)
             .cloned()
             .unwrap_or_else(|| trace.ops.clone());
-        new_args.push(ctx.bind_arr(format!("(store {old_arr} {old_len} {av})")));
+        new_args.push(ctx.bind_trace_arr(format!("(store {old_arr} {old_len} {av})")));
     }
+    let new_mems = ctx.bind_arr_sort(
+        TRACE_MEM_SORT,
+        TRACE_MEM_ZERO,
+        format!("(store {} {old_len} {pre_mem})", trace.mems),
+    );
     trace.len = new_len;
     trace.ops = new_ops;
     trace.args = new_args;
+    trace.mems = new_mems;
 
-    // 2. Uninterpreted function results for this callee.
+    // 2. Uninterpreted function results for this callee, parameterized by the
+    //    pre-call memory state as well as the explicit arguments.
     let mut out = Vec::new();
     let sort_key: String = arg_vals
         .iter()
         .map(|a| a.width.to_string())
         .collect::<Vec<_>>()
         .join("x");
+    let mut mem_arg_sorts: Vec<String> = vec![MEM_SORT.to_string()];
+    for a in arg_vals {
+        mem_arg_sorts.push(format!("(_ BitVec {})", a.width));
+    }
     for (ri, rt) in ret_types.iter().enumerate() {
         let uf_key = format!("{}:{}:{}:{}", sanitize(&key), ri, sort_key, rt.width);
         let uf_name = if let Some(n) = ctx.call_uf_decls.get(&uf_key) {
@@ -1349,30 +1434,31 @@ fn emit_call_with_trace(
                 sort_key,
                 rt.width
             );
-            let arg_sorts: Vec<String> = arg_vals
-                .iter()
-                .map(|a| format!("(_ BitVec {})", a.width))
-                .collect();
-            let decl = format!(
-                "(declare-fun {} ({}) (_ BitVec {}))",
-                name,
-                arg_sorts.join(" "),
-                rt.width
-            );
-            if ctx.decl_set.insert(name.clone()) {
-                ctx.extra_decls.push(decl);
-            }
+            ctx.declare_uf(&name, &mem_arg_sorts, &format!("(_ BitVec {})", rt.width));
             ctx.call_uf_decls.insert(uf_key, name.clone());
             name
         };
-        let term = if arg_vals.is_empty() {
-            uf_name
-        } else {
-            let args: Vec<&str> = arg_vals.iter().map(|a| a.term.as_str()).collect();
-            format!("({} {})", uf_name, args.join(" "))
-        };
+        let mut app_args: Vec<&str> = vec![pre_mem.as_str()];
+        app_args.extend(arg_vals.iter().map(|a| a.term.as_str()));
+        let term = format!("({} {})", uf_name, app_args.join(" "));
         out.push(SymVal::new(rt.width, term));
     }
+
+    // 3. Uninterpreted memory transition: arbitrary opaque calls may read and
+    //    mutate arbitrary memory bytes.
+    let mem_key = format!("{}:{}", sanitize(&key), sort_key);
+    let mem_uf = if let Some(n) = ctx.call_mem_uf_decls.get(&mem_key) {
+        n.clone()
+    } else {
+        let name = format!("call_mem_{}_{}", sanitize(&key), sort_key);
+        ctx.declare_uf(&name, &mem_arg_sorts, MEM_SORT);
+        ctx.call_mem_uf_decls.insert(mem_key, name.clone());
+        name
+    };
+    let mut mem_app_args: Vec<&str> = vec![pre_mem.as_str()];
+    mem_app_args.extend(arg_vals.iter().map(|a| a.term.as_str()));
+    *mem = ctx.bind_mem_arr(format!("({} {})", mem_uf, mem_app_args.join(" ")));
+
     Ok(out)
 }
 
@@ -1432,6 +1518,109 @@ fn signed_div_trap(ctx: &mut SmtCtx, a: &SymVal, b: &SymVal, _is_rem: bool) -> O
     let a_min = ctx.bind_bool(format!("(= {} {min_val})", a.term));
     let ovf = ctx.and_bool(&a_min, &b_neg1);
     Some(ctx.or_bool(&b_zero, &ovf))
+}
+
+fn mem_byte_addr(ctx: &mut SmtCtx, addr: &str, offset: usize) -> String {
+    if offset == 0 {
+        addr.to_string()
+    } else {
+        let lit = ctx.bv_lit(offset as u128, 64);
+        ctx.bind_bv(64, format!("(bvadd {addr} {lit})"))
+    }
+}
+
+fn mem_access_valid(ctx: &mut SmtCtx, pred: &str, byte_addrs: &[String]) -> String {
+    ctx.declare_uf(pred, &["(_ BitVec 64)".to_string()], "Bool");
+    let mut terms = Vec::new();
+    for a in byte_addrs {
+        terms.push(ctx.bind_bool(format!("({pred} {a})")));
+    }
+    ctx.and_many(&terms)
+}
+
+fn mem_store_bytes(
+    ctx: &mut SmtCtx,
+    mem_old: &str,
+    byte_addrs: &[String],
+    value_term: &str,
+    value_width: u32,
+) -> Result<String, SmtError> {
+    let total_bits = byte_addrs.len() as u32 * 8;
+    if value_width != total_bits {
+        return Err(SmtError::Clif(format!(
+            "store value width {value_width} does not match {} bytes",
+            byte_addrs.len()
+        )));
+    }
+    let mut cur = mem_old.to_string();
+    for (i, addr) in byte_addrs.iter().enumerate() {
+        let byte = if value_width == 8 {
+            value_term.to_string()
+        } else {
+            format!("((_ extract {} {}) {value_term})", 8 * i + 7, 8 * i)
+        };
+        cur = ctx.bind_mem_arr(format!("(store {cur} {addr} {byte})"));
+    }
+    Ok(cur)
+}
+
+fn mem_load_bytes(
+    ctx: &mut SmtCtx,
+    mem: &str,
+    byte_addrs: &[String],
+    result_width: u32,
+    signed: bool,
+) -> String {
+    let total_bits = byte_addrs.len() as u32 * 8;
+    let mut bytes = Vec::new();
+    for addr in byte_addrs {
+        let b = ctx.bind_bv(8, format!("(select {mem} {addr})"));
+        bytes.push(b);
+    }
+    let raw = if bytes.len() == 1 {
+        bytes[0].clone()
+    } else {
+        let mut expr = bytes[0].clone();
+        for b in bytes.iter().skip(1) {
+            expr = format!("(concat {b} {expr})");
+        }
+        ctx.bind_bv(total_bits, expr)
+    };
+    if result_width == total_bits {
+        raw
+    } else if result_width > total_bits {
+        let ext = result_width - total_bits;
+        let op = if signed {
+            "sign_extend"
+        } else {
+            "zero_extend"
+        };
+        ctx.bind_bv(result_width, format!("((_ {op} {ext}) {raw})"))
+    } else {
+        ctx.bind_bv(
+            result_width,
+            format!("((_ extract {} 0) {raw})", result_width - 1),
+        )
+    }
+}
+
+fn memory_width_bytes(op: &str, ty_width: u32) -> Result<(u32, bool), String> {
+    match op {
+        "uload8" => Ok((1, false)),
+        "sload8" => Ok((1, true)),
+        "uload16" => Ok((2, false)),
+        "sload16" => Ok((2, true)),
+        "uload32" => Ok((4, false)),
+        "sload32" => Ok((4, true)),
+        "load" => {
+            if ty_width == 0 || ty_width % 8 != 0 || ty_width > 128 {
+                Err(format!("unsupported load width i{ty_width}"))
+            } else {
+                Ok((ty_width / 8, false))
+            }
+        }
+        _ => Err(format!("unsupported memory op '{op}'")),
+    }
 }
 
 fn eval_instr(
@@ -1814,7 +2003,7 @@ fn eval_instr(
             Ok(None)
         }
         "load" | "uload8" | "uload16" | "uload32" | "sload8" | "sload16" | "sload32" => {
-            let w = instr
+            let result_w = instr
                 .ty
                 .map(|t| t.width)
                 .ok_or_else(|| SmtError::Clif(format!("load missing width: {}", instr.raw)))?;
@@ -1822,22 +2011,24 @@ fn eval_instr(
                 .mem_addr
                 .as_deref()
                 .ok_or_else(|| SmtError::Clif(format!("load missing address: {}", instr.raw)))?;
+            let (byte_w, signed) = memory_width_bytes(op, result_w).map_err(SmtError::Clif)?;
             let addr = eval_addr(ctx, raw_addr, env, aliases)?;
+            let byte_addrs: Vec<String> = (0..byte_w as usize)
+                .map(|i| mem_byte_addr(ctx, &addr, i))
+                .collect();
             let mem_cur = mem.clone();
-            let raw_val = ctx.bind_bv(64, format!("(select {mem_cur} {addr})"));
-            let val = if w == 64 {
-                raw_val
-            } else if w < 64 {
-                ctx.bind_bv(w, format!("((_ extract {} 0) {raw_val})", w - 1))
-            } else {
-                ctx.bind_bv(w, format!("((_ zero_extend {}) {raw_val})", w - 64))
-            };
+            let val = mem_load_bytes(ctx, &mem_cur, &byte_addrs, result_w, signed);
             if let Some(d) = instr.dests.first() {
-                env.insert(d.clone(), SymVal::new(w, val));
+                env.insert(d.clone(), SymVal::new(result_w, val));
             }
-            Ok(None)
+            if instr.flags.iter().any(|f| f == "notrap") {
+                Ok(None)
+            } else {
+                let valid = mem_access_valid(ctx, "mem_valid_read", &byte_addrs);
+                Ok(Some(ctx.not_bool(&valid)))
+            }
         }
-        "store" => {
+        "store" | "istore8" | "istore16" | "istore32" | "istore64" => {
             let val_name = instr
                 .store_val
                 .as_deref()
@@ -1847,11 +2038,61 @@ fn eval_instr(
                 .as_deref()
                 .ok_or_else(|| SmtError::Clif(format!("store missing address: {}", instr.raw)))?;
             let v = get(val_name, env)?;
+            let byte_w = match instr.ty {
+                Some(t) => {
+                    if t.width == 0 || t.width % 8 != 0 || t.width > 128 {
+                        return Err(SmtError::Clif(format!(
+                            "unsupported store width i{} in {}",
+                            t.width, instr.raw
+                        )));
+                    }
+                    t.width / 8
+                }
+                None => {
+                    if v.width == 0 || v.width % 8 != 0 || v.width > 128 {
+                        return Err(SmtError::Clif(format!(
+                            "unsupported store value width i{} in {}",
+                            v.width, instr.raw
+                        )));
+                    }
+                    v.width / 8
+                }
+            };
+            let total_bits = byte_w * 8;
+            let value_term = if v.width == total_bits {
+                v.term.clone()
+            } else if v.width > total_bits {
+                ctx.bind_bv(
+                    total_bits,
+                    format!("((_ extract {} 0) {})", total_bits - 1, v.term),
+                )
+            } else {
+                ctx.bind_bv(
+                    total_bits,
+                    format!("((_ zero_extend {}) {})", total_bits - v.width, v.term),
+                )
+            };
             let addr = eval_addr(ctx, raw_addr, env, aliases)?;
-            let pad = pad_bv_to_64(ctx, &v);
-            let mem_cur = mem.clone();
-            *mem = ctx.bind_arr(format!("(store {mem_cur} {addr} {pad})"));
-            Ok(None)
+            let byte_addrs: Vec<String> = (0..byte_w as usize)
+                .map(|i| mem_byte_addr(ctx, &addr, i))
+                .collect();
+            let mem_old = mem.clone();
+            let stored = mem_store_bytes(ctx, &mem_old, &byte_addrs, &value_term, total_bits)?;
+            if instr.flags.iter().any(|f| f == "notrap") {
+                *mem = stored;
+                Ok(None)
+            } else {
+                let valid = mem_access_valid(ctx, "mem_valid_write", &byte_addrs);
+                let new_mem = if valid == "true" {
+                    stored
+                } else if valid == "false" {
+                    mem_old
+                } else {
+                    ctx.bind_mem_arr(format!("(ite {valid} {stored} {mem_old})"))
+                };
+                *mem = new_mem;
+                Ok(Some(ctx.not_bool(&valid)))
+            }
         }
         "call" => {
             let callee = instr
@@ -1871,7 +2112,8 @@ fn eval_instr(
                     instr.dests.len()
                 )));
             }
-            let results = emit_call_with_trace(ctx, func, callee, &arg_vals, &ret_types, trace)?;
+            let results =
+                emit_call_with_trace(ctx, func, callee, &arg_vals, &ret_types, mem, trace)?;
             for (i, rv) in results.into_iter().enumerate() {
                 if let Some(d) = instr.dests.get(i) {
                     env.insert(d.clone(), rv);
@@ -2134,21 +2376,33 @@ fn merge_bv_pairs(
     Ok(res)
 }
 
-fn merge_arr_pairs(ctx: &mut SmtCtx, pairs: &[(String, String)]) -> String {
+fn merge_arr_pairs_sort(
+    ctx: &mut SmtCtx,
+    sort: &str,
+    zero: &str,
+    pairs: &[(String, String)],
+) -> String {
     let active: Vec<(String, String)> = pairs
         .iter()
         .filter(|(c, _)| c != "false")
         .cloned()
         .collect();
     let Some((_, last)) = active.last() else {
-        let zero_arr = "((as const (Array (_ BitVec 64) (_ BitVec 64))) (_ bv0 64))".to_string();
-        return ctx.bind_arr(zero_arr);
+        return ctx.bind_arr_sort(sort, zero, zero.to_string());
     };
     let mut res = last.clone();
     for (c, v) in active[..active.len() - 1].iter().rev() {
-        res = ctx.ite_arr(c, v, &res);
+        res = ctx.ite_arr_sort(sort, zero, c, v, &res);
     }
     res
+}
+
+fn merge_mem_arr_pairs(ctx: &mut SmtCtx, pairs: &[(String, String)]) -> String {
+    merge_arr_pairs_sort(ctx, MEM_SORT, MEM_ZERO, pairs)
+}
+
+fn merge_trace_arr_pairs(ctx: &mut SmtCtx, pairs: &[(String, String)]) -> String {
+    merge_arr_pairs_sort(ctx, TRACE_SORT, TRACE_ZERO, pairs)
 }
 
 fn merge_traces(ctx: &mut SmtCtx, pairs: &[(String, TraceState)]) -> TraceState {
@@ -2171,7 +2425,7 @@ fn merge_traces(ctx: &mut SmtCtx, pairs: &[(String, TraceState)]) -> TraceState 
         .iter()
         .map(|(c, t)| (c.clone(), t.ops.clone()))
         .collect();
-    let ops = merge_arr_pairs(ctx, &ops_pairs);
+    let ops = merge_trace_arr_pairs(ctx, &ops_pairs);
     let nargs = active
         .last()
         .map(|(_, t)| t.args.len())
@@ -2187,9 +2441,19 @@ fn merge_traces(ctx: &mut SmtCtx, pairs: &[(String, TraceState)]) -> TraceState 
                 )
             })
             .collect();
-        args.push(merge_arr_pairs(ctx, &ap));
+        args.push(merge_trace_arr_pairs(ctx, &ap));
     }
-    TraceState { len, ops, args }
+    let mems_pairs: Vec<(String, String)> = active
+        .iter()
+        .map(|(c, t)| (c.clone(), t.mems.clone()))
+        .collect();
+    let mems = merge_arr_pairs_sort(ctx, TRACE_MEM_SORT, TRACE_MEM_ZERO, &mems_pairs);
+    TraceState {
+        len,
+        ops,
+        args,
+        mems,
+    }
 }
 
 fn topo_order_with_cutpoints(
@@ -2346,7 +2610,7 @@ fn run_cfg(
             .filter(|e| e.cond != "false")
             .map(|e| (e.cond.clone(), e.mem.clone()))
             .collect();
-        let mut mem = merge_arr_pairs(ctx, &mem_pairs);
+        let mut mem = merge_mem_arr_pairs(ctx, &mem_pairs);
         let trace_pairs: Vec<(String, TraceState)> = edges_in
             .iter()
             .filter(|e| e.cond != "false")
@@ -2505,8 +2769,15 @@ fn run_cfg(
                     arg_vals.push(resolve_val(a, &env, &func.aliases)?);
                 }
                 let ret_types = function_call_return_types(func, callee)?;
-                let results =
-                    emit_call_with_trace(ctx, func, callee, &arg_vals, &ret_types, &mut trace)?;
+                let results = emit_call_with_trace(
+                    ctx,
+                    func,
+                    callee,
+                    &arg_vals,
+                    &ret_types,
+                    &mut mem,
+                    &mut trace,
+                )?;
                 if results.len() != func.returns.len() {
                     return Err(SmtError::Clif(format!(
                         "return_call results count {} != function returns {}",
@@ -2619,7 +2890,7 @@ fn summarize_terms(
         .iter()
         .map(|t| (t.cond.clone(), t.mem.clone()))
         .collect();
-    let mem = merge_arr_pairs(ctx, &mem_pairs);
+    let mem = merge_mem_arr_pairs(ctx, &mem_pairs);
     let trace_pairs: Vec<(String, TraceState)> = active
         .iter()
         .map(|t| (t.cond.clone(), t.trace.clone()))
@@ -2756,7 +3027,7 @@ fn declare_shared_inputs(
         ctx.declare_bv(&name, t.width);
         args.push(SymVal::new(t.width, name));
     }
-    ctx.declare_arr("clif_mem0");
+    ctx.declare_mem_arr("clif_mem0");
     let mem0 = "clif_mem0".to_string();
     let trace0 = ctx.empty_trace();
     (args, mem0, trace0)
@@ -3153,7 +3424,7 @@ fn merge_edges_next(
         .iter()
         .map(|e| (e.cond.clone(), e.mem.clone()))
         .collect();
-    let mem = merge_arr_pairs(ctx, &mem_pairs);
+    let mem = merge_mem_arr_pairs(ctx, &mem_pairs);
     let trace_pairs: Vec<(String, TraceState)> = active
         .iter()
         .map(|e| (e.cond.clone(), e.trace.clone()))
@@ -3227,7 +3498,7 @@ fn prove_step_for_invariant(
         let name = ctx.fresh_bv_const(&format!("fs{i}_"), ty.width);
         shared_entry_vals.push(SymVal::new(ty.width, name));
     }
-    let shared_mem = ctx.fresh_arr_const("smem_");
+    let shared_mem = ctx.fresh_mem_arr_const("smem_");
     let shared_trace = ctx.fresh_trace_consts("strace_");
 
     let orig_header_map = map_header_params(orig, orig_header, &shared_header_vals)?;
@@ -3708,6 +3979,7 @@ fn enumerate_bounded_paths(
                     callee,
                     &arg_vals,
                     &ret_types,
+                    &mut frame.mem,
                     &mut frame.trace,
                 )?;
                 let mut ret = Vec::new();
@@ -4448,6 +4720,1334 @@ fn verify_loops(
 }
 
 // ---------------------------------------------------------------------------
+// Local-region translation validation (changed-block fast path)
+// ---------------------------------------------------------------------------
+
+const MAX_LOCAL_REGION_BLOCKS: usize = 6;
+
+#[derive(Clone, Debug)]
+struct RegionEdgeOutcome {
+    target: u32,
+    cond: String,
+    params: Vec<SymVal>,
+    live_outs: Vec<SymVal>,
+    mem: String,
+    trace: TraceState,
+}
+
+#[derive(Clone, Debug)]
+struct RegionTermPath {
+    cond: String,
+    trapped: bool,
+    ret_vals: Vec<SymVal>,
+    mem: String,
+    trace: TraceState,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RegionRunOutcome {
+    edges: Vec<RegionEdgeOutcome>,
+    terms: Vec<RegionTermPath>,
+}
+
+fn function_tables_equal(a: &ClifFunction, b: &ClifFunction) -> bool {
+    a.aliases == b.aliases
+        && a.globals == b.globals
+        && a.sigs == b.sigs
+        && a.fns == b.fns
+        && a.entry_block == b.entry_block
+}
+
+fn collect_known_defs(func: &ClifFunction) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for b in &func.blocks {
+        for (p, _) in &b.params {
+            set.insert(p.clone());
+        }
+        for ins in &b.instrs {
+            for d in &ins.dests {
+                set.insert(d.clone());
+            }
+        }
+    }
+    set
+}
+
+fn canonical_value_name(
+    func: &ClifFunction,
+    known_defs: &HashSet<String>,
+    raw: &str,
+) -> Option<String> {
+    let mut cur = raw.trim();
+    if cur.is_empty() {
+        return None;
+    }
+    let mut seen = HashSet::new();
+    loop {
+        if known_defs.contains(cur) {
+            return Some(cur.to_string());
+        }
+        if !seen.insert(cur.to_string()) {
+            return None;
+        }
+        match func.aliases.get(cur) {
+            Some(next) => cur = next.trim(),
+            None => return None,
+        }
+    }
+}
+
+fn is_probable_ssa_name(tok: &str) -> bool {
+    tok.starts_with('v')
+        && tok.len() > 1
+        && tok[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+fn extract_ident_tokens(s: &str, out: &mut Vec<String>) {
+    let mut cur = String::new();
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+}
+
+fn collect_instr_ref_tokens(instr: &ClifInstr, out: &mut Vec<String>) {
+    for s in &instr.operands {
+        extract_ident_tokens(s, out);
+    }
+    if let Some(s) = &instr.store_val {
+        extract_ident_tokens(s, out);
+    }
+    if let Some(s) = &instr.mem_addr {
+        extract_ident_tokens(s, out);
+    }
+}
+
+fn collect_term_ref_tokens(term: &ClifTerm, out: &mut Vec<String>) {
+    match term {
+        ClifTerm::Jump { target } => {
+            for a in &target.args {
+                extract_ident_tokens(a, out);
+            }
+        }
+        ClifTerm::Brif {
+            cond,
+            then_t,
+            else_t,
+        } => {
+            extract_ident_tokens(cond, out);
+            for a in &then_t.args {
+                extract_ident_tokens(a, out);
+            }
+            for a in &else_t.args {
+                extract_ident_tokens(a, out);
+            }
+        }
+        ClifTerm::Return { vals } => {
+            for v in vals {
+                extract_ident_tokens(v, out);
+            }
+        }
+        ClifTerm::Trap { .. } => {}
+        ClifTerm::ReturnCall { args, .. } => {
+            for a in args {
+                extract_ident_tokens(a, out);
+            }
+        }
+    }
+}
+
+fn collect_canonical_refs<'a>(
+    func: &ClifFunction,
+    blocks: impl Iterator<Item = &'a ClifBlock>,
+    known_defs: &HashSet<String>,
+) -> Result<BTreeSet<String>, SmtError> {
+    let mut tokens = Vec::new();
+    for b in blocks {
+        for ins in &b.instrs {
+            collect_instr_ref_tokens(ins, &mut tokens);
+        }
+        if let Some(t) = &b.term {
+            collect_term_ref_tokens(t, &mut tokens);
+        }
+    }
+    let mut refs = BTreeSet::new();
+    let mut seen = HashSet::new();
+    for tok in tokens {
+        if !seen.insert(tok.clone()) {
+            continue;
+        }
+        if tok.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(true) {
+            continue;
+        }
+        if let Some(canon) = canonical_value_name(func, known_defs, &tok) {
+            refs.insert(canon);
+        } else if func.aliases.contains_key(&tok) || is_probable_ssa_name(&tok) {
+            return Err(SmtError::Clif(format!(
+                "unbound SSA value '{tok}' in CLIF region"
+            )));
+        }
+    }
+    Ok(refs)
+}
+
+fn region_defined_names(func: &ClifFunction, region: &HashSet<u32>) -> HashSet<String> {
+    let mut set = HashSet::new();
+    for bid in region {
+        if let Some(&pos) = func.block_by_id.get(bid) {
+            let b = &func.blocks[pos];
+            for (p, _) in &b.params {
+                set.insert(p.clone());
+            }
+            for ins in &b.instrs {
+                for d in &ins.dests {
+                    set.insert(d.clone());
+                }
+            }
+        }
+    }
+    set
+}
+
+fn analyze_region_io(
+    func: &ClifFunction,
+    region: &HashSet<u32>,
+    known_defs: &HashSet<String>,
+) -> Result<(HashSet<String>, HashSet<String>), SmtError> {
+    let defined = region_defined_names(func, region);
+    let region_refs = collect_canonical_refs(
+        func,
+        func.blocks.iter().filter(|b| region.contains(&b.id)),
+        known_defs,
+    )?;
+    let mut live_ins = HashSet::new();
+    for r in region_refs {
+        if !defined.contains(&r) {
+            live_ins.insert(r);
+        }
+    }
+    let outside_refs = collect_canonical_refs(
+        func,
+        func.blocks.iter().filter(|b| !region.contains(&b.id)),
+        known_defs,
+    )?;
+    let live_outs = outside_refs
+        .into_iter()
+        .filter(|r| defined.contains(r))
+        .collect::<HashSet<_>>();
+    Ok((live_ins, live_outs))
+}
+
+fn infer_instr_dest_width(
+    func: &ClifFunction,
+    known_defs: &HashSet<String>,
+    instr: &ClifInstr,
+    dest_idx: usize,
+    depth: u32,
+) -> Option<u32> {
+    if depth > 16 {
+        return None;
+    }
+    match instr.op.as_str() {
+        "icmp" => Some(8),
+        "sadd_overflow"
+        | "ssub_overflow"
+        | "smul_overflow"
+        | "uadd_overflow"
+        | "usub_overflow"
+        | "umul_overflow" => {
+            if dest_idx == 1 {
+                Some(8)
+            } else {
+                instr.ty.map(|t| t.width).or_else(|| {
+                    instr
+                        .operands
+                        .first()
+                        .and_then(|o| infer_value_width(func, known_defs, o, depth + 1))
+                })
+            }
+        }
+        "call" => {
+            let callee = instr.callee.as_deref()?;
+            let rets = call_return_types(func, callee, instr.dests.len()).ok()?;
+            rets.get(dest_idx).map(|t| t.width)
+        }
+        "select" | "select_spectre_guard" => {
+            if let Some(t) = instr.ty {
+                Some(t.width)
+            } else {
+                instr.operands.get(1).and_then(|o| {
+                    infer_value_width(func, known_defs, o, depth + 1).or_else(|| {
+                        instr
+                            .operands
+                            .get(2)
+                            .and_then(|o2| infer_value_width(func, known_defs, o2, depth + 1))
+                    })
+                })
+            }
+        }
+        "iconst" | "bconst" | "f32const" | "f64const" | "load" | "uload8" | "uload16"
+        | "uload32" | "sload8" | "sload16" | "sload32" | "ireduce" | "uextend" | "sextend"
+        | "bitcast" => instr.ty.map(|t| t.width).or_else(|| {
+            instr
+                .operands
+                .first()
+                .and_then(|o| infer_value_width(func, known_defs, o, depth + 1))
+        }),
+        "symbol_value" | "get_stack_pointer" | "stack_addr" => {
+            Some(instr.ty.map(|t| t.width).unwrap_or(64))
+        }
+        "iadd" | "isub" | "imul" | "band" | "bor" | "bxor" | "sdiv" | "udiv" | "srem"
+        | "urem" | "ishl" | "ushr" | "sshr" | "ineg" | "bnot" | "clz" | "ctz" | "popcnt" => {
+            instr.ty.map(|t| t.width).or_else(|| {
+                instr
+                    .operands
+                    .first()
+                    .and_then(|o| infer_value_width(func, known_defs, o, depth + 1))
+                    .or_else(|| {
+                        instr
+                            .operands
+                            .get(1)
+                            .and_then(|o| infer_value_width(func, known_defs, o, depth + 1))
+                    })
+            })
+        }
+        _ => instr.ty.map(|t| t.width).or_else(|| {
+            instr
+                .operands
+                .first()
+                .and_then(|o| infer_value_width(func, known_defs, o, depth + 1))
+        }),
+    }
+}
+
+fn infer_value_width(
+    func: &ClifFunction,
+    known_defs: &HashSet<String>,
+    raw: &str,
+    depth: u32,
+) -> Option<u32> {
+    if depth > 16 {
+        return None;
+    }
+    let (base, _off) = parse_addr_expr(raw).ok()?;
+    let canon = canonical_value_name(func, known_defs, &base)?;
+    for b in &func.blocks {
+        for (p, ty) in &b.params {
+            if p == &canon {
+                return Some(ty.width);
+            }
+        }
+    }
+    for b in &func.blocks {
+        for ins in &b.instrs {
+            if let Some(i) = ins.dests.iter().position(|d| d == &canon) {
+                if let Some(w) = infer_instr_dest_width(func, known_defs, ins, i, depth + 1) {
+                    return Some(w);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn region_entry_and_topo_check(
+    func: &ClifFunction,
+    region: &HashSet<u32>,
+) -> Result<u32, SmtError> {
+    let mut has_internal_pred: HashSet<u32> = HashSet::new();
+    for bid in region {
+        let pos = *func
+            .block_by_id
+            .get(bid)
+            .ok_or_else(|| SmtError::Clif(format!("unknown region block{bid}")))?;
+        let term = func.blocks[pos]
+            .term
+            .as_ref()
+            .ok_or_else(|| SmtError::Clif(format!("block{bid} has no terminator")))?;
+        for t in terminator_targets(term) {
+            if region.contains(&t) {
+                has_internal_pred.insert(t);
+            }
+        }
+    }
+    let mut entries: Vec<u32> = region
+        .iter()
+        .copied()
+        .filter(|b| !has_internal_pred.contains(b))
+        .collect();
+    entries.sort_unstable();
+    if entries.len() != 1 {
+        return Err(SmtError::Clif(format!(
+            "local region must be single-entry (found {} entry blocks)",
+            entries.len()
+        )));
+    }
+    Ok(entries[0])
+}
+
+fn capture_live_outs(
+    env: &HashMap<String, SymVal>,
+    aliases: &HashMap<String, String>,
+    live_out_names: &[String],
+    live_out_widths: &HashMap<String, u32>,
+) -> Result<Vec<SymVal>, SmtError> {
+    let mut out = Vec::with_capacity(live_out_names.len());
+    for name in live_out_names {
+        match resolve_val(name, env, aliases) {
+            Ok(v) => out.push(v),
+            Err(_) => {
+                let w = *live_out_widths.get(name).ok_or_else(|| {
+                    SmtError::Clif(format!(
+                        "cannot determine width of live-out value '{name}'"
+                    ))
+                })?;
+                out.push(SymVal::new(w, format!("(_ bv0 {w})")));
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_region_cfg(
+    ctx: &mut SmtCtx,
+    func: &ClifFunction,
+    region: &HashSet<u32>,
+    entry_block: u32,
+    initial_params: Vec<SymVal>,
+    initial_mem: String,
+    initial_trace: TraceState,
+    seed_env: &HashMap<String, SymVal>,
+    live_out_names: &[String],
+    live_out_widths: &HashMap<String, u32>,
+) -> Result<RegionRunOutcome, SmtError> {
+    let mut outcome = RegionRunOutcome::default();
+    let cutpoints: HashSet<u32> = func
+        .blocks
+        .iter()
+        .map(|b| b.id)
+        .filter(|id| !region.contains(id))
+        .collect();
+    let topo = topo_order_with_cutpoints(func, entry_block, &cutpoints)?;
+    if topo.len() != region.len() {
+        return Err(SmtError::Clif(format!(
+            "local region has {} blocks but only {} reachable from block{entry_block}",
+            region.len(),
+            topo.len()
+        )));
+    }
+    let mut incoming: HashMap<u32, Vec<IncomingEdge>> = HashMap::new();
+    incoming.insert(
+        entry_block,
+        vec![IncomingEdge {
+            cond: "true".into(),
+            params: initial_params,
+            mem: initial_mem,
+            trace: initial_trace,
+        }],
+    );
+    let mut env: HashMap<String, SymVal> = seed_env.clone();
+
+    for block_id in topo {
+        ctx.ensure_budget()?;
+        let pos = *func
+            .block_by_id
+            .get(&block_id)
+            .ok_or_else(|| SmtError::Clif(format!("unknown block{block_id}")))?;
+        let block = &func.blocks[pos];
+        let Some(edges_in) = incoming.remove(&block_id) else {
+            continue;
+        };
+        if edges_in.is_empty() {
+            continue;
+        }
+        let conds: Vec<String> = edges_in.iter().map(|e| e.cond.clone()).collect();
+        let live0 = ctx.or_many(&conds);
+        if live0 == "false" {
+            continue;
+        }
+        for (pi, (pname, pty)) in block.params.iter().enumerate() {
+            let mut pairs = Vec::new();
+            for e in &edges_in {
+                if e.cond == "false" {
+                    continue;
+                }
+                let v = e.params.get(pi).cloned().ok_or_else(|| {
+                    SmtError::Clif(format!(
+                        "block{block_id} edge passed {} params, expected {}",
+                        e.params.len(),
+                        block.params.len()
+                    ))
+                })?;
+                pairs.push((e.cond.clone(), v));
+            }
+            let merged = merge_bv_pairs(ctx, pty.width, &pairs)?;
+            env.insert(pname.clone(), merged);
+        }
+        let mem_pairs: Vec<(String, String)> = edges_in
+            .iter()
+            .filter(|e| e.cond != "false")
+            .map(|e| (e.cond.clone(), e.mem.clone()))
+            .collect();
+        let mut mem = merge_mem_arr_pairs(ctx, &mem_pairs);
+        let trace_pairs: Vec<(String, TraceState)> = edges_in
+            .iter()
+            .filter(|e| e.cond != "false")
+            .map(|e| (e.cond.clone(), e.trace.clone()))
+            .collect();
+        let mut trace = merge_traces(ctx, &trace_pairs);
+        let mut live = live0;
+
+        for instr in &block.instrs {
+            if live == "false" {
+                break;
+            }
+            ctx.ensure_budget()?;
+            let trap = eval_instr(
+                ctx,
+                func,
+                &mut env,
+                &func.aliases,
+                &mut mem,
+                &mut trace,
+                instr,
+            )?;
+            if let Some(tc) = trap {
+                if tc != "false" {
+                    let trap_cond = ctx.and_bool(&live, &tc);
+                    if trap_cond != "false" {
+                        outcome.terms.push(RegionTermPath {
+                            cond: trap_cond,
+                            trapped: true,
+                            ret_vals: zero_ret_vals(ctx, &func.returns),
+                            mem: mem.clone(),
+                            trace: trace.clone(),
+                        });
+                    }
+                    let ntc = ctx.not_bool(&tc);
+                    live = ctx.and_bool(&live, &ntc);
+                }
+            }
+        }
+        if live == "false" {
+            continue;
+        }
+        let term = block
+            .term
+            .as_ref()
+            .ok_or_else(|| SmtError::Clif(format!("block{block_id} has no terminator")))?;
+        match term {
+            ClifTerm::Jump { target } => {
+                let params = eval_target_args(ctx, func, &env, &func.aliases, target)?;
+                if cutpoints.contains(&target.block) {
+                    let live_outs = capture_live_outs(
+                        &env,
+                        &func.aliases,
+                        live_out_names,
+                        live_out_widths,
+                    )?;
+                    outcome.edges.push(RegionEdgeOutcome {
+                        target: target.block,
+                        cond: live,
+                        params,
+                        live_outs,
+                        mem,
+                        trace,
+                    });
+                } else {
+                    incoming.entry(target.block).or_default().push(IncomingEdge {
+                        cond: live,
+                        params,
+                        mem,
+                        trace,
+                    });
+                }
+            }
+            ClifTerm::Brif {
+                cond,
+                then_t,
+                else_t,
+            } => {
+                let cv = resolve_val(cond, &env, &func.aliases)?;
+                let truthy = ctx.truthy(&cv);
+                let not_truthy = ctx.not_bool(&truthy);
+                let then_cond = ctx.and_bool(&live, &truthy);
+                let else_cond = ctx.and_bool(&live, &not_truthy);
+                for (target, cond_t) in [(then_t, then_cond), (else_t, else_cond)] {
+                    if cond_t == "false" {
+                        continue;
+                    }
+                    let params = eval_target_args(ctx, func, &env, &func.aliases, target)?;
+                    if cutpoints.contains(&target.block) {
+                        let live_outs = capture_live_outs(
+                            &env,
+                            &func.aliases,
+                            live_out_names,
+                            live_out_widths,
+                        )?;
+                        outcome.edges.push(RegionEdgeOutcome {
+                            target: target.block,
+                            cond: cond_t,
+                            params,
+                            live_outs,
+                            mem: mem.clone(),
+                            trace: trace.clone(),
+                        });
+                    } else {
+                        incoming.entry(target.block).or_default().push(IncomingEdge {
+                            cond: cond_t,
+                            params,
+                            mem: mem.clone(),
+                            trace: trace.clone(),
+                        });
+                    }
+                }
+            }
+            ClifTerm::Return { vals } => {
+                if vals.len() != func.returns.len() {
+                    return Err(SmtError::Clif(format!(
+                        "block{block_id} returns {} values, signature has {}",
+                        vals.len(),
+                        func.returns.len()
+                    )));
+                }
+                let mut ret_vals = Vec::new();
+                for (i, vn) in vals.iter().enumerate() {
+                    let v = resolve_val(vn, &env, &func.aliases)?;
+                    let expected = func.returns[i].width;
+                    if v.width != expected {
+                        return Err(SmtError::Clif(format!(
+                            "return value {vn} width {} != expected {}",
+                            v.width, expected
+                        )));
+                    }
+                    ret_vals.push(v);
+                }
+                outcome.terms.push(RegionTermPath {
+                    cond: live,
+                    trapped: false,
+                    ret_vals,
+                    mem,
+                    trace,
+                });
+            }
+            ClifTerm::Trap { .. } => {
+                outcome.terms.push(RegionTermPath {
+                    cond: live,
+                    trapped: true,
+                    ret_vals: zero_ret_vals(ctx, &func.returns),
+                    mem,
+                    trace,
+                });
+            }
+            ClifTerm::ReturnCall { callee, args, .. } => {
+                let mut arg_vals = Vec::new();
+                for a in args {
+                    arg_vals.push(resolve_val(a, &env, &func.aliases)?);
+                }
+                let ret_types = function_call_return_types(func, callee)?;
+                let results = emit_call_with_trace(
+                    ctx,
+                    func,
+                    callee,
+                    &arg_vals,
+                    &ret_types,
+                    &mut mem,
+                    &mut trace,
+                )?;
+                if results.len() != func.returns.len() {
+                    return Err(SmtError::Clif(format!(
+                        "return_call results count {} != function returns {}",
+                        results.len(),
+                        func.returns.len()
+                    )));
+                }
+                let mut ret_vals = Vec::new();
+                for (i, rv) in results.into_iter().enumerate() {
+                    let expected = func.returns[i].width;
+                    if rv.width != expected {
+                        return Err(SmtError::Clif(format!(
+                            "return_call result width {} != expected {}",
+                            rv.width, expected
+                        )));
+                    }
+                    ret_vals.push(rv);
+                }
+                outcome.terms.push(RegionTermPath {
+                    cond: live,
+                    trapped: false,
+                    ret_vals,
+                    mem,
+                    trace,
+                });
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+#[derive(Clone, Debug)]
+struct RegionEdgeSummary {
+    cond: String,
+    params: Vec<SymVal>,
+    live_outs: Vec<SymVal>,
+    mem: String,
+    trace: TraceState,
+}
+
+fn summarize_region_target(
+    ctx: &mut SmtCtx,
+    edges: &[RegionEdgeOutcome],
+    target: u32,
+) -> Result<Option<RegionEdgeSummary>, SmtError> {
+    let active: Vec<&RegionEdgeOutcome> = edges
+        .iter()
+        .filter(|e| e.target == target && e.cond != "false")
+        .collect();
+    if active.is_empty() {
+        return Ok(None);
+    }
+    let conds: Vec<String> = active.iter().map(|e| e.cond.clone()).collect();
+    let cond = ctx.or_many(&conds);
+    let nparams = active.last().unwrap().params.len();
+    let mut params = Vec::new();
+    for j in 0..nparams {
+        let w = active.last().unwrap().params[j].width;
+        let mut pairs = Vec::new();
+        for e in &active {
+            let v = e.params.get(j).cloned().ok_or_else(|| {
+                SmtError::Clif(format!(
+                    "inconsistent params arity on edge to block{target}"
+                ))
+            })?;
+            if v.width != w {
+                return Err(SmtError::Clif(format!(
+                    "inconsistent param width on edge to block{target}"
+                )));
+            }
+            pairs.push((e.cond.clone(), v));
+        }
+        params.push(merge_bv_pairs(ctx, w, &pairs)?);
+    }
+    let nlive = active.last().unwrap().live_outs.len();
+    let mut live_outs = Vec::new();
+    for j in 0..nlive {
+        let w = active.last().unwrap().live_outs[j].width;
+        let mut pairs = Vec::new();
+        for e in &active {
+            let v = e.live_outs.get(j).cloned().ok_or_else(|| {
+                SmtError::Clif("inconsistent live-out arity on region edge".into())
+            })?;
+            if v.width != w {
+                return Err(SmtError::Clif(
+                    "inconsistent live-out width on region edge".into(),
+                ));
+            }
+            pairs.push((e.cond.clone(), v));
+        }
+        live_outs.push(merge_bv_pairs(ctx, w, &pairs)?);
+    }
+    let mem_pairs: Vec<(String, String)> = active
+        .iter()
+        .map(|e| (e.cond.clone(), e.mem.clone()))
+        .collect();
+    let mem = merge_mem_arr_pairs(ctx, &mem_pairs);
+    let trace_pairs: Vec<(String, TraceState)> = active
+        .iter()
+        .map(|e| (e.cond.clone(), e.trace.clone()))
+        .collect();
+    let trace = merge_traces(ctx, &trace_pairs);
+    Ok(Some(RegionEdgeSummary {
+        cond,
+        params,
+        live_outs,
+        mem,
+        trace,
+    }))
+}
+
+#[derive(Clone, Debug)]
+struct RegionTermSummary {
+    trap_cond: String,
+    normal_cond: String,
+    ret_vals: Vec<SymVal>,
+    mem: String,
+    trace: TraceState,
+}
+
+fn summarize_region_terms(
+    ctx: &mut SmtCtx,
+    func: &ClifFunction,
+    terms: &[RegionTermPath],
+) -> Result<Option<RegionTermSummary>, SmtError> {
+    let active: Vec<&RegionTermPath> = terms.iter().filter(|t| t.cond != "false").collect();
+    if active.is_empty() {
+        return Ok(None);
+    }
+    let trap_conds: Vec<String> = active
+        .iter()
+        .filter(|t| t.trapped)
+        .map(|t| t.cond.clone())
+        .collect();
+    let normal_conds: Vec<String> = active
+        .iter()
+        .filter(|t| !t.trapped)
+        .map(|t| t.cond.clone())
+        .collect();
+    let trap_cond = ctx.or_many(&trap_conds);
+    let normal_cond = ctx.or_many(&normal_conds);
+    let mut ret_vals = Vec::new();
+    for j in 0..func.returns.len() {
+        let w = func.returns[j].width;
+        let mut pairs = Vec::new();
+        for t in &active {
+            let v = t.ret_vals.get(j).cloned().ok_or_else(|| {
+                SmtError::Clif("inconsistent return arity in region terminal path".into())
+            })?;
+            if v.width != w {
+                return Err(SmtError::Clif(
+                    "inconsistent return width in region terminal path".into(),
+                ));
+            }
+            pairs.push((t.cond.clone(), v));
+        }
+        ret_vals.push(merge_bv_pairs(ctx, w, &pairs)?);
+    }
+    let mem_pairs: Vec<(String, String)> = active
+        .iter()
+        .map(|t| (t.cond.clone(), t.mem.clone()))
+        .collect();
+    let mem = merge_mem_arr_pairs(ctx, &mem_pairs);
+    let trace_pairs: Vec<(String, TraceState)> = active
+        .iter()
+        .map(|t| (t.cond.clone(), t.trace.clone()))
+        .collect();
+    let trace = merge_traces(ctx, &trace_pairs);
+    Ok(Some(RegionTermSummary {
+        trap_cond,
+        normal_cond,
+        ret_vals,
+        mem,
+        trace,
+    }))
+}
+
+fn push_bool_neq(ctx: &mut SmtCtx, a: &str, b: &str, out: &mut Vec<String>) {
+    if a == b {
+        return;
+    }
+    if a == "false" {
+        out.push(b.to_string());
+        return;
+    }
+    if b == "false" {
+        out.push(a.to_string());
+        return;
+    }
+    out.push(ctx.bind_bool(format!("(not (= {a} {b}))")));
+}
+
+fn push_symval_vec_diffs(ctx: &mut SmtCtx, a: &[SymVal], b: &[SymVal], diffs: &mut Vec<String>) {
+    if a.len() != b.len() {
+        diffs.push("true".into());
+        return;
+    }
+    for (x, y) in a.iter().zip(b.iter()) {
+        if x.width != y.width {
+            diffs.push("true".into());
+        } else if x.term != y.term {
+            diffs.push(ctx.bind_bool(format!("(not (= {} {}))", x.term, y.term)));
+        }
+    }
+}
+
+fn region_equiv_violation(
+    ctx: &mut SmtCtx,
+    orig: &ClifFunction,
+    cand: &ClifFunction,
+    orig_run: &RegionRunOutcome,
+    cand_run: &RegionRunOutcome,
+) -> Result<String, SmtError> {
+    let mut violations: Vec<String> = Vec::new();
+
+    // Exit-edge equivalence per outside target block.
+    let mut targets: BTreeSet<u32> = BTreeSet::new();
+    for e in &orig_run.edges {
+        targets.insert(e.target);
+    }
+    for e in &cand_run.edges {
+        targets.insert(e.target);
+    }
+    for t in targets {
+        let o_sum = summarize_region_target(ctx, &orig_run.edges, t)?;
+        let c_sum = summarize_region_target(ctx, &cand_run.edges, t)?;
+        let o_cond = o_sum
+            .as_ref()
+            .map(|s| s.cond.clone())
+            .unwrap_or_else(|| "false".into());
+        let c_cond = c_sum
+            .as_ref()
+            .map(|s| s.cond.clone())
+            .unwrap_or_else(|| "false".into());
+        push_bool_neq(ctx, &o_cond, &c_cond, &mut violations);
+        if let (Some(os), Some(cs)) = (o_sum, c_sum) {
+            let both = ctx.and_bool(&os.cond, &cs.cond);
+            if both == "false" {
+                continue;
+            }
+            let mut diffs = Vec::new();
+            push_symval_vec_diffs(ctx, &os.params, &cs.params, &mut diffs);
+            push_symval_vec_diffs(ctx, &os.live_outs, &cs.live_outs, &mut diffs);
+            if os.mem != cs.mem {
+                diffs.push(ctx.bind_bool(format!("(not (= {} {}))", os.mem, cs.mem)));
+            }
+            ctx.assert_trace_eq_terms(&os.trace, &cs.trace, &mut diffs);
+            if !diffs.is_empty() {
+                let diff = ctx.or_many(&diffs);
+                violations.push(ctx.and_bool(&both, &diff));
+            }
+        }
+    }
+
+    // Terminal (return / trap / tail-call) equivalence within the region.
+    let o_term = summarize_region_terms(ctx, orig, &orig_run.terms)?;
+    let c_term = summarize_region_terms(ctx, cand, &cand_run.terms)?;
+    match (o_term, c_term) {
+        (None, None) => {}
+        (Some(os), Some(cs)) => {
+            push_bool_neq(ctx, &os.trap_cond, &cs.trap_cond, &mut violations);
+            push_bool_neq(ctx, &os.normal_cond, &cs.normal_cond, &mut violations);
+            if os.ret_vals.len() != cs.ret_vals.len() {
+                violations.push("true".into());
+            } else {
+                let mut diffs = Vec::new();
+                push_symval_vec_diffs(ctx, &os.ret_vals, &cs.ret_vals, &mut diffs);
+                if !diffs.is_empty() {
+                    let both_norm = ctx.and_bool(&os.normal_cond, &cs.normal_cond);
+                    if both_norm != "false" {
+                        let d = ctx.or_many(&diffs);
+                        violations.push(ctx.and_bool(&both_norm, &d));
+                    }
+                }
+            }
+            if os.mem != cs.mem {
+                violations.push(ctx.bind_bool(format!("(not (= {} {}))", os.mem, cs.mem)));
+            }
+            ctx.assert_trace_eq_terms(&os.trace, &cs.trace, &mut violations);
+        }
+        (Some(os), None) => {
+            push_bool_neq(ctx, &os.trap_cond, "false", &mut violations);
+            push_bool_neq(ctx, &os.normal_cond, "false", &mut violations);
+        }
+        (None, Some(cs)) => {
+            push_bool_neq(ctx, "false", &cs.trap_cond, &mut violations);
+            push_bool_neq(ctx, "false", &cs.normal_cond, &mut violations);
+        }
+    }
+
+    if violations.is_empty() {
+        Ok("false".into())
+    } else {
+        Ok(ctx.or_many(&violations))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_region_blocks(
+    orig: &ClifFunction,
+    cand: &ClifFunction,
+    region_slice: &[u32],
+    meta: &CallMeta,
+    guards: &[ClifParamGuard],
+    z3_bin: &str,
+    timeout_ms: u32,
+) -> Result<SmtOutcome, SmtError> {
+    if region_slice.is_empty() {
+        return Err(SmtError::Clif("verify_clif_region requires at least one block".into()));
+    }
+    validate_signatures(orig, cand)?;
+    if !function_tables_equal(orig, cand) {
+        return Err(SmtError::Clif(
+            "local region verification requires identical alias/global/sig/fn tables and entry block"
+                .into(),
+        ));
+    }
+    let mut region: HashSet<u32> = HashSet::new();
+    for id in region_slice {
+        if !region.insert(*id) {
+            return Err(SmtError::Clif(format!(
+                "duplicate block{id} in region block list"
+            )));
+        }
+        if !orig.block_by_id.contains_key(id) || !cand.block_by_id.contains_key(id) {
+            return Err(SmtError::Clif(format!(
+                "region block{id} missing from orig or cand function"
+            )));
+        }
+    }
+
+    let orig_entry = region_entry_and_topo_check(orig, &region)?;
+    let cand_entry = region_entry_and_topo_check(cand, &region)?;
+    if orig_entry != cand_entry {
+        return Err(SmtError::Clif(format!(
+            "region entry block mismatch: orig block{orig_entry} vs cand block{cand_entry}"
+        )));
+    }
+    let entry_block = orig_entry;
+
+    let orig_known = collect_known_defs(orig);
+    let cand_known = collect_known_defs(cand);
+    let (orig_ins, orig_outs) = analyze_region_io(orig, &region, &orig_known)?;
+    let (_cand_ins, cand_outs) = analyze_region_io(cand, &region, &cand_known)?;
+
+    let mut live_in_names: BTreeSet<String> = orig_ins.union(&_cand_ins).cloned().collect();
+    let live_out_names: Vec<String> = orig_outs.union(&cand_outs).cloned().collect();
+    let _ = &mut live_in_names;
+
+    // Every live-out observed outside must be produced inside the region in both
+    // functions (otherwise the slice boundary is not a valid compositional frame).
+    let orig_defs_region = region_defined_names(orig, &region);
+    let cand_defs_region = region_defined_names(cand, &region);
+    for name in &live_out_names {
+        if !orig_defs_region.contains(name) || !cand_defs_region.contains(name) {
+            return Err(SmtError::Clif(format!(
+                "live-out value '{name}' is not defined inside the region for both functions"
+            )));
+        }
+    }
+
+    let mut live_in_widths: HashMap<String, u32> = HashMap::new();
+    for name in &live_in_names {
+        let wo = infer_value_width(orig, &orig_known, name, 0).ok_or_else(|| {
+            SmtError::Clif(format!("cannot infer width of live-in value '{name}'"))
+        })?;
+        let wc = infer_value_width(cand, &cand_known, name, 0).ok_or_else(|| {
+            SmtError::Clif(format!("cannot infer width of live-in value '{name}'"))
+        })?;
+        if wo != wc {
+            return Err(SmtError::Clif(format!(
+                "live-in value '{name}' width mismatch: orig i{wo}, cand i{wc}"
+            )));
+        }
+        live_in_widths.insert(name.clone(), wo);
+    }
+    let mut live_out_widths: HashMap<String, u32> = HashMap::new();
+    for name in &live_out_names {
+        let wo = infer_value_width(orig, &orig_known, name, 0).ok_or_else(|| {
+            SmtError::Clif(format!("cannot infer width of live-out value '{name}'"))
+        })?;
+        let wc = infer_value_width(cand, &cand_known, name, 0).ok_or_else(|| {
+            SmtError::Clif(format!("cannot infer width of live-out value '{name}'"))
+        })?;
+        if wo != wc {
+            return Err(SmtError::Clif(format!(
+                "live-out value '{name}' width mismatch: orig i{wo}, cand i{wc}"
+            )));
+        }
+        live_out_widths.insert(name.clone(), wo);
+    }
+
+    // Entry params of the region are shared symbolic inputs.
+    let orig_entry_pos = orig.block_by_id[&entry_block];
+    let cand_entry_pos = cand.block_by_id[&entry_block];
+    let orig_entry_params_decl = &orig.blocks[orig_entry_pos].params;
+    let cand_entry_params_decl = &cand.blocks[cand_entry_pos].params;
+    if orig_entry_params_decl.len() != cand_entry_params_decl.len() {
+        return Err(SmtError::Clif(
+            "region entry block param count mismatch between orig and cand".into(),
+        ));
+    }
+    for (i, ((_, ot), (_, ct))) in orig_entry_params_decl
+        .iter()
+        .zip(cand_entry_params_decl.iter())
+        .enumerate()
+    {
+        if ot.width != ct.width {
+            return Err(SmtError::Clif(format!(
+                "region entry param {i} type mismatch: {} vs {} bits",
+                ot.width, ct.width
+            )));
+        }
+    }
+
+    let mut ctx = SmtCtx::new(meta);
+    let (args, mem0, trace0) = declare_shared_inputs(&mut ctx, orig);
+    let guard_term = build_guards_terms(&mut ctx, orig, &args, guards)?;
+
+    let is_func_entry =
+        entry_block == orig.entry_block && entry_block == cand.entry_block;
+    let initial_params: Vec<SymVal> = if is_func_entry {
+        if orig_entry_params_decl.len() != args.len() {
+            return Err(SmtError::Clif(format!(
+                "entry block{entry_block} has {} params but function has {} params",
+                orig_entry_params_decl.len(),
+                args.len()
+            )));
+        }
+        for (i, (_, ty)) in orig_entry_params_decl.iter().enumerate() {
+            if ty.width != args[i].width {
+                return Err(SmtError::Clif(format!(
+                    "entry block param {i} width {} != function param {}",
+                    ty.width, args[i].width
+                )));
+            }
+        }
+        args.clone()
+    } else {
+        let mut v = Vec::new();
+        for (i, (_, ty)) in orig_entry_params_decl.iter().enumerate() {
+            let name = ctx.fresh_bv_const(&format!("reg_p{i}_"), ty.width);
+            v.push(SymVal::new(ty.width, name));
+        }
+        v
+    };
+
+    let mut entry_param_index_orig: HashMap<String, usize> = HashMap::new();
+    if let Some(&pos) = orig.block_by_id.get(&orig.entry_block) {
+        let b = &orig.blocks[pos];
+        if b.params.len() == args.len() {
+            for (i, (n, _)) in b.params.iter().enumerate() {
+                entry_param_index_orig.insert(n.clone(), i);
+            }
+        }
+    }
+    let mut entry_param_index_cand: HashMap<String, usize> = HashMap::new();
+    if let Some(&pos) = cand.block_by_id.get(&cand.entry_block) {
+        let b = &cand.blocks[pos];
+        if b.params.len() == args.len() {
+            for (i, (n, _)) in b.params.iter().enumerate() {
+                entry_param_index_cand.insert(n.clone(), i);
+            }
+        }
+    }
+
+    let mut seed_env: HashMap<String, SymVal> = HashMap::new();
+    for name in &live_in_names {
+        let w = live_in_widths[name];
+        if let Some(&i) = entry_param_index_orig.get(name) {
+            if i < args.len() && args[i].width == w {
+                seed_env.insert(name.clone(), args[i].clone());
+                continue;
+            }
+        }
+        if let Some(&i) = entry_param_index_cand.get(name) {
+            if i < args.len() && args[i].width == w {
+                seed_env.insert(name.clone(), args[i].clone());
+                continue;
+            }
+        }
+        let nm = ctx.fresh_bv_const(&format!("reg_in_{}_", sanitize(name)), w);
+        seed_env.insert(name.clone(), SymVal::new(w, nm));
+    }
+
+    let orig_run = run_region_cfg(
+        &mut ctx,
+        orig,
+        &region,
+        entry_block,
+        initial_params.clone(),
+        mem0.clone(),
+        trace0.clone(),
+        &seed_env,
+        &live_out_names,
+        &live_out_widths,
+    )?;
+    let cand_run = run_region_cfg(
+        &mut ctx,
+        cand,
+        &region,
+        entry_block,
+        initial_params,
+        mem0,
+        trace0,
+        &seed_env,
+        &live_out_names,
+        &live_out_widths,
+    )?;
+    if orig_run.edges.is_empty()
+        && orig_run.terms.is_empty()
+        && cand_run.edges.is_empty()
+        && cand_run.terms.is_empty()
+    {
+        return Err(SmtError::Clif(
+            "local region produced no boundary outcomes".into(),
+        ));
+    }
+
+    let violation = region_equiv_violation(&mut ctx, orig, cand, &orig_run, &cand_run)?;
+    let mut asserts = Vec::new();
+    if guard_term != "true" {
+        asserts.push(guard_term);
+    }
+    asserts.push(violation);
+    check_script(&ctx, &asserts, z3_bin, timeout_ms)
+}
+
+/// Explicitly check a local block region (`region_slice` block ids) for
+/// equivalence. This is a diagnostic/local-slice query: it slices only the
+/// requested blocks with fresh symbolic live-ins, symbolic initial memory, and
+/// checks exact exit-target/args/live-outs/memory/trap/trace equivalence.
+pub fn verify_clif_region(
+    orig_clif: &str,
+    cand_clif: &str,
+    region_slice: &[u32],
+    z3_bin: &str,
+    timeout_ms: u32,
+    param_guards: &[ClifParamGuard],
+) -> Result<SmtOutcome, SmtError> {
+    match verify_clif_region_inner(
+        orig_clif,
+        cand_clif,
+        region_slice,
+        z3_bin,
+        timeout_ms,
+        param_guards,
+    ) {
+        Ok(outcome) => Ok(outcome),
+        Err(err) if is_budget_err(&err) => Ok(SmtOutcome::Unknown {
+            detail: err.to_string(),
+        }),
+        Err(err) => Err(err),
+    }
+}
+
+fn verify_clif_region_inner(
+    orig_clif: &str,
+    cand_clif: &str,
+    region_slice: &[u32],
+    z3_bin: &str,
+    timeout_ms: u32,
+    param_guards: &[ClifParamGuard],
+) -> Result<SmtOutcome, SmtError> {
+    let orig = parse_clif_function(orig_clif).map_err(SmtError::Clif)?;
+    let cand = parse_clif_function(cand_clif).map_err(SmtError::Clif)?;
+    validate_signatures(&orig, &cand)?;
+    let meta = collect_call_meta(&orig, &cand);
+    verify_region_blocks(
+        &orig,
+        &cand,
+        region_slice,
+        &meta,
+        param_guards,
+        z3_bin,
+        timeout_ms,
+    )
+}
+
+fn changed_block_components(
+    orig: &ClifFunction,
+    cand: &ClifFunction,
+    changed: &HashSet<u32>,
+) -> Vec<Vec<u32>> {
+    let mut undirected: HashMap<u32, HashSet<u32>> = HashMap::new();
+    for id in changed {
+        undirected.insert(*id, HashSet::new());
+    }
+    for f in [orig, cand] {
+        for bid in changed {
+            if let Some(&pos) = f.block_by_id.get(bid) {
+                if let Some(t) = &f.blocks[pos].term {
+                    for target in terminator_targets(t) {
+                        if changed.contains(&target) && target != *bid {
+                            undirected.entry(*bid).or_default().insert(target);
+                            undirected.entry(target).or_default().insert(*bid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut seen = HashSet::new();
+    let mut comps = Vec::new();
+    let mut sorted: Vec<u32> = changed.iter().copied().collect();
+    sorted.sort_unstable();
+    for start in sorted {
+        if !seen.insert(start) {
+            continue;
+        }
+        let mut stack = vec![start];
+        let mut comp = Vec::new();
+        while let Some(u) = stack.pop() {
+            comp.push(u);
+            if let Some(nbrs) = undirected.get(&u) {
+                for v in nbrs {
+                    if seen.insert(*v) {
+                        stack.push(*v);
+                    }
+                }
+            }
+        }
+        comp.sort_unstable();
+        comps.push(comp);
+    }
+    comps
+}
+
+fn try_local_region_fast_path(
+    orig: &ClifFunction,
+    cand: &ClifFunction,
+    meta: &CallMeta,
+    guards: &[ClifParamGuard],
+    z3_bin: &str,
+    timeout_ms: u32,
+) -> Result<Option<SmtOutcome>, SmtError> {
+    if !function_tables_equal(orig, cand) {
+        return Ok(None);
+    }
+    if orig.blocks.len() != cand.blocks.len() {
+        return Ok(None);
+    }
+    let orig_ids: HashSet<u32> = orig.blocks.iter().map(|b| b.id).collect();
+    let cand_ids: HashSet<u32> = cand.blocks.iter().map(|b| b.id).collect();
+    if orig_ids != cand_ids {
+        return Ok(None);
+    }
+    let mut changed: HashSet<u32> = HashSet::new();
+    for ob in &orig.blocks {
+        let cpos = *cand
+            .block_by_id
+            .get(&ob.id)
+            .ok_or_else(|| SmtError::Clif(format!("missing block{} in cand", ob.id)))?;
+        if ob != &cand.blocks[cpos] {
+            changed.insert(ob.id);
+        }
+    }
+    if changed.is_empty() {
+        return Ok(Some(SmtOutcome::ProvenEquivalent));
+    }
+    let comps = changed_block_components(orig, cand, &changed);
+    if comps.iter().any(|c| c.len() > MAX_LOCAL_REGION_BLOCKS) {
+        return Ok(None);
+    }
+    for comp in comps {
+        match verify_region_blocks(orig, cand, &comp, meta, guards, z3_bin, timeout_ms) {
+            Ok(SmtOutcome::ProvenEquivalent) => {}
+            Ok(SmtOutcome::Disproven { model }) => {
+                // A local slice counterexample is only a true whole-function
+                // counterexample when the region starts at the function entry
+                // (no dominating path preconditions).
+                let is_entry_region = comp.contains(&orig.entry_block)
+                    && comp.contains(&cand.entry_block)
+                    && orig.entry_block == cand.entry_block;
+                if is_entry_region {
+                    return Ok(Some(SmtOutcome::Disproven { model }));
+                }
+                return Ok(None);
+            }
+            Ok(SmtOutcome::Unknown { .. }) | Err(_) => return Ok(None),
+        }
+    }
+    Ok(Some(SmtOutcome::ProvenEquivalent))
+}
+
+// ---------------------------------------------------------------------------
 // Public entry point
 // ---------------------------------------------------------------------------
 
@@ -4481,6 +6081,11 @@ fn verify_clif_equiv_inner(
     let cand = parse_clif_function(cand_clif).map_err(SmtError::Clif)?;
     validate_signatures(&orig, &cand)?;
     let meta = collect_call_meta(&orig, &cand);
+    if let Some(outcome) =
+        try_local_region_fast_path(&orig, &cand, &meta, param_guards, z3_bin, timeout_ms)?
+    {
+        return Ok(outcome);
+    }
     let orig_an = analyze_cfg(&orig)?;
     let cand_an = analyze_cfg(&cand)?;
     if !orig_an.has_cycle && !cand_an.has_cycle {

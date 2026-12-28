@@ -618,3 +618,216 @@ block3:
         "folding tag check when predecessor passes iconst 2 must be disproven (sat)"
     );
 }
+
+use std::time::{Duration, Instant};
+use verifier::clif_smt::verify_clif_region;
+
+#[test]
+fn test9_soundness_subword_byte_granular_memory() {
+    let orig = r#"
+function u0:0(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v1b = ireduce.i8 v1
+    store.i8 notrap v1b, v0+1
+    v2 = load.i64 notrap aligned v0
+    return v2
+}
+"#;
+    let cand_dropped_store = r#"
+function u0:0(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = load.i64 notrap aligned v0
+    return v2
+}
+"#;
+    assert!(
+        disproven(orig, cand_dropped_store, &[]),
+        "store.i8 followed by overlapping load.i64 cannot drop the store (must be sat)"
+    );
+
+    // Positive byte roundtrip: storing an i8 and loading it back equals the stored low byte.
+    let byte_orig = r#"
+function u0:0(i64, i64) -> i8 tail {
+block0(v0: i64, v1: i64):
+    v1b = ireduce.i8 v1
+    store.i8 notrap v1b, v0+0
+    v2 = load.i8 notrap v0
+    return v2
+}
+"#;
+    let byte_cand = r#"
+function u0:0(i64, i64) -> i8 tail {
+block0(v0: i64, v1: i64):
+    v1b = ireduce.i8 v1
+    store.i8 notrap v1b, v0+0
+    return v1b
+}
+"#;
+    assert!(
+        proven(byte_orig, byte_cand, &[]),
+        "byte store/load roundtrip must be proven equivalent"
+    );
+}
+
+#[test]
+fn test10_soundness_trapping_memory_ops() {
+    let orig_load = r#"
+function u0:0(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = load.i64 v0
+    return v1
+}
+"#;
+    let cand_no_load = r#"
+function u0:0(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    return v1
+}
+"#;
+    assert!(
+        disproven(orig_load, cand_no_load, &[]),
+        "dropping a non-notrap load must be disproven (may trap on invalid address)"
+    );
+
+    let orig_notrap = orig_load.replace("load.i64 v0", "load.i64 notrap v0");
+    assert!(
+        proven(&orig_notrap, cand_no_load, &[]),
+        "dropping an unused notrap load must be proven equivalent"
+    );
+
+    let orig_store = r#"
+function u0:0(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    store.i64 v1, v0
+    return v1
+}
+"#;
+    assert!(
+        disproven(orig_store, cand_no_load, &[]),
+        "dropping a non-notrap store must be disproven (may trap on invalid address)"
+    );
+}
+
+#[test]
+fn test11_soundness_call_clobbers_memory() {
+    let orig = r#"
+function u0:0(i64, i64) -> i64 tail {
+    sig0 = (i64) -> i64 system_v
+    fn0 = u1:1 sig0
+block0(v0: i64, v1: i64):
+    v2 = load.i64 notrap aligned v0
+    v3 = call fn0(v1)
+    v4 = load.i64 notrap aligned v0
+    v5 = iadd.i64 v2, v4
+    return v5
+}
+"#;
+    let cand_cse_across_call = r#"
+function u0:0(i64, i64) -> i64 tail {
+    sig0 = (i64) -> i64 system_v
+    fn0 = u1:1 sig0
+block0(v0: i64, v1: i64):
+    v2 = load.i64 notrap aligned v0
+    v3 = call fn0(v1)
+    v5 = iadd.i64 v2, v2
+    return v5
+}
+"#;
+    assert!(
+        disproven(orig, cand_cse_across_call, &[]),
+        "CSE-ing a load across an opaque call must be disproven (call clobbers memory)"
+    );
+
+    let no_call_orig = r#"
+function u0:0(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = load.i64 notrap aligned v0
+    v4 = load.i64 notrap aligned v0
+    v5 = iadd.i64 v2, v4
+    return v5
+}
+"#;
+    let no_call_cand = r#"
+function u0:0(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = load.i64 notrap aligned v0
+    v5 = iadd.i64 v2, v2
+    return v5
+}
+"#;
+    assert!(
+        proven(no_call_orig, no_call_cand, &[]),
+        "CSE of a notrap load without intervening call/store must be proven"
+    );
+
+    let call_ret_orig = r#"
+function u0:0(i64, i64) -> i64 tail {
+    sig0 = (i64, i64) -> i64 system_v
+    fn0 = u1:1 sig0
+block0(v0: i64, v1: i64):
+    v2 = call fn0(v0, v1)
+    return v2
+}
+"#;
+    let call_ret_same = call_ret_orig.replace("u0:0", "u0:9");
+    assert!(
+        proven(call_ret_orig, &call_ret_same, &[]),
+        "identical calls with identical (mem, args) must remain proven equivalent"
+    );
+}
+
+#[test]
+fn test12_local_region_slicing_speed_and_block5_disproof() {
+    let orig = include_str!("fixtures/inflate_fast_go_orig.clif");
+    let cand_dropped = include_str!("fixtures/inflate_fast_go_cand.clif");
+
+    let needle = "    v52 = iconst.i64 1\n    v53 = iadd v51, v52  ; v52 = 1";
+    assert!(orig.contains(needle), "block20 pattern missing from fixture");
+    let peephole_cand = orig.replace(
+        needle,
+        "    v52 = iconst.i64 -1\n    v53 = isub v51, v52",
+    );
+    assert!(peephole_cand.contains("v53 = isub v51, v52"));
+
+    // Best-of-up-to-3 to avoid scheduler noise when cargo runs tests in parallel;
+    // normal proof latency is ~10ms.
+    let mut best_peephole = Duration::MAX;
+    for _ in 0..3 {
+        let t0 = Instant::now();
+        let outcome =
+            verify_clif_equiv(orig, &peephole_cand, &z3_bin(), 4000, &[]).unwrap();
+        let elapsed = t0.elapsed();
+        assert!(
+            matches!(outcome, SmtOutcome::ProvenEquivalent),
+            "intra-block peephole rewrite inside 74-block multi-loop function must be proven: {outcome:?}"
+        );
+        best_peephole = best_peephole.min(elapsed);
+        if best_peephole < Duration::from_millis(150) {
+            break;
+        }
+    }
+    assert!(
+        best_peephole < Duration::from_millis(150),
+        "local-region proof should be <150ms, took {best_peephole:?}"
+    );
+
+    let mut best_region = Duration::MAX;
+    for _ in 0..3 {
+        let t1 = Instant::now();
+        let region_out =
+            verify_clif_region(orig, cand_dropped, &[5], &z3_bin(), 4000, &[]).unwrap();
+        let region_elapsed = t1.elapsed();
+        assert!(
+            matches!(region_out, SmtOutcome::Disproven { .. }),
+            "verify_clif_region block5 must disprove dropped check: {region_out:?}"
+        );
+        best_region = best_region.min(region_elapsed);
+        if best_region < Duration::from_millis(150) {
+            break;
+        }
+    }
+    assert!(
+        best_region < Duration::from_millis(150),
+        "verify_clif_region block5 should be <150ms, took {best_region:?}"
+    );
+}

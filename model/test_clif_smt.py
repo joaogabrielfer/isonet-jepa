@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -429,6 +430,165 @@ def test_loop_invariant_hoisting_rpc(client: VerifierClient, z3_bin: Optional[st
     print("[OK] RPC test 5: loop-invariant tag-check hoisting (unsat) vs mutating tag (sat)")
 
 
+
+TEST9_SUBWORD_ORIG = r"""
+function u0:0(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v1b = ireduce.i8 v1
+    store.i8 notrap v1b, v0+1
+    v2 = load.i64 notrap aligned v0
+    return v2
+}
+"""
+
+TEST9_SUBWORD_CAND = r"""
+function u0:0(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = load.i64 notrap aligned v0
+    return v2
+}
+"""
+
+TEST10_LOAD_ORIG = r"""
+function u0:0(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = load.i64 v0
+    return v1
+}
+"""
+
+TEST10_NOTRAP_ORIG = TEST10_LOAD_ORIG.replace("load.i64 v0", "load.i64 notrap v0")
+
+TEST10_CAND = r"""
+function u0:0(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    return v1
+}
+"""
+
+TEST11_CALL_ORIG = r"""
+function u0:0(i64, i64) -> i64 tail {
+    sig0 = (i64) -> i64 system_v
+    fn0 = u1:1 sig0
+block0(v0: i64, v1: i64):
+    v2 = load.i64 notrap aligned v0
+    v3 = call fn0(v1)
+    v4 = load.i64 notrap aligned v0
+    v5 = iadd.i64 v2, v4
+    return v5
+}
+"""
+
+TEST11_CALL_CAND = r"""
+function u0:0(i64, i64) -> i64 tail {
+    sig0 = (i64) -> i64 system_v
+    fn0 = u1:1 sig0
+block0(v0: i64, v1: i64):
+    v2 = load.i64 notrap aligned v0
+    v3 = call fn0(v1)
+    v5 = iadd.i64 v2, v2
+    return v5
+}
+"""
+
+TEST11_NO_CALL_ORIG = r"""
+function u0:0(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = load.i64 notrap aligned v0
+    v4 = load.i64 notrap aligned v0
+    v5 = iadd.i64 v2, v4
+    return v5
+}
+"""
+
+TEST11_NO_CALL_CAND = r"""
+function u0:0(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = load.i64 notrap aligned v0
+    v5 = iadd.i64 v2, v2
+    return v5
+}
+"""
+
+
+def test_soundness_subword_trapping_call_rpc(
+    client: VerifierClient, z3_bin: Optional[str]
+) -> None:
+    # Soundness A: byte-granular little-endian memory (store.i8 + overlapping load.i64).
+    sub = client.verify_clif_equiv(
+        TEST9_SUBWORD_ORIG, TEST9_SUBWORD_CAND, timeout_ms=3000, z3_bin=z3_bin
+    )
+    _check(sub, "sat", "store.i8 overlapping load.i64")
+
+    # Soundness B: non-notrap load/store traps; notrap unused load can be dropped.
+    trap_load = client.verify_clif_equiv(
+        TEST10_LOAD_ORIG, TEST10_CAND, timeout_ms=3000, z3_bin=z3_bin
+    )
+    _check(trap_load, "sat", "dropped non-notrap load")
+    notrap_load = client.verify_clif_equiv(
+        TEST10_NOTRAP_ORIG, TEST10_CAND, timeout_ms=3000, z3_bin=z3_bin
+    )
+    _check(notrap_load, "unsat", "dropped unused notrap load")
+
+    # Soundness C: opaque call clobbers memory; no-call CSE still proven.
+    call_cse = client.verify_clif_equiv(
+        TEST11_CALL_ORIG, TEST11_CALL_CAND, timeout_ms=3000, z3_bin=z3_bin
+    )
+    _check(call_cse, "sat", "load CSE across call")
+    no_call_cse = client.verify_clif_equiv(
+        TEST11_NO_CALL_ORIG, TEST11_NO_CALL_CAND, timeout_ms=3000, z3_bin=z3_bin
+    )
+    _check(no_call_cse, "unsat", "load CSE without call")
+    print(
+        "[OK] RPC soundness: byte memory (sat), trapping loads (sat/unsat), "
+        "call memory clobber (sat/unsat)"
+    )
+
+
+def test_local_region_rpc(client: VerifierClient, z3_bin: Optional[str]) -> None:
+    orig = (REPO_ROOT / "verifier/tests/fixtures/inflate_fast_go_orig.clif").read_text()
+    cand = (REPO_ROOT / "verifier/tests/fixtures/inflate_fast_go_cand.clif").read_text()
+    needle = "    v52 = iconst.i64 1\n    v53 = iadd v51, v52  ; v52 = 1"
+    assert needle in orig, "block20 pattern missing from inflate_fast_go_orig.clif"
+    peephole = orig.replace(
+        needle, "    v52 = iconst.i64 -1\n    v53 = isub v51, v52"
+    )
+    # Best-of-up-to-3 to avoid transient OS scheduler noise; normally ~8ms.
+    elapsed = float("inf")
+    for _ in range(3):
+        t0 = time.perf_counter()
+        ok = client.verify_clif_equiv(orig, peephole, timeout_ms=4000, z3_bin=z3_bin)
+        elapsed = min(elapsed, time.perf_counter() - t0)
+        _check(ok, "unsat", "intra-block peephole in 74-block multi-loop function")
+        if elapsed < 0.150:
+            break
+    assert elapsed < 0.150, f"local-region whole-function proof took {elapsed*1000:.1f} ms"
+
+    region_elapsed = float("inf")
+    for _ in range(3):
+        t1 = time.perf_counter()
+        region = client._rpc(
+            {
+                "cmd": "verify_clif_region",
+                "orig_clif": orig,
+                "cand_clif": cand,
+                "blocks": [5],
+                "timeout_ms": 4000,
+                **({"z3_bin": z3_bin} if z3_bin else {}),
+            }
+        )
+        region_elapsed = min(region_elapsed, time.perf_counter() - t1)
+        _check(region, "sat", "verify_clif_region block5 dropped check")
+        if region_elapsed < 0.150:
+            break
+    assert region_elapsed < 0.150, (
+        f"verify_clif_region block5 took {region_elapsed*1000:.1f} ms"
+    )
+    print(
+        f"[OK] RPC local-region slicing: peephole unsat in {elapsed*1000:.1f} ms, "
+        f"block5 sat in {region_elapsed*1000:.1f} ms"
+    )
+
 def main(verifier_bin: Optional[str | Path] = None) -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--verifier-bin", default=None)
@@ -441,6 +601,8 @@ def main(verifier_bin: Optional[str | Path] = None) -> None:
         test_memory_forwarding_rpc(client, z3_bin)
         test_opaque_call_rpc(client, z3_bin)
         test_loop_invariant_hoisting_rpc(client, z3_bin)
+        test_soundness_subword_trapping_call_rpc(client, z3_bin)
+        test_local_region_rpc(client, z3_bin)
     print(f"[OK] All CLIF SMT JSONL RPC E2E tests passed using {binary}")
 
 

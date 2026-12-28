@@ -3,6 +3,7 @@ use data_gen::egraph::RuleSet;
 use data_gen::traces::{canonical_probes, run_execution_profile};
 use serde::{Deserialize, Serialize};
 use std::io::{self, BufRead, BufWriter, Write};
+use verifier::clif_smt::verify_clif_region;
 use verifier::{
     check_equiv_z3_with_bounds, compile_clif_cost, egg_extract_candidates, egg_superoptimize,
     emit_equiv_smt2_with_bounds, fuzz_equiv_with_bounds, mcmc_superoptimize,
@@ -119,6 +120,22 @@ enum Request {
     VerifyClifEquiv {
         orig_clif: String,
         cand_clif: String,
+        #[serde(default)]
+        guards: Vec<ClifParamGuard>,
+        #[serde(default)]
+        slice_blocks: Vec<u32>,
+        #[serde(default = "default_clif_timeout_ms")]
+        timeout_ms: u64,
+        #[serde(default)]
+        z3_bin: Option<String>,
+    },
+    VerifyClifRegion {
+        orig_clif: String,
+        cand_clif: String,
+        #[serde(default, alias = "block_ids", alias = "slice_blocks")]
+        blocks: Vec<u32>,
+        #[serde(default)]
+        block: Option<u32>,
         #[serde(default)]
         guards: Vec<ClifParamGuard>,
         #[serde(default = "default_clif_timeout_ms")]
@@ -272,6 +289,12 @@ fn resolve_z3_bin(z3_bin: Option<String>) -> String {
         if path.exists() {
             return path.to_string_lossy().into_owned();
         }
+    }
+    let main_repo_z3 = std::path::PathBuf::from(
+        "/home/joaogabriel/personal/programming/projects/ast-jepa/.venv/bin/z3",
+    );
+    if main_repo_z3.exists() {
+        return main_repo_z3.to_string_lossy().into_owned();
     }
     "z3".to_string()
 }
@@ -569,14 +592,60 @@ fn handle_request(req: Request) -> WireResponse {
             orig_clif,
             cand_clif,
             guards,
+            slice_blocks,
             timeout_ms,
             z3_bin,
         } => {
             let z3 = resolve_z3_bin(z3_bin);
             let timeout_ms = timeout_ms.min(u32::MAX as u64) as u32;
-            match verify_clif_equiv(
+            let result = if slice_blocks.is_empty() {
+                verify_clif_equiv(&orig_clif, &cand_clif, &z3, timeout_ms, &guards)
+            } else {
+                verify_clif_region(
+                    &orig_clif,
+                    &cand_clif,
+                    &slice_blocks,
+                    &z3,
+                    timeout_ms,
+                    &guards,
+                )
+            };
+            match result {
+                Ok(outcome) => WireResponse::VerifyClifEquiv {
+                    ok: true,
+                    smt_proven: outcome.is_proven(),
+                    status: outcome.status_str().to_string(),
+                    error: None,
+                },
+                Err(e) => WireResponse::VerifyClifEquiv {
+                    ok: false,
+                    smt_proven: false,
+                    status: "unknown".to_string(),
+                    error: Some(e.to_string()),
+                },
+            }
+        }
+        Request::VerifyClifRegion {
+            orig_clif,
+            cand_clif,
+            blocks,
+            block,
+            guards,
+            timeout_ms,
+            z3_bin,
+        } => {
+            let z3 = resolve_z3_bin(z3_bin);
+            let timeout_ms = timeout_ms.min(u32::MAX as u64) as u32;
+            let mut region_blocks = blocks;
+            if region_blocks.is_empty() {
+                if let Some(b) = block {
+                    region_blocks.push(b);
+                }
+            }
+            match verify_clif_region(
                 &orig_clif,
                 &cand_clif,
+                &region_blocks,
                 &z3,
                 timeout_ms,
                 &guards,
