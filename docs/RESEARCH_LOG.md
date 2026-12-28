@@ -738,3 +738,24 @@ Strictly interleaved `base, cand, base, cand, ...` on P-core 0 (`0` warnings, `1
 | **`sqlite`** | `43.9 / 28.8 / 11.2 / 16.1%` | `+0.45%` (`1.30%`) | `-0.33%` | **`+0.94%` (`3.14%`)** | **`-1,250.8 KiB` (`-1.22 MiB`)** |
 
 - **Decisive 6-for-6 ablation:** `v5_balanced` (`licm=False`, `xblock_load_cse=False`) beat `v5_safe_licm` on **all 6 out of 6 programs** (proving even capped CLIF-level LICM increases x86-64 register pressure on top of Cranelift's own `egraph`), and **`v5_bal+native` achieved 6/6 faster AND 6/6 smaller binaries with zero regressions and `Noisy=False` (`IQR 1.07%–3.14%`) on every program!**
+
+#### Independent 12-Program Wall-Clock Verification of CLIF v5 on Milo `8eb6f26` (`2026-12-28`, `0` Warnings, `100%` Identical Stdout Across All 48 Builds)
+Verified independently across all 12 Milo programs (`baseline` vs `clif_v5` vs `clif_v5+nat` vs `plan+clif_v5+nat`; best `min` wall-clock `%` / binary Δ):
+- **`1-nbody/main`:** **`+15.6%` min** (`111.7 → 94.3 ms`)
+- **`3-chess/fast`:** **`+13.4%` min** (`31.1 → 26.9 ms` `plan+v5+nat`, `+12.0%` min / `+11.3%` med `v5+nat`, **`-15.3 KiB`**) — `5.6×` our original `+2.4%` pure-scalar ceiling!
+- **`1-nbody/fast`:** **`+12.6%` min** (`25.4 → 22.2 ms`, `-4.5 KiB`)
+- **`4-inflate/main`:** **`+8.7%` min** (`715.3 → 653.1 ms`, `-4.8 KiB`)
+- **`3-chess/main`:** **`+7.2%` min** (`270.2 → 250.8 ms`, `-8.9 KiB`)
+- **`6-bzip2/main`:** **`+5.3%` min** (`555.7 → 526.2 ms`, **`-182.8 KiB`**)
+- **`2-json/main`:** **`+4.1%` min** (`184.7 → 177.1 ms`, `-6.9 KiB`)
+- **`4-inflate/fast`:** **`+2.4%` min / `+3.3%` med** (**`-20.9 KiB`** — v3 `-30.9%` regression eliminated!)
+- **`2-json/fast`:** **`+2.1%` min / `+7.1%` med** (**`-3.3 KiB`** — v3 `-7.0%` regression eliminated!)
+- **`7-sqlite/main`:** **`+1.8%` min** (`457.7 → 449.6 ms`, **`-1,250.8 KiB` / `-1.22 MiB`**)
+- **`8-website/main`:** **`+1.3%` min** (`-4.4 KiB`); **`5-milo/main`:** `-1.2%` min (`-6.2 KiB`).
+
+### 4. General Arbitrary-CLIF Pretraining Pilot (`9ece113`, `$0` RTX 3050 — **Modal v5 Green-Light Gate PASSED!**)
+- Harvested **`19,018` unique non-Milo arbitrary CLIF functions** (`8,818` real Wasmtime/Cranelift `filetests` + `10,200` across 6 domains: SIMD, crypto/bitmanip, numeric loops, branchy state machines, floats, mixed ABIs/atomics) with **`0.000000%` `ClifTokenizerV2` UNK** across `1,668,054` tokens and deterministic **`llvm-mca -mcpu=alderlake`** cost labels (`0.9089` cycles Spearman, `0.9757` uOps Spearman; `0.9798` `est_code_bytes` Pearson vs real Cranelift bytes).
+- **3-Arm Transfer Results (`runs/general_clif_pilot_report.json`):**
+  - **General-Only (Zero-Shot, `0` Milo steps!):** **`88.22%` `code_bytes` / `89.74%` `branches`** on completely unseen Milo `bzip2_main` + `json_fast` (already beating flat 256-token Milo-trained `CLIF-JEPA`'s `87.50%` / `84.70%`!) + **`98.15%` / `99.88%`** on unseen General CLIF (`eff_rank = 28.73`).
+  - **General → Milo Fine-Tune (`200` steps vs `300` Milo-Only):** Beats Milo-only on unseen Milo branches (**`96.79%`** vs `96.03%`) and `high_impact` F1 (**`0.9672`** vs `0.9627`) with **`2×` higher representation rank (`10.29` vs `5.48`)**, while retaining **`93.15%` / `94.81%`** on unseen General CLIF (vs Milo-only collapsing to `64.04%` / `60.59%`).
+- Visual progression chart rendered to [docs/benchmark_progress.png](docs/benchmark_progress.png) via [tools/plot_progress.py](tools/plot_progress.py).
