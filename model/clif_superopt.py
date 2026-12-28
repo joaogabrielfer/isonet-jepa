@@ -10,15 +10,22 @@ This module works directly on REAL Cranelift CLIF emitted by Milo (55dcb72):
     branch trees & power-of-two `srem`/`sdiv` dispatches, redundant `iconst` / dead
     pure instructions / branch-diamond `select` opportunities, and intra-block
     store-to-load / duplicate-load candidates.
-  * Structured CLIF rewrite pass prototype implementing:
+  * Structured CLIF rewrite pass prototype implementing CLIF Superoptimizer v3:
       (a) branch-diamond / constant-return-tree -> branchless `select` chains
           with safe gating (<=3 pure instructions per arm, never cold),
       (b) dominated duplicate tag/value-check elimination (O(N) dominance sweep),
-      (c) loop-invariant tag-check hoisting (pre-header guard + fast header),
-      (d) intra-block duplicate `load` CSE,
+      (c/I) multi-param / multi-block loop-header tag versioning (chained
+          pre-header guards + cloned tag-check-free fast loop, <=25 blocks /
+          <=250 insts) plus legacy single-param pre-header guard hoisting,
+      (d/K1) intra-block and dominated cross-block duplicate `load` CSE
+          (memory-barrier-free backward BFS region),
       (e) global block-param KnownTag fact propagation + branch folding,
       (f) range-proven sadd/ssub/smul overflow-check elimination,
-      (h) dead unreachable block / dead pure instruction pruning.
+      (h) dead unreachable block / dead pure instruction pruning,
+      (J) non-negative power-of-two `srem`/`sdiv` -> `band`/`ushr` strength
+          reduction gated by sound signed-64 interval proofs (`lo >= 0`),
+      (K2) loop-invariant pure code motion (LICM) into unique preheaders,
+      (L) per-function pass-mask gating (`pass_config` / `per_fn_config`).
   * CFG/dominator engine uses Cooper-Harvey-Kennedy iterative dominators on
     reverse postorder with Euler interval dominance queries (O(N) per function).
 """
@@ -60,6 +67,28 @@ BENCHMARK_PROGRAMS: Tuple[Tuple[str, str], ...] = (
     ("inflate_fast", "4-inflate/fast.milo"),
     ("bzip2", "6-bzip2/main.milo"),
 )
+
+# Per-function pass-mask keys (CLIF v3, for neural CLIF-JEPA pass selection).
+PASS_CONFIG_KEYS: Tuple[str, ...] = (
+    "select",
+    "tag_prop",
+    "loop_hoist",
+    "pow2",
+    "load_cse",
+    "licm",
+    "ovf_elim",
+    "dead_prune",
+)
+PASS_CONFIG_TO_ENABLE: Dict[str, str] = {
+    "select": "enable_select",
+    "tag_prop": "enable_tag_propagation",
+    "loop_hoist": "enable_loop_hoist",
+    "pow2": "enable_pow2",
+    "load_cse": "enable_load_cse",
+    "licm": "enable_licm",
+    "ovf_elim": "enable_overflow_elim",
+    "dead_prune": "enable_dead_prune",
+}
 
 # ---------------------------------------------------------------------------
 # Basic CLIF text parser / data model
@@ -492,6 +521,7 @@ class ClifFunction:
     preamble: List[str] = field(default_factory=list)
     blocks: List[ClifBlock] = field(default_factory=list)
     _block_map: Dict[str, ClifBlock] = field(default_factory=dict)
+    _versioned_headers: Set[str] = field(default_factory=set)
 
     @property
     def signature_line(self) -> str:
@@ -958,6 +988,7 @@ def _cfg_backedges_into(cfg: Dict[str, Any], header_label: str) -> List[ClifEdge
 
 
 def _loop_nodes_for_header(cfg: Dict[str, Any], header_label: str) -> Set[str]:
+    """Proper natural-loop node set: header + backedge sources' dominated region."""
     labels = cfg["labels"]
     hi = cfg["idx"].get(header_label)
     if hi is None or not cfg["reachable"][hi]:
@@ -966,17 +997,20 @@ def _loop_nodes_for_header(cfg: Dict[str, Any], header_label: str) -> Set[str]:
     body: Set[int] = {hi}
     for e in preds_edges[hi]:
         p = e.src_idx
-        if _cfg_dominates_i(cfg, hi, p):
-            stack = [p]
-            while stack:
-                cur = stack.pop()
-                if cur in body:
-                    continue
-                body.add(cur)
-                for pe in preds_edges[cur]:
-                    q = pe.src_idx
-                    if q not in body:
-                        stack.append(q)
+        if not _cfg_dominates_i(cfg, hi, p):
+            continue
+        stack = [p]
+        while stack:
+            cur = stack.pop()
+            if cur in body:
+                continue
+            if not _cfg_dominates_i(cfg, hi, cur):
+                continue
+            body.add(cur)
+            for pe in preds_edges[cur]:
+                q = pe.src_idx
+                if q not in body and _cfg_dominates_i(cfg, hi, q):
+                    stack.append(q)
     return {labels[i] for i in body}
 
 
@@ -1423,7 +1457,6 @@ def _is_pure_instance(inst: ClifInst) -> bool:
     if cached is not None:
         return cached
     if inst.is_alias or not inst.opcode:
-        inst._pure = True
         return True
     op = inst.op_base
     if op in (
@@ -4241,6 +4274,7 @@ def _rewrite_loop_tag_hoist(
     if checks is None:
         checks = _extract_checks(fn, facts)
     bmap = fn.block_map
+    check_blocks = {c.block for c in checks if c.is_tag}
     pre_candidates = []
     for ch in checks:
         if not ch.is_tag or ch.const != 1 or ch.cc != "eq":
@@ -4250,6 +4284,10 @@ def _rewrite_loop_tag_hoist(
             continue
         false_blk = bmap.get(ch.false_label)
         if false_blk is None or not false_blk.cold:
+            continue
+        # Multi-block header check chains are handled by the generalized v3
+        # loop_tag_versioning pass (full tag-check-free loop cloning).
+        if ch.true_label in check_blocks:
             continue
         pre_candidates.append(ch)
     if not pre_candidates:
@@ -4261,6 +4299,8 @@ def _rewrite_loop_tag_hoist(
     for ch in pre_candidates:
         blk = bmap.get(ch.block)
         if blk is None or ch.block == entry_label:
+            continue
+        if ch.block in fn._versioned_headers:
             continue
         bedges = _cfg_backedges_into(cfg, ch.block)
         if not bedges:
@@ -4332,8 +4372,20 @@ def _rewrite_loop_tag_hoist(
         true_label, true_args = _parse_block_spec(true_spec)
         if true_label == ch.block:
             continue
-        body_nodes = _loop_nodes_for_header(cfg, ch.block) - {ch.block}
+        loop_nodes_all = _loop_nodes_for_header(cfg, ch.block)
+        body_nodes = loop_nodes_all - {ch.block}
         if not body_nodes:
+            continue
+        if len(loop_nodes_all) > 25:
+            continue
+        if (
+            sum(
+                len(bmap[lab].code_insts)
+                for lab in loop_nodes_all
+                if lab in bmap
+            )
+            > 250
+        ):
             continue
         rename_blocks = _reachable_avoiding(fn, true_label, {ch.block})
         false_reach = _reachable_avoiding(fn, ch.false_label, {ch.block})
@@ -4620,6 +4672,1643 @@ def _rewrite_duplicate_loads(
     return True
 
 
+# ---------------------------------------------------------------------------
+# v3 shared helpers: token remapping, fresh block labels, tag/range proofs
+# ---------------------------------------------------------------------------
+
+class _FreshBlockIds:
+    def __init__(self, fn: ClifFunction):
+        max_id = 0
+        for b in fn.blocks:
+            m = re.match(r"^block(\d+)$", b.label)
+            if m:
+                n = int(m.group(1))
+                if n > max_id:
+                    max_id = n
+        self.next = max_id + 1
+
+    def new(self) -> str:
+        lab = f"block{self.next}"
+        self.next += 1
+        return lab
+
+
+def _replace_inst_tokens(
+    inst: ClifInst,
+    val_map: Optional[Dict[str, str]] = None,
+    label_map: Optional[Dict[str, str]] = None,
+) -> ClifInst:
+    """Replace `vN` and/or `blockN` tokens in the code part of an instruction."""
+    raw = inst.raw
+    if ";" in raw:
+        code, comment = raw.split(";", 1)
+        comment = ";" + comment
+    else:
+        code, comment = raw, ""
+    if val_map and "v" in code:
+        code = _VALUE_RE.sub(
+            lambda m: val_map.get(m.group(0), m.group(0)), code
+        )
+    if label_map and "block" in code:
+        code = _BLOCK_TOKEN_RE.sub(
+            lambda m: label_map.get(m.group(0), m.group(0)), code
+        )
+    return ClifInst.parse(code + comment)
+
+
+def _replace_value_tokens_str(text: str, val_map: Dict[str, str]) -> str:
+    return _VALUE_RE.sub(lambda m: val_map.get(m.group(0), m.group(0)), text)
+
+
+def _prove_known_tag_value(
+    facts: ValueFacts, cfg: Dict[str, Any], start_v: str
+) -> Optional[int]:
+    """Best-effort sound KnownTag(K) (low 32 bits) proof for a value token."""
+    producer = facts.producer
+    resolve = facts.resolve
+    memo: Dict[str, Optional[int]] = {}
+    in_prog: Set[str] = set()
+    entry_label = cfg.get("entry", "")
+    idx = cfg["idx"]
+    preds = cfg["preds_edges_idx"]
+    reachable = cfg["reachable"]
+
+    def known(v: str) -> Optional[int]:
+        rv = resolve(v.strip())
+        if rv in memo:
+            return memo[rv]
+        if rv in in_prog:
+            return None
+        c = facts.get_const(rv)
+        if c is None:
+            p = producer.get(rv)
+            if p is not None and p._op_base == "iconst":
+                c = _parse_int_imm(p.operands)
+        if c is not None:
+            res = c & 0xFFFFFFFF
+            memo[rv] = res
+            return res
+        if rv in facts.param_info:
+            pblock, pidx = facts.param_info[rv]
+            bi = idx.get(pblock)
+            if bi is None or not reachable[bi] or pblock == entry_label:
+                memo[rv] = None
+                return None
+            in_prog.add(rv)
+            common: Optional[int] = None
+            ok = True
+            for pe in preds[bi]:
+                if not reachable[pe.src_idx]:
+                    continue
+                if pidx >= len(pe.args):
+                    ok = False
+                    break
+                arg = pe.args[pidx].strip()
+                if resolve(arg) == rv:
+                    continue
+                t = known(arg)
+                if t is None:
+                    ok = False
+                    break
+                if common is None:
+                    common = t
+                elif common != t:
+                    ok = False
+                    break
+            in_prog.discard(rv)
+            res = common if (ok and common is not None) else None
+            memo[rv] = res
+            return res
+        inst = producer.get(rv)
+        if inst is not None:
+            opb = inst._op_base
+            in_prog.add(rv)
+            res: Optional[int] = None
+            if opb == "iconst":
+                c2 = _parse_int_imm(inst.operands)
+                if c2 is not None:
+                    res = c2 & 0xFFFFFFFF
+            elif opb == "ireduce" and inst.opcode in ("ireduce.i32", "ireduce"):
+                parts = _split_top_level(inst.operands)
+                if len(parts) == 1:
+                    t = known(parts[0].strip())
+                    if t is not None:
+                        res = t & 0xFFFFFFFF
+            elif opb == "select":
+                parts = _split_top_level(inst.operands)
+                if len(parts) == 3:
+                    t1 = known(parts[1].strip())
+                    t2 = known(parts[2].strip())
+                    if t1 is not None and t1 == t2:
+                        res = t1
+            in_prog.discard(rv)
+            memo[rv] = res
+            return res
+        memo[rv] = None
+        return None
+
+    return known(start_v)
+
+
+def _find_header_param_index(
+    val: str,
+    val_to_hidx: Dict[str, int],
+    facts: ValueFacts,
+) -> Optional[int]:
+    cur = facts.resolve(val.strip())
+    seen: Set[str] = set()
+    raw = val.strip()
+    if raw in val_to_hidx:
+        return val_to_hidx[raw]
+    while cur and cur not in seen:
+        seen.add(cur)
+        hidx = val_to_hidx.get(cur)
+        if hidx is not None:
+            return hidx
+        inst = facts.producer.get(cur)
+        if inst is not None and inst._op_base in ("ireduce", "uextend", "sextend"):
+            parts = _split_top_level(inst.operands)
+            if len(parts) != 1:
+                break
+            cur = facts.resolve(parts[0].strip())
+            continue
+        break
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Pass J: Non-negative power-of-two srem/sdiv strength reduction
+# ---------------------------------------------------------------------------
+
+class _IntervalProver:
+    """Sound signed-64 interval analysis reused for pow2 div/rem proofs."""
+
+    def __init__(
+        self,
+        fn: ClifFunction,
+        facts: ValueFacts,
+        cfg: Dict[str, Any],
+        seeds: Sequence[str],
+    ):
+        self.fn = fn
+        self.facts = facts
+        self.cfg = cfg
+        resolve = facts.resolve
+        producer = facts.producer
+        consts = facts.const
+        bmap = fn.block_map
+        idx = cfg["idx"]
+        labels = cfg["labels"]
+        reachable = cfg["reachable"]
+        tin = cfg["tin"]
+        tout = cfg["tout"]
+        preds_edges_idx = cfg["preds_edges_idx"]
+        param_info = facts.param_info
+        parse_imm = _parse_int_imm
+
+        def _dom_i(a: int, b: int) -> bool:
+            return (
+                a >= 0
+                and b >= 0
+                and tin[a] != -1
+                and tin[b] != -1
+                and tin[a] <= tin[b]
+                and tout[b] <= tout[a]
+            )
+
+        def const_token(tok: str) -> Optional[int]:
+            tok = tok.strip()
+            c = consts.get(tok)
+            if c is not None:
+                return c
+            rv = resolve(tok)
+            c = consts.get(rv)
+            if c is not None:
+                return c
+            p = producer.get(rv)
+            if p is not None and p._op_base == "iconst":
+                c = parse_imm(p.operands)
+                if c is not None:
+                    consts[rv] = c
+                    return c
+            return parse_imm(tok)
+
+        self._const_token = const_token
+        # Collect all values reachable backward from query seeds.
+        seen_vals: Set[str] = set()
+        relevant_params: Set[str] = set()
+        stack = [resolve(s.strip()) for s in seeds if s and s.strip()]
+        while stack:
+            rv = stack.pop()
+            if not rv or rv in seen_vals:
+                continue
+            seen_vals.add(rv)
+            pinfo = param_info.get(rv)
+            if pinfo is not None:
+                relevant_params.add(rv)
+                pblock, pidx = pinfo
+                pbi = idx.get(pblock)
+                if pbi is None:
+                    continue
+                for edge in preds_edges_idx[pbi]:
+                    if not reachable[edge.src_idx]:
+                        continue
+                    if pidx < len(edge.args):
+                        arg = edge.args[pidx].strip()
+                        rarg = resolve(arg)
+                        if rarg and rarg != rv and rarg not in seen_vals:
+                            stack.append(rarg)
+                continue
+            inst = producer.get(rv)
+            if inst is None:
+                continue
+            if inst._op_base == "iconst":
+                continue
+            for u in inst.uses_values():
+                ru = resolve(u)
+                if ru and ru not in seen_vals:
+                    stack.append(ru)
+
+        # Branch interval constraints (dominance based) + edge refinements.
+        ref_constraints: Dict[str, List[Tuple[int, Tuple[int, int]]]] = {}
+        edge_cons: Dict[int, Tuple[str, Optional[Tuple[int, int]], Optional[Tuple[int, int]]]] = {}
+        get_edges = _term_edges
+        parse_icmp = _parse_icmp
+        for blk_label, term in facts.brif_insts:
+            blk = bmap.get(blk_label)
+            if blk is None or blk.terminator is not term:
+                continue
+            bi = idx.get(blk_label)
+            if bi is None or not reachable[bi]:
+                continue
+            edges = get_edges(blk, term)
+            if len(edges) < 2:
+                continue
+            cond = edges[0].cond or ""
+            rc = resolve(cond)
+            cond_inst = producer.get(rc)
+            if cond_inst is None or cond_inst._op_base != "icmp":
+                continue
+            parsed = parse_icmp(cond_inst)
+            if parsed is None:
+                continue
+            cc, a, b = parsed
+            if cc not in (
+                "slt",
+                "sle",
+                "sgt",
+                "sge",
+                "ult",
+                "ule",
+                "ugt",
+                "uge",
+            ):
+                continue
+            ra = resolve(a)
+            rb = resolve(b)
+            if ra not in seen_vals and rb not in seen_vals:
+                continue
+            ca = const_token(a)
+            cb = const_token(b)
+            var_tok: Optional[str] = None
+            ch_const: Optional[int] = None
+            if cb is not None and ca is None:
+                var_tok, ch_const = a, cb
+            elif ca is not None and cb is None:
+                var_tok, ch_const = b, ca
+                cc = _FLIP_CC.get(cc, cc)
+            if var_tok is None or ch_const is None:
+                continue
+            var_leaf = resolve(var_tok.strip())
+            if var_leaf not in seen_vals:
+                continue
+            true_iv, false_iv = _rel_arm_bounds(cc, ch_const)
+            if true_iv is None and false_iv is None:
+                continue
+            edge_cons[bi] = (var_leaf, true_iv, false_iv)
+            for target_label, arm_iv in (
+                (edges[0].dst, true_iv),
+                (edges[1].dst, false_iv),
+            ):
+                if arm_iv is None:
+                    continue
+                target_idx = idx.get(target_label)
+                if target_idx is None or not reachable[target_idx] or target_idx == bi:
+                    continue
+                unique_entry = True
+                for pe in preds_edges_idx[target_idx]:
+                    q = pe.src_idx
+                    if q != bi and not _dom_i(target_idx, q):
+                        unique_entry = False
+                        break
+                if unique_entry:
+                    ref_constraints.setdefault(var_leaf, []).append((target_idx, arm_iv))
+
+        self._ref_constraints = ref_constraints
+        self._edge_cons = edge_cons
+        self._seen_vals = seen_vals
+        self._relevant_params = relevant_params
+        self._param_info = param_info
+        self._bmap = bmap
+        self._idx = idx
+        self._reachable = reachable
+
+        def apply_constraints(
+            leaf: str, block_idx: int, iv: Tuple[int, int]
+        ) -> Tuple[int, int]:
+            cons = ref_constraints.get(leaf)
+            if cons:
+                for target_idx, arm_iv in cons:
+                    if target_idx == block_idx or _dom_i(target_idx, block_idx):
+                        iv = _iv_meet(iv, arm_iv)
+            return iv
+
+        self._apply_constraints = apply_constraints
+
+        def interval_of(
+            v: str,
+            block_idx: int,
+            local: Dict[str, Tuple[int, int]],
+            deps: Optional[Set[str]] = None,
+            depth: int = 0,
+        ) -> Tuple[int, int]:
+            rv = resolve(v.strip())
+            cached = local.get(rv)
+            if cached is not None:
+                return cached
+            if depth > 24:
+                return _FULL64
+            if rv in param_info:
+                if rv not in relevant_params:
+                    return _FULL64
+                if deps is not None:
+                    deps.add(rv)
+                pblock, _pidx = param_info[rv]
+                pbi = idx.get(pblock)
+                if pbi is not None and (pbi == block_idx or _dom_i(pbi, block_idx)):
+                    iv = param_iv[rv]
+                else:
+                    iv = _FULL64
+                iv = apply_constraints(rv, block_idx, iv)
+                local[rv] = iv
+                return iv
+            inst = producer.get(rv)
+            iv = _FULL64
+            if inst is not None:
+                opb = inst._op_base
+                if opb == "iconst":
+                    c = parse_imm(inst.operands)
+                    if c is not None:
+                        c = _to_signed64(c)
+                        iv = (c, c)
+                elif opb == "band":
+                    eq = inst.operands.find(",")
+                    if eq != -1:
+                        mask = const_token(inst.operands[eq + 1 :])
+                        if mask is not None:
+                            ms = _to_signed64(mask)
+                            if 0 <= ms <= _MAX64:
+                                iv = (0, ms)
+                elif opb == "ushr":
+                    eq = inst.operands.find(",")
+                    if eq != -1:
+                        sh = const_token(inst.operands[eq + 1 :])
+                        if sh is not None and 1 <= sh <= 63:
+                            iv = (0, (1 << (64 - sh)) - 1)
+                elif opb in ("iadd", "isub", "imul"):
+                    eq = inst.operands.find(",")
+                    if eq != -1:
+                        a = inst.operands[:eq].strip()
+                        b = inst.operands[eq + 1 :].strip()
+                        ia = interval_of(a, block_idx, local, deps, depth + 1)
+                        ib = interval_of(b, block_idx, local, deps, depth + 1)
+                        if opb == "iadd":
+                            iv = _iv_add(ia, ib)
+                        elif opb == "isub":
+                            iv = _iv_sub(ia, ib)
+                        else:
+                            iv = _iv_mul(ia, ib)
+                elif opb == "uextend":
+                    if inst.opcode in ("uextend.i64", "uextend"):
+                        iv = (0, 0xFFFFFFFF)
+                elif opb == "select":
+                    parts = _split_top_level(inst.operands)
+                    if len(parts) == 3:
+                        ia = interval_of(parts[1].strip(), block_idx, local, deps, depth + 1)
+                        ib = interval_of(parts[2].strip(), block_idx, local, deps, depth + 1)
+                        iv = _iv_hull(ia, ib)
+            else:
+                c = parse_imm(v)
+                if c is not None:
+                    c = _to_signed64(c)
+                    iv = (c, c)
+            iv = apply_constraints(rv, block_idx, iv)
+            local[rv] = iv
+            return iv
+
+        param_iv: Dict[str, Tuple[int, int]] = {pv: _FULL64 for pv in relevant_params}
+        if relevant_params:
+            entry_idx = idx.get(cfg["entry"], 0)
+            rev_deps: Dict[str, List[str]] = {}
+            rev_seen: Dict[str, Set[str]] = {}
+
+            def eval_param(
+                pv: str, deps: Optional[Set[str]] = None
+            ) -> Tuple[int, int]:
+                pblock, pidx = param_info[pv]
+                pbi = idx.get(pblock)
+                if pbi is None or not reachable[pbi] or pbi == entry_idx:
+                    return _FULL64
+                hull: Optional[Tuple[int, int]] = None
+                for edge in preds_edges_idx[pbi]:
+                    pi = edge.src_idx
+                    if not reachable[pi]:
+                        continue
+                    if pidx < len(edge.args):
+                        arg = edge.args[pidx]
+                        arg_leaf = resolve(arg.strip())
+                        if arg_leaf == pv:
+                            continue
+                        local_p: Dict[str, Tuple[int, int]] = {}
+                        iv = interval_of(arg, pi, local_p, deps)
+                        ec = edge_cons.get(pi)
+                        if ec is not None:
+                            var_leaf, true_iv, false_iv = ec
+                            arm = (
+                                true_iv
+                                if edge.kind == "true"
+                                else (false_iv if edge.kind == "false" else None)
+                            )
+                            if arg_leaf == var_leaf and arm is not None:
+                                iv = _iv_meet(iv, arm)
+                    else:
+                        iv = _FULL64
+                    hull = iv if hull is None else _iv_hull(hull, iv)
+                if hull is None:
+                    return _FULL64
+                return hull
+
+            work: List[str] = list(relevant_params)
+            in_work: Set[str] = set(work)
+            wi = 0
+            updates = 0
+            max_updates = max(2000, 8 * len(relevant_params))
+            while wi < len(work) and updates < max_updates:
+                pv = work[wi]
+                wi += 1
+                in_work.discard(pv)
+                deps_p: Set[str] = set()
+                new = eval_param(pv, deps_p)
+                for d in deps_p:
+                    if d != pv:
+                        rs = rev_seen.setdefault(d, set())
+                        if pv not in rs:
+                            rs.add(pv)
+                            rev_deps.setdefault(d, []).append(pv)
+                if new != param_iv[pv]:
+                    param_iv[pv] = new
+                    updates += 1
+                    for dep in rev_deps.get(pv, ()):
+                        if dep not in in_work:
+                            in_work.add(dep)
+                            work.append(dep)
+                if wi > 64 and wi * 2 > len(work):
+                    del work[:wi]
+                    wi = 0
+        self._param_iv = param_iv
+        self._interval_of = interval_of
+
+    def interval_of(
+        self, v: str, block_idx: int, local: Dict[str, Tuple[int, int]]
+    ) -> Tuple[int, int]:
+        return self._interval_of(v, block_idx, local)
+
+
+def _rewrite_pow2_div_rem(
+    fn: ClifFunction,
+    facts: ValueFacts,
+    cfg: Optional[Dict[str, Any]],
+    applied: List[Dict[str, Any]],
+) -> bool:
+    """Pass J: srem/sdiv by 2^k -> band/ushr when lo >= 0 is statically proven."""
+    if cfg is None:
+        cfg = _build_cfg(fn)
+    resolve = facts.resolve
+    producer = facts.producer
+
+    def const_token(tok: str) -> Optional[int]:
+        tok = tok.strip()
+        c = facts.get_const(tok)
+        if c is not None:
+            return c
+        rv = resolve(tok)
+        c = facts.const.get(rv)
+        if c is not None:
+            return c
+        p = producer.get(rv)
+        if p is not None and p._op_base == "iconst":
+            c = _parse_int_imm(p.operands)
+            if c is not None:
+                facts.const[rv] = c
+                return c
+        return _parse_int_imm(tok)
+
+    candidates: List[Tuple[str, ClifInst, str, int, int]] = []
+    seeds: List[str] = []
+    for blk in fn.blocks:
+        for inst in blk.code_insts:
+            if inst.opcode not in ("srem", "srem.i64", "sdiv", "sdiv.i64"):
+                continue
+            if len(inst.results) != 1:
+                continue
+            parts = _split_top_level(inst.operands)
+            if len(parts) != 2:
+                continue
+            a_tok = parts[0].strip()
+            c_val_raw = const_token(parts[1].strip())
+            if c_val_raw is None:
+                continue
+            C = _to_signed64(c_val_raw)
+            if C <= 0 or not _const_power_of_two(C):
+                continue
+            k = C.bit_length() - 1
+            if not (1 <= k <= 62):
+                continue
+            candidates.append((blk.label, inst, a_tok, C, k))
+            seeds.append(a_tok)
+    if not candidates:
+        return False
+
+    prov = _IntervalProver(fn, facts, cfg, seeds)
+    fresh = _FreshIds(max(facts.max_v, _max_value_id(fn)))
+    by_block: Dict[str, List[Tuple[ClifInst, str, int, int]]] = {}
+    for blk_label, inst, a_tok, C, k in candidates:
+        by_block.setdefault(blk_label, []).append((inst, a_tok, C, k))
+
+    changed = False
+    for blk in fn.blocks:
+        entries = by_block.get(blk.label)
+        if not entries:
+            continue
+        bi = cfg["idx"].get(blk.label)
+        if bi is None or not cfg["reachable"][bi]:
+            continue
+        entry_map = {id(inst): (inst, a_tok, C, k) for inst, a_tok, C, k in entries}
+        local: Dict[str, Tuple[int, int]] = {}
+        new_insts: List[ClifInst] = []
+        block_changed = False
+        for inst in blk.insts:
+            ent = entry_map.get(id(inst))
+            if ent is None:
+                new_insts.append(inst)
+                continue
+            inst, a_tok, C, k = ent
+            iv = prov.interval_of(a_tok, bi, local)
+            if iv[0] < 0:
+                new_insts.append(inst)
+                continue
+            res = inst.results[0]
+            opb = inst.op_base
+            if opb == "srem":
+                maskv = fresh.new()
+                mask_inst = ClifInst.parse(f"{maskv} = iconst.i64 {C - 1}")
+                new_inst = ClifInst.parse(f"{res} = band.i64 {a_tok}, {maskv}")
+                repl = f"band.i64 {a_tok}, {C - 1}"
+            else:
+                shiftv = fresh.new()
+                mask_inst = ClifInst.parse(f"{shiftv} = iconst.i64 {k}")
+                new_inst = ClifInst.parse(f"{res} = ushr.i64 {a_tok}, {shiftv}")
+                repl = f"ushr.i64 {a_tok}, {k}"
+            new_insts.append(mask_inst)
+            new_insts.append(new_inst)
+            block_changed = True
+            changed = True
+            applied.append(
+                {
+                    "kind": "pow2_div_rem",
+                    "rule": "nonnegative_pow2_division_strength_reduction",
+                    "block": blk.label,
+                    "op": inst.opcode,
+                    "result": res,
+                    "divisor": C,
+                    "shift": k,
+                    "operand": a_tok,
+                    "operand_range": [iv[0], iv[1]],
+                    "replacement": repl,
+                    "pow2_div_rem": 1,
+                    "pow2_div_rem_rewrites": 1,
+                    "div_rem_strength_reduced": 1,
+                    "branches_removed": 0,
+                    "description": (
+                        f"proved {a_tok} in [{iv[0]},{iv[1]}] (>=0); replaced "
+                        f"{inst.opcode} {res}, {C} with {repl}"
+                    ),
+                }
+            )
+        if block_changed:
+            blk.insts = new_insts
+            blk.invalidate()
+    if changed:
+        fn._block_map = {b.label: b for b in fn.blocks}
+    return changed
+
+
+# ---------------------------------------------------------------------------
+# Pass K1: Cross-block dominated load forwarding
+# ---------------------------------------------------------------------------
+
+def _is_memory_barrier(inst: ClifInst) -> bool:
+    op = inst.op_base
+    return (
+        op.startswith("store")
+        or op.startswith("call")
+        or op.startswith("return_call")
+        or op.startswith("atomic")
+        or op in ("fence", "stack_store")
+    )
+
+
+def _rewrite_cross_block_loads(
+    fn: ClifFunction,
+    applied: List[Dict[str, Any]],
+    facts: Optional[ValueFacts] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> bool:
+    if facts is None:
+        facts = ValueFacts(fn)
+    if cfg is None:
+        cfg = _build_cfg(fn)
+    bmap = fn.block_map
+    labels = cfg["labels"]
+    idx = cfg["idx"]
+    idom = cfg["idom_idx"]
+    tin = cfg["tin"]
+    tout = cfg["tout"]
+    preds_edges_idx = cfg["preds_edges_idx"]
+    reachable = cfg["reachable"]
+
+    def dom_i(a: int, b: int) -> bool:
+        return (
+            a >= 0
+            and b >= 0
+            and tin[a] != -1
+            and tin[b] != -1
+            and tin[a] <= tin[b]
+            and tout[b] <= tout[a]
+        )
+
+    barrier_any: Dict[str, bool] = {}
+    avail_exit: Dict[str, Dict[Tuple[Any, ...], str]] = {}
+    block_loads: Dict[str, List[Tuple[int, Tuple[Any, ...], str]]] = {}
+    for blk in fn.blocks:
+        avail: Dict[Tuple[Any, ...], str] = {}
+        any_b = False
+        loads_here: List[Tuple[int, Tuple[Any, ...], str]] = []
+        for ii, inst in enumerate(blk.insts):
+            if inst.is_alias or not inst.opcode:
+                continue
+            if _is_memory_barrier(inst):
+                avail.clear()
+                any_b = True
+                continue
+            if len(inst.results) != 1:
+                continue
+            lkey = _parse_load_info(inst, facts)
+            if lkey is None:
+                continue
+            key = lkey[0]
+            rv = inst.results[0]
+            loads_here.append((ii, key, rv))
+            avail[key] = rv
+        barrier_any[blk.label] = any_b
+        avail_exit[blk.label] = avail
+        block_loads[blk.label] = loads_here
+
+    region_cache: Dict[Tuple[int, str], bool] = {}
+
+    def region_clear(a_idx: int, b_label: str, b_idx: int) -> bool:
+        key = (a_idx, b_label)
+        cached = region_cache.get(key)
+        if cached is not None:
+            return cached
+        # Backward BFS from all predecessors of B until A is reached.
+        stack = [pe.src_idx for pe in preds_edges_idx[b_idx]]
+        visited: Set[int] = set()
+        ok = True
+        while stack:
+            x = stack.pop()
+            if x == a_idx:
+                continue
+            if x in visited:
+                continue
+            visited.add(x)
+            xlab = labels[x]
+            if barrier_any.get(xlab, True):
+                ok = False
+                break
+            if not dom_i(a_idx, x):
+                ok = False
+                break
+            for pe in preds_edges_idx[x]:
+                q = pe.src_idx
+                if q != a_idx and q not in visited:
+                    stack.append(q)
+        region_cache[key] = ok
+        return ok
+
+    mapping: Dict[str, str] = {}
+    remove_ids: Set[int] = set()
+    changes: List[Tuple[str, str, str, str, Tuple[Any, ...]]] = []
+    for b_label in labels:
+        b_idx = idx.get(b_label)
+        if b_idx is None or not reachable[b_idx]:
+            continue
+        loads_here = block_loads.get(b_label, [])
+        if not loads_here:
+            continue
+        blk = bmap.get(b_label)
+        if blk is None:
+            continue
+        # Find first barrier index in B; target loads before it are candidates.
+        first_barrier = len(blk.insts) + 1
+        for ii, inst in enumerate(blk.insts):
+            if not inst.is_alias and inst.opcode and _is_memory_barrier(inst):
+                first_barrier = ii
+                break
+        for load_idx, key, rv in loads_here:
+            if load_idx > first_barrier:
+                continue
+            if rv in remove_ids:
+                continue
+            anc = idom[b_idx]
+            if anc == b_idx:
+                continue
+            canonical: Optional[str] = None
+            from_label = ""
+            steps = 0
+            while anc != -1 and anc != b_idx and steps < 256:
+                steps += 1
+                a_label = labels[anc]
+                if a_label != b_label:
+                    cand = avail_exit.get(a_label, {}).get(key)
+                    if cand is not None and cand != rv:
+                        if region_clear(anc, b_label, b_idx):
+                            canonical = cand
+                            from_label = a_label
+                            break
+                parent = idom[anc]
+                if parent == anc:
+                    break
+                anc = parent
+            if canonical is None:
+                continue
+            mapping[rv] = canonical
+            remove_ids.add(id(bmap[b_label].insts[load_idx]))
+            changes.append(
+                (from_label, b_label, canonical, rv, key)
+            )
+    if not changes:
+        return False
+    # Resolve canonical chains defensively.
+    for k in list(mapping):
+        cur = mapping[k]
+        seen = 0
+        while cur in mapping and seen < 64:
+            cur = mapping[cur]
+            seen += 1
+        mapping[k] = cur
+    # Global value replacement + removal of duplicate loads.
+    keys = list(mapping.keys())
+    key_pat = re.compile(r"\b(?:" + "|".join(re.escape(k) for k in keys) + r")\b")
+    key_search = key_pat.search
+    removed_inst_ids = {
+        id(inst) for blk in fn.blocks for inst in blk.insts if id(inst) in remove_ids
+    }
+    for b in fn.blocks:
+        new_insts: Optional[List[ClifInst]] = None
+        for ii, inst in enumerate(b.insts):
+            drop = id(inst) in removed_inst_ids
+            repl: Optional[ClifInst] = None
+            if not drop:
+                if inst.is_alias:
+                    if inst.alias_target in mapping:
+                        nr = _replace_values_in_code(inst.raw, mapping)
+                        if nr != inst.raw:
+                            repl = ClifInst.parse(nr)
+                elif inst.opcode:
+                    opnds = inst.operands
+                    if opnds and "v" in opnds and key_search(opnds):
+                        nr = _replace_values_in_code(inst.raw, mapping)
+                        if nr != inst.raw:
+                            repl = ClifInst.parse(nr)
+            if drop or repl is not None:
+                if new_insts is None:
+                    new_insts = b.insts[:ii]
+                if repl is not None:
+                    new_insts.append(repl)
+            elif new_insts is not None:
+                new_insts.append(inst)
+        if new_insts is not None:
+            b.insts = new_insts
+            b.invalidate()
+    for from_label, to_label, canonical, rv, key in changes:
+        applied.append(
+            {
+                "kind": "cross_block_load_cse",
+                "rule": "dominated_cross_block_load_cse",
+                "block": to_label,
+                "from_block": from_label,
+                "to_block": to_label,
+                "canonical": canonical,
+                "duplicate": rv,
+                "address": f"{key[2]}+{key[3]}",
+                "loads_removed": 1,
+                "cross_block_loads": 1,
+                "description": (
+                    f"forwarded dominated load {rv} in {to_label} from "
+                    f"{canonical} in {from_label} at {key[2]}+{key[3]}"
+                ),
+            }
+        )
+    fn._block_map = {b.label: b for b in fn.blocks}
+    return True
+
+
+# ---------------------------------------------------------------------------
+# Pass K2: Loop-invariant pure code motion (LICM)
+# ---------------------------------------------------------------------------
+
+_LICM_DISALLOWED_OPS = {
+    "get_stack_pointer",
+    "get_frame_pointer",
+    "get_pinned_reg",
+    "stack_addr",
+    "stack_load",
+    "stack_store",
+    "load",
+    "store",
+    "call",
+    "symbol",
+}
+
+
+def _rewrite_loop_licm(
+    fn: ClifFunction,
+    applied: List[Dict[str, Any]],
+    facts: Optional[ValueFacts] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> bool:
+    if facts is None:
+        facts = ValueFacts(fn)
+    if cfg is None:
+        cfg = _build_cfg(fn)
+    bmap = fn.block_map
+    idx = cfg["idx"]
+    tin = cfg["tin"]
+    labels = cfg["labels"]
+
+    loops: List[Tuple[int, str, Set[str], str]] = []
+    for blk in fn.blocks:
+        h = blk.label
+        bedges = _cfg_backedges_into(cfg, h)
+        if not bedges:
+            continue
+        nodes = _loop_nodes_for_header(cfg, h)
+        if not nodes:
+            continue
+        hi = idx.get(h)
+        if hi is None:
+            continue
+        entry_srcs: Set[str] = set()
+        for e in cfg["preds_edges_idx"][hi]:
+            src_lab = labels[e.src_idx]
+            if src_lab not in nodes and cfg["reachable"][e.src_idx]:
+                entry_srcs.add(src_lab)
+        if len(entry_srcs) != 1:
+            continue
+        pre = next(iter(entry_srcs))
+        if pre == h or pre not in bmap:
+            continue
+        loops.append((len(nodes), h, nodes, pre))
+    if not loops:
+        return False
+    # Inner loops first so hoisted code can cascade into outer preheaders.
+    loops.sort(key=lambda x: x[0])
+
+    changed = False
+    is_pure = _is_pure_instance
+    for _sz, h, nodes, pre in loops:
+        if pre not in bmap or h not in bmap:
+            continue
+        moved: List[Tuple[str, ClifInst]] = []
+        moved_ids: Set[int] = set()
+        pre_blk = bmap[pre]
+        for _round in range(32):
+            round_moved = False
+            ordered = sorted(
+                (lab for lab in nodes if lab in bmap),
+                key=lambda lab: tin[idx[lab]] if idx.get(lab) is not None and tin[idx[lab]] != -1 else (1 << 30),
+            )
+            for lab in ordered:
+                blk = bmap.get(lab)
+                if blk is None:
+                    continue
+                term = blk.terminator
+                for inst in blk.code_insts:
+                    if inst is term or id(inst) in moved_ids:
+                        continue
+                    if inst.is_alias or not inst.results or not inst.opcode:
+                        continue
+                    opb = inst.op_base
+                    if opb in _LICM_DISALLOWED_OPS:
+                        continue
+                    if opb not in ("iconst", "symbol_value") and not is_pure(inst):
+                        continue
+                    ok = True
+                    for u in inst.uses_values():
+                        ru = facts.resolve(u)
+                        dblock = facts.def_block.get(ru)
+                        if dblock is None:
+                            dblock = facts.def_block.get(u)
+                        if dblock is None or dblock in nodes:
+                            ok = False
+                            break
+                    if not ok:
+                        continue
+                    moved.append((lab, inst))
+                    moved_ids.add(id(inst))
+                    for r in inst.results:
+                        facts.def_block[r] = pre
+                    round_moved = True
+                    changed = True
+            if not round_moved:
+                break
+        if not moved:
+            continue
+        for lab in {src for src, _ in moved}:
+            blk = bmap.get(lab)
+            if blk is None:
+                continue
+            blk.insts = [i for i in blk.insts if id(i) not in moved_ids]
+            blk.invalidate()
+        term = pre_blk.terminator
+        insert_idx = len(pre_blk.insts)
+        if term is not None:
+            for j in range(len(pre_blk.insts) - 1, -1, -1):
+                if pre_blk.insts[j] is term:
+                    insert_idx = j
+                    break
+        pre_blk.insts[insert_idx:insert_idx] = [inst for _, inst in moved]
+        pre_blk.invalidate()
+        ops = [inst.op_base for _, inst in moved]
+        applied.append(
+            {
+                "kind": "loop_licm",
+                "rule": "loop_invariant_pure_hoisting",
+                "header": h,
+                "hoisted_to": pre,
+                "instructions_hoisted": len(moved),
+                "licm_hoists": len(moved),
+                "ops": ops,
+                "branches_removed": 0,
+                "description": (
+                    f"hoisted {len(moved)} loop-invariant pure instruction(s) "
+                    f"from loop {h} into preheader {pre}"
+                ),
+            }
+        )
+    if changed:
+        fn._block_map = {b.label: b for b in fn.blocks}
+    return changed
+
+
+# ---------------------------------------------------------------------------
+# Pass I (v3): Multi-param / multi-block loop-header tag versioning
+# ---------------------------------------------------------------------------
+
+def _try_version_loop_tag(
+    fn: ClifFunction,
+    facts: ValueFacts,
+    cfg: Dict[str, Any],
+    checks_by_block: Dict[str, CheckInfo],
+    header_label: str,
+    bedges: List[ClifEdge],
+    applied: List[Dict[str, Any]],
+) -> bool:
+    bmap = fn.block_map
+    hblk = bmap.get(header_label)
+    if hblk is None or not hblk.params:
+        return False
+    loop_nodes = _loop_nodes_for_header(cfg, header_label)
+    if len(loop_nodes) <= 1 or len(loop_nodes) > 25:
+        return False
+    loop_inst_count = sum(
+        len(bmap[lab].code_insts) for lab in loop_nodes if lab in bmap
+    )
+    if loop_inst_count > 250:
+        return False
+    hi = cfg["idx"][header_label]
+    labels = cfg["labels"]
+    idx = cfg["idx"]
+    tin = cfg["tin"]
+    pre_edges = [
+        e
+        for e in cfg["preds_edges_idx"][hi]
+        if labels[e.src_idx] not in loop_nodes and cfg["reachable"][e.src_idx]
+    ]
+    if not pre_edges:
+        return False
+    nparams = len(hblk.params)
+    for e in pre_edges:
+        if len(e.args) != nparams:
+            return False
+    if header_label == cfg["entry"]:
+        return False
+
+    block_maps: Dict[str, Dict[str, int]] = {}
+    cur_map: Dict[str, int] = {pv: i for i, (pv, _ty) in enumerate(hblk.params)}
+    block_maps[header_label] = dict(cur_map)
+    chain_records: List[Dict[str, Any]] = []
+    chain_order: List[str] = [header_label]
+    cur = header_label
+    seen_chain: Set[str] = {header_label}
+    guard_source_blocks: List[str] = [header_label]
+
+    while True:
+        cblock = bmap.get(cur)
+        if cblock is None:
+            break
+        ch = checks_by_block.get(cur)
+        check_ok = False
+        if ch is not None and ch.is_tag and ch.cc == "eq":
+            false_blk = bmap.get(ch.false_label)
+            false_is_cold = (false_blk is not None and false_blk.cold) or (
+                ch.false_label not in loop_nodes
+            )
+            if false_is_cold:
+                hidx = _find_header_param_index(ch.base, cur_map, facts)
+                if hidx is not None and 0 <= hidx < nparams:
+                    check_ok = True
+        if check_ok:
+            assert ch is not None
+            term = cblock.terminator
+            if term is None or term._op_base != "brif":
+                return False
+            cur_map = dict(cur_map)
+            block_maps[cur] = dict(cur_map)
+            chain_records.append(
+                {
+                    "block": cur,
+                    "ch": ch,
+                    "hidx": _find_header_param_index(ch.base, cur_map, facts),
+                    "K": ch.const,
+                }
+            )
+            if cur not in guard_source_blocks:
+                guard_source_blocks.append(cur)
+            fast_label, fast_args = _parse_block_spec(ch.true_spec)
+            # Continue chain only through a unique-predecessor dominated tag-check.
+            if (
+                fast_label in loop_nodes
+                and fast_label in checks_by_block
+                and checks_by_block[fast_label].is_tag
+                and checks_by_block[fast_label].cc == "eq"
+                and fast_label not in seen_chain
+                and fast_label != header_label
+            ):
+                ti = cfg["idx"].get(fast_label)
+                preds = (
+                    [
+                        pe
+                        for pe in cfg["preds_edges_idx"][ti]
+                        if cfg["reachable"][pe.src_idx]
+                    ]
+                    if ti is not None
+                    else []
+                )
+                if len(preds) == 1 and labels[preds[0].src_idx] == cur:
+                    fb = bmap.get(fast_label)
+                    if fb is not None and len(fb.params) == len(fast_args):
+                        next_map = dict(cur_map)
+                        for (pv, _ty), arg in zip(fb.params, fast_args):
+                            h_arg = _find_header_param_index(arg, cur_map, facts)
+                            if h_arg is not None:
+                                next_map[pv] = h_arg
+                        seen_chain.add(fast_label)
+                        cur = fast_label
+                        cur_map = next_map
+                        chain_order.append(cur)
+                        continue
+            break
+        else:
+            # Allow a tag-check-free header that unconditionally jumps into the
+            # first dominated tag-check block of the chain.
+            if cur == header_label and not chain_records:
+                term = cblock.terminator
+                if term is not None and term._op_base == "jump":
+                    nxt, nargs = _parse_block_spec(term.operands)
+                    if (
+                        nxt in loop_nodes
+                        and nxt != header_label
+                        and nxt in checks_by_block
+                        and checks_by_block[nxt].is_tag
+                        and checks_by_block[nxt].cc == "eq"
+                    ):
+                        ni = cfg["idx"].get(nxt)
+                        preds = (
+                            [
+                                pe
+                                for pe in cfg["preds_edges_idx"][ni]
+                                if cfg["reachable"][pe.src_idx]
+                            ]
+                            if ni is not None
+                            else []
+                        )
+                        nb = bmap.get(nxt)
+                        if (
+                            len(preds) == 1
+                            and labels[preds[0].src_idx] == cur
+                            and nb is not None
+                            and len(nb.params) == len(nargs)
+                        ):
+                            next_map = dict(cur_map)
+                            for (pv, _ty), arg in zip(nb.params, nargs):
+                                h_arg = _find_header_param_index(arg, cur_map, facts)
+                                if h_arg is not None:
+                                    next_map[pv] = h_arg
+                            block_maps[nxt] = dict(next_map)
+                            cur = nxt
+                            cur_map = next_map
+                            guard_source_blocks.append(nxt)
+                            continue
+            break
+
+    if not chain_records:
+        return False
+
+    # Every backedge into the header must preserve every checked tag invariant.
+    for crec in chain_records:
+        pi = crec["hidx"]
+        K = crec["K"]
+        if pi is None or not (0 <= pi < nparams):
+            return False
+        pv = hblk.params[pi][0]
+        rpv = facts.resolve(pv)
+        for be in bedges:
+            if pi >= len(be.args):
+                return False
+            arg = be.args[pi].strip()
+            rarg = facts.resolve(arg)
+            preserved = rarg == rpv or arg == pv
+            if not preserved:
+                tag = _prove_known_tag_value(facts, cfg, arg)
+                if tag is None or (tag & 0xFFFFFFFF) != (K & 0xFFFFFFFF):
+                    return False
+
+    # Backward-close check-chain instruction dependencies across chain source blocks.
+    def_map: Dict[str, ClifInst] = {}
+    inst_order: Dict[int, int] = {}
+    ordered_chain_insts: List[ClifInst] = []
+    order_counter = 0
+    for lab in guard_source_blocks:
+        lb = bmap.get(lab)
+        if lb is None:
+            continue
+        for inst in lb.insts:
+            if not inst.opcode:
+                continue
+            for r in inst.results:
+                def_map[r] = inst
+            inst_order[id(inst)] = order_counter
+            order_counter += 1
+    global_chain_ids: Set[int] = set()
+    for crec in chain_records:
+        ch = crec["ch"]
+        ids_here: Set[int] = set()
+        work = [ch.cond]
+        while work:
+            tok = work.pop()
+            cands = [tok, facts.resolve(tok)]
+            for cv in cands:
+                inst = def_map.get(cv)
+                if inst is None or id(inst) in ids_here:
+                    continue
+                if not _is_pure_instance(inst):
+                    return False
+                ids_here.add(id(inst))
+                global_chain_ids.add(id(inst))
+                for u in inst.uses_values():
+                    work.append(u)
+    chain_inst_by_id: Dict[int, ClifInst] = {}
+    for lab in guard_source_blocks:
+        lb = bmap.get(lab)
+        if lb is None:
+            continue
+        for inst in lb.insts:
+            if id(inst) in global_chain_ids:
+                ordered_chain_insts.append(inst)
+                chain_inst_by_id[id(inst)] = inst
+    # Determine chain instructions safely droppable from the fast clone. Uses
+    # in the check-branch condition (or dead false arm) vanish with the check;
+    # uses in the true-arm block args or non-chain instructions do not.
+    check_terms: Dict[int, Tuple[int, str, str]] = {}
+    for crec in chain_records:
+        cb = bmap.get(crec["block"])
+        term = cb.terminator if cb is not None else None
+        if term is not None:
+            parts = _split_top_level(term.operands)
+            if len(parts) >= 3:
+                check_terms[id(term)] = (id(cb), parts[1].strip(), parts[2].strip())
+    droppable_ids: Set[int] = set(global_chain_ids)
+    changed_drop = True
+    while changed_drop:
+        changed_drop = False
+        for oid in list(droppable_ids):
+            inst = chain_inst_by_id.get(oid)
+            if inst is None:
+                droppable_ids.discard(oid)
+                changed_drop = True
+                continue
+            keep = False
+            for r in inst.results:
+                for _ulab, _uii, uinst in facts.uses.get(r, []):
+                    uid = id(uinst)
+                    if uid in check_terms:
+                        _cbid, tspec, _fspec = check_terms[uid]
+                        if _VALUE_RE.search(tspec) and any(
+                            re.search(rf"\b{re.escape(r)}\b", tspec)
+                            for _ in (0,)
+                        ):
+                            keep = True
+                            break
+                        continue
+                    if uid in global_chain_ids:
+                        if uid not in droppable_ids:
+                            keep = True
+                            break
+                        continue
+                    keep = True
+                    break
+                if keep:
+                    break
+            if keep:
+                droppable_ids.discard(oid)
+                changed_drop = True
+
+    # Loop-defined values & fast-reachable exit taint closure. Every outside
+    # block reachable after the fast exits that directly touches a loop value
+    # (or is a predecessor of such a block) must be cloned with the fast loop.
+    loop_def_vals: Set[str] = set()
+    for lab in loop_nodes:
+        lb = bmap.get(lab)
+        if lb is None:
+            continue
+        for pv, _ty in lb.params:
+            loop_def_vals.add(pv)
+        for inst in lb.insts:
+            for r in inst.results:
+                loop_def_vals.add(r)
+    check_block_set = {crec["block"] for crec in chain_records}
+    out_stack: List[str] = []
+    for lab in loop_nodes:
+        lb = bmap.get(lab)
+        if lb is None:
+            continue
+        edges = _term_edges(lb)
+        if lab in check_block_set:
+            # Fast path follows only the matching true arm of each check.
+            if edges:
+                edges = [edges[0]]
+        for e in edges:
+            if e.dst in bmap and e.dst not in loop_nodes:
+                out_stack.append(e.dst)
+    fast_out: Set[str] = set()
+    while out_stack:
+        x = out_stack.pop()
+        if x in fast_out or x in loop_nodes or x not in bmap:
+            continue
+        fast_out.add(x)
+        for e in _term_edges(bmap[x]):
+            if e.dst in loop_nodes:
+                # Fast exit re-entering the loop would need SSA fixups.
+                return False
+            if e.dst not in fast_out and e.dst not in loop_nodes:
+                out_stack.append(e.dst)
+    tainted_set: Set[str] = set()
+    tainted_list: List[str] = []
+    for x in fast_out:
+        xb = bmap.get(x)
+        if xb is None:
+            continue
+        used = False
+        for inst in xb.insts:
+            if not inst.is_alias and not inst.opcode:
+                continue
+            for v in inst.uses_values():
+                if v in loop_def_vals:
+                    used = True
+                    break
+            if used:
+                break
+        if used:
+            tainted_set.add(x)
+            tainted_list.append(x)
+    qi = 0
+    while qi < len(tainted_list):
+        xlab = tainted_list[qi]
+        qi += 1
+        xb = bmap.get(xlab)
+        if xb is None:
+            continue
+        # Backward closure: outside predecessors reachable on the fast path.
+        xi = idx.get(xlab)
+        if xi is not None:
+            for pe in cfg["preds_edges_idx"][xi]:
+                plab = labels[pe.src_idx]
+                if plab in fast_out and plab not in tainted_set:
+                    tainted_set.add(plab)
+                    tainted_list.append(plab)
+        # Forward value closure through values defined in the tainted block.
+        xvals = [pv for pv, _ty in xb.params] + [
+            r for inst in xb.insts for r in inst.results
+        ]
+        for v in xvals:
+            for ulab, _uii, _uinst in facts.uses.get(v, []):
+                if ulab in fast_out and ulab not in tainted_set:
+                    tainted_set.add(ulab)
+                    tainted_list.append(ulab)
+        if len(tainted_set) > 25:
+            return False
+    clone_region = [lab for lab in loop_nodes if lab in bmap] + [
+        lab for lab in tainted_list if lab not in loop_nodes
+    ]
+    if len(clone_region) > 25:
+        return False
+    if (
+        sum(len(bmap[lab].code_insts) for lab in clone_region if lab in bmap)
+        > 250
+    ):
+        return False
+
+    fresh = _FreshIds(max(facts.max_v, _max_value_id(fn)))
+    gparams = [fresh.new() for _ in range(nparams)]
+    guard_val_map: Dict[str, str] = {
+        pv: gparams[i] for i, (pv, _ty) in enumerate(hblk.params)
+    }
+    guard_insts: List[ClifInst] = []
+    # Clone chain instruction dependencies into the pre-header guard.
+    for lab in guard_source_blocks:
+        lb = bmap.get(lab)
+        if lb is None:
+            continue
+        bmap_here = block_maps.get(lab)
+        if bmap_here:
+            for pv, _ty in lb.params:
+                if pv in bmap_here:
+                    guard_val_map[pv] = gparams[bmap_here[pv]]
+        for inst in lb.insts:
+            if id(inst) not in global_chain_ids:
+                continue
+            # Verify all operands are mapped or externally dominating.
+            for u in inst.uses_values():
+                if u in guard_val_map:
+                    continue
+                ru = facts.resolve(u)
+                if ru in guard_val_map:
+                    guard_val_map[u] = guard_val_map[ru]
+                    continue
+                db = facts.def_block.get(ru) or facts.def_block.get(u)
+                if db is None or db in loop_nodes:
+                    return False
+                for pe in pre_edges:
+                    if not _cfg_dominates(cfg, db, labels[pe.src_idx]):
+                        return False
+                guard_val_map[u] = u
+            local_map = dict(guard_val_map)
+            new_results = []
+            for r in inst.results:
+                nr = fresh.new()
+                new_results.append(nr)
+                local_map[r] = nr
+            new_inst = _replace_inst_tokens(inst, local_map)
+            guard_insts.append(new_inst)
+            for r, nr in zip(inst.results, new_results):
+                guard_val_map[r] = nr
+    cond_tokens: List[str] = []
+    for crec in chain_records:
+        cond = crec["ch"].cond
+        mapped = guard_val_map.get(cond)
+        if mapped is None:
+            mapped = guard_val_map.get(facts.resolve(cond))
+        if mapped is None:
+            return False
+        cond_tokens.append(mapped)
+
+    fblocks = _FreshBlockIds(fn)
+    guard_labels = [fblocks.new() for _ in chain_records]
+    clone_label_map: Dict[str, str] = {}
+    for lab in clone_region:
+        if lab in bmap:
+            clone_label_map[lab] = fblocks.new()
+    fast_H = clone_label_map[header_label]
+    fast_val_map: Dict[str, str] = {}
+    for lab in clone_region:
+        lb = bmap.get(lab)
+        if lb is None:
+            continue
+        for pv, _ty in lb.params:
+            fast_val_map[pv] = fresh.new()
+        for inst in lb.insts:
+            for r in inst.results:
+                fast_val_map[r] = fresh.new()
+
+    gparams_spec = ", ".join(gparams)
+    fast_arg_spec = f"{fast_H}({gparams_spec})" if gparams else fast_H
+    fallback_spec = f"{header_label}({gparams_spec})" if gparams else header_label
+
+    # Build chained guard blocks (all pure tag checks hoisted before fast loop).
+    guard_blocks: List[ClifBlock] = []
+    for k, glabel in enumerate(guard_labels):
+        true_spec = (
+            f"{guard_labels[k + 1]}" if k + 1 < len(guard_labels) else fast_arg_spec
+        )
+        br = ClifInst.parse(f"brif {cond_tokens[k]}, {true_spec}, {fallback_spec}")
+        if k == 0:
+            if gparams:
+                hdr = f"{glabel}(" + ", ".join(
+                    f"{gparams[i]}: {hblk.params[i][1]}" for i in range(nparams)
+                ) + "):"
+            else:
+                hdr = f"{glabel}:"
+            ginsts = list(guard_insts) + [br]
+            gparams_list = [(gparams[i], hblk.params[i][1]) for i in range(nparams)]
+        else:
+            hdr = f"{glabel}:"
+            ginsts = [br]
+            gparams_list = []
+        guard_blocks.append(
+            ClifBlock(
+                label=glabel,
+                params=gparams_list,
+                cold=False,
+                header_raw=hdr,
+                insts=ginsts,
+            )
+        )
+
+    # Build fast cloned loop (+ tainted fast exit blocks) in dominator order so
+    # every cloned value definition precedes its textual uses.
+    crec_by_block = {crec["block"]: crec for crec in chain_records}
+    clone_blocks: List[ClifBlock] = []
+    order_pos = {b.label: i for i, b in enumerate(fn.blocks)}
+    ordered_clone_region = sorted(
+        clone_region,
+        key=lambda lab: (
+            tin[idx[lab]]
+            if idx.get(lab) is not None and tin[idx[lab]] != -1
+            else (1 << 30) + order_pos.get(lab, 1 << 20)
+        ),
+    )
+    for old_lab in ordered_clone_region:
+        ob = bmap.get(old_lab)
+        if ob is None:
+            continue
+        new_lab = clone_label_map[old_lab]
+        new_params = [(fast_val_map[pv], ty) for pv, ty in ob.params]
+        if new_params:
+            hdr = f"{new_lab}(" + ", ".join(
+                f"{pv}: {ty}" for pv, ty in new_params
+            ) + "):"
+        else:
+            hdr = f"{new_lab}:"
+        term = ob.terminator
+        new_insts: List[ClifInst] = []
+        for inst in ob.insts:
+            if inst is term:
+                continue
+            if not inst.opcode:
+                continue
+            if id(inst) in droppable_ids:
+                continue
+            new_insts.append(_replace_inst_tokens(inst, fast_val_map, clone_label_map))
+        if term is not None:
+            crec = crec_by_block.get(old_lab)
+            if crec is not None:
+                ch = crec["ch"]
+                tlab, targs = _parse_block_spec(ch.true_spec)
+                mapped_lab = clone_label_map.get(tlab, tlab)
+                mapped_args = [_replace_value_tokens_str(a, fast_val_map) for a in targs]
+                if mapped_args:
+                    new_insts.append(
+                        ClifInst.parse(f"jump {mapped_lab}(" + ", ".join(mapped_args) + ")")
+                    )
+                else:
+                    new_insts.append(ClifInst.parse(f"jump {mapped_lab}"))
+            else:
+                new_insts.append(
+                    _replace_inst_tokens(term, fast_val_map, clone_label_map)
+                )
+        clone_blocks.append(
+            ClifBlock(
+                label=new_lab,
+                params=new_params,
+                cold=False,
+                header_raw=hdr,
+                insts=new_insts,
+            )
+        )
+
+    # Retarget non-backedge (pre-header) edges into H to the new guard block.
+    pre_src_labels = {labels[e.src_idx] for e in pre_edges}
+    for src_lab in pre_src_labels:
+        sb = bmap.get(src_lab)
+        if sb is None:
+            continue
+        term = sb.terminator
+        if term is None or term._op_base not in ("jump", "brif"):
+            return False
+        for idx_i in range(len(sb.insts) - 1, -1, -1):
+            if sb.insts[idx_i] is term:
+                sb.insts[idx_i] = _replace_inst_tokens(
+                    term, None, {header_label: guard_labels[0]}
+                )
+                sb.invalidate()
+                break
+
+    # Insert guards in textual position before the original header so values
+    # they define dominate (and textually precede) the original fallback loop.
+    h_pos = next(
+        (i for i, b in enumerate(fn.blocks) if b.label == header_label),
+        len(fn.blocks),
+    )
+    fn.blocks[h_pos:h_pos] = guard_blocks
+    fn.blocks.extend(clone_blocks)
+    fn._block_map = {b.label: b for b in fn.blocks}
+    applied.append(
+        {
+            "kind": "loop_tag_versioning",
+            "rule": "multi_param_loop_header_tag_versioning",
+            "block": header_label,
+            "header": header_label,
+            "fast_header": fast_H,
+            "guard_blocks": guard_labels,
+            "checks": [
+                {
+                    "block": crec["block"],
+                    "check": crec["ch"].key_str(),
+                    "param_index": crec["hidx"],
+                    "tag": crec["K"],
+                }
+                for crec in chain_records
+            ],
+            "tag_checks_hoisted": len(chain_records),
+            "branches_removed": 0,
+            "loop_blocks": len(loop_nodes),
+            "cloned_blocks": len(clone_region),
+            "cloned_exit_blocks": sorted(tainted_set),
+            "loop_versions": 1,
+            "description": (
+                f"versioned loop header {header_label} for "
+                f"{len(chain_records)} invariant tag check(s); guard "
+                f"{guard_labels[0]} -> fast loop {fast_H} (fallback "
+                f"{header_label})"
+            ),
+        }
+    )
+    return True
+
+
+def _rewrite_loop_tag_versioning(
+    fn: ClifFunction,
+    applied: List[Dict[str, Any]],
+    facts: Optional[ValueFacts] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+    checks: Optional[List[CheckInfo]] = None,
+) -> bool:
+    if facts is None:
+        facts = ValueFacts(fn)
+    if cfg is None:
+        cfg = _build_cfg(fn)
+    if checks is None:
+        checks = _extract_checks(fn, facts)
+    if not checks:
+        return False
+    checks_by_block = {c.block: c for c in checks}
+    for blk in list(fn.blocks):
+        h = blk.label
+        if h in fn._versioned_headers:
+            continue
+        bedges = _cfg_backedges_into(cfg, h)
+        if not bedges:
+            continue
+        if _try_version_loop_tag(
+            fn, facts, cfg, checks_by_block, h, bedges, applied
+        ):
+            fn._versioned_headers.add(h)
+            return True
+    return False
+
+
 def _call_verify_clif_equiv(
     orig_clif: str,
     new_clif: str,
@@ -4686,8 +6375,52 @@ def _propose_clif_rewrites_impl(
     enable_tag_propagation: bool = True,
     enable_overflow_elim: bool = True,
     enable_dead_prune: bool = True,
+    enable_pow2: bool = True,
+    enable_licm: bool = True,
+    pass_config: Optional[Dict[str, bool]] = None,
     max_passes: int = 4,
 ) -> Dict[str, Any]:
+    if pass_config:
+        pc = pass_config
+        if "select" in pc:
+            enable_select = bool(pc["select"])
+        if "tag_prop" in pc:
+            enable_tag_propagation = bool(pc["tag_prop"])
+            enable_dominated = bool(pc["tag_prop"])
+        if "dominated" in pc:
+            enable_dominated = bool(pc["dominated"])
+        if "loop_hoist" in pc:
+            enable_loop_hoist = bool(pc["loop_hoist"])
+        if "pow2" in pc:
+            enable_pow2 = bool(pc["pow2"])
+        if "load_cse" in pc:
+            enable_load_cse = bool(pc["load_cse"])
+        if "licm" in pc:
+            enable_licm = bool(pc["licm"])
+        if "ovf_elim" in pc:
+            enable_overflow_elim = bool(pc["ovf_elim"])
+        if "dead_prune" in pc:
+            enable_dead_prune = bool(pc["dead_prune"])
+        # Accept enable_* aliases defensively.
+        if "enable_select" in pc:
+            enable_select = bool(pc["enable_select"])
+        if "enable_tag_propagation" in pc:
+            enable_tag_propagation = bool(pc["enable_tag_propagation"])
+            enable_dominated = bool(pc["enable_tag_propagation"])
+        if "enable_dominated" in pc:
+            enable_dominated = bool(pc["enable_dominated"])
+        if "enable_loop_hoist" in pc:
+            enable_loop_hoist = bool(pc["enable_loop_hoist"])
+        if "enable_pow2" in pc:
+            enable_pow2 = bool(pc["enable_pow2"])
+        if "enable_load_cse" in pc:
+            enable_load_cse = bool(pc["enable_load_cse"])
+        if "enable_licm" in pc:
+            enable_licm = bool(pc["enable_licm"])
+        if "enable_overflow_elim" in pc:
+            enable_overflow_elim = bool(pc["enable_overflow_elim"])
+        if "enable_dead_prune" in pc:
+            enable_dead_prune = bool(pc["enable_dead_prune"])
     parse_fn = parse_clif_function
     if isinstance(fn_rec, ClifFunction):
         orig_text = fn_rec.to_clif_ir()
@@ -4790,28 +6523,63 @@ def _propose_clif_rewrites_impl(
             # conservative over-approximation for further folding/range analysis.
             checks = None
 
-    # (c) Loop-invariant tag-check hoisting (Pass C). May apply to multiple
-    # independent loop headers; iterate with a bounded pass count.
+    if dominated_changed or changed_any:
+        # Ensure loop versioning / LICM / range passes see exact CFG state after
+        # branch folding and block-removing select rewrites.
+        if enable_loop_hoist or enable_licm or enable_pow2 or enable_overflow_elim:
+            invalidate_facts()
+
+    # (c/I) Loop-header tag versioning: legacy simple hoist + generalized v3
+    # multi-param / multi-block loop tag versioning. May apply to multiple
+    # independent loops; iterate with a bounded pass count.
     if enable_loop_hoist and max_passes > 0:
-        for _ in range(max_passes * 2):
-            if not _rewrite_loop_tag_hoist(
-                fn, applied, ensure_facts(), cfg, ensure_checks()
+        for _ in range(max(8, max_passes * 4)):
+            f_cur = ensure_facts()
+            cfg_cur = cfg if cfg is not None else ensure_cfg()
+            checks_cur = ensure_checks()
+            did = False
+            if _rewrite_loop_tag_hoist(fn, applied, f_cur, cfg_cur, checks_cur):
+                did = True
+            elif _rewrite_loop_tag_versioning(
+                fn, applied, f_cur, cfg_cur, checks_cur
             ):
+                did = True
+            if not did:
                 break
             changed_any = True
             dce_clean = False
             invalidate_facts()
 
-    # (d) Intra-block duplicate load CSE (Pass D).
+    # (K2) Loop-invariant pure code motion (LICM).
+    if enable_licm and max_passes > 0:
+        if _rewrite_loop_licm(fn, applied, ensure_facts(), ensure_cfg()):
+            changed_any = True
+            dce_clean = False
+            invalidate_facts()
+
+    # (d/K1) Intra-block + dominated cross-block duplicate load CSE.
     if enable_load_cse and max_passes > 0:
         if _rewrite_duplicate_loads(fn, applied, ensure_facts()):
             changed_any = True
             dce_clean = False
-            # Facts remain valid enough for interval/constant queries in Pass F.
+            invalidate_facts()
+        if _rewrite_cross_block_loads(
+            fn, applied, ensure_facts(), ensure_cfg()
+        ):
+            changed_any = True
+            dce_clean = False
+            invalidate_facts()
+
+    # (J) Non-negative power-of-two srem/sdiv strength reduction.
+    if enable_pow2 and max_passes > 0:
+        if _rewrite_pow2_div_rem(fn, ensure_facts(), ensure_cfg(), applied):
+            changed_any = True
+            dce_clean = False
+            invalidate_facts()
 
     # (f) Range-proven overflow-check elimination (Pass F).
     if enable_overflow_elim and max_passes > 0:
-        if _rewrite_overflow_checks(fn, ensure_facts(), cfg, applied):
+        if _rewrite_overflow_checks(fn, ensure_facts(), ensure_cfg(), applied):
             changed_any = True
             dce_clean = False
 
@@ -4822,6 +6590,7 @@ def _propose_clif_rewrites_impl(
             dce_clean = False
             invalidate_facts()
         if not dce_clean:
+            ensure_facts()
             if dominated_changed:
                 # Preserve v1 dominated-check rewrite list contract (dead chain
                 # cleanup stays implicit; dead cold blocks are still reported).
@@ -4867,9 +6636,16 @@ def propose_clif_rewrites(
     enable_tag_propagation: bool = True,
     enable_overflow_elim: bool = True,
     enable_dead_prune: bool = True,
+    enable_pow2: bool = True,
+    enable_licm: bool = True,
+    pass_config: Optional[Dict[str, bool]] = None,
     max_passes: int = 4,
 ) -> Dict[str, Any]:
     """Propose structured CLIF rewrites for one function record.
+
+    `pass_config` (optional) gates individual pass families for neural CLIF-JEPA
+    selection: keys `select`, `tag_prop`, `loop_hoist`, `pow2`, `load_cse`,
+    `licm`, `ovf_elim`, `dead_prune` (all default True).
 
     Returns the exact `--clif-rewrites` JSONL schema:
       {"fn_id", "name", "clif_hash", "clif_ir", "rewrites_applied",
@@ -4890,6 +6666,9 @@ def propose_clif_rewrites(
             enable_tag_propagation=enable_tag_propagation,
             enable_overflow_elim=enable_overflow_elim,
             enable_dead_prune=enable_dead_prune,
+            enable_pow2=enable_pow2,
+            enable_licm=enable_licm,
+            pass_config=pass_config,
             max_passes=max_passes,
         )
     finally:
@@ -4899,48 +6678,142 @@ def propose_clif_rewrites(
 
 _PAR_RECS: Optional[Sequence[Any]] = None
 _PAR_KW: Dict[str, Any] = {}
+_PAR_CFGS: Optional[List[Optional[Dict[str, bool]]]] = None
 
 
 def _parallel_rewrite_index(i: int) -> Dict[str, Any]:
     assert _PAR_RECS is not None
+    if _PAR_CFGS is not None:
+        kwargs = dict(_PAR_KW)
+        base = kwargs.pop("pass_config", None)
+        cfg_i = _PAR_CFGS[i]
+        if base or cfg_i:
+            merged = dict(base or {})
+            if cfg_i:
+                merged.update(cfg_i)
+            kwargs["pass_config"] = merged
+        return propose_clif_rewrites(_PAR_RECS[i], **kwargs)
     return propose_clif_rewrites(_PAR_RECS[i], **_PAR_KW)
+
+
+def _resolve_per_fn_configs(
+    records: Sequence[Any], per_fn_config: Any
+) -> List[Optional[Dict[str, bool]]]:
+    n = len(records)
+    cfgs: List[Optional[Dict[str, bool]]] = [None] * n
+    if per_fn_config is None:
+        return cfgs
+    if callable(per_fn_config):
+        for i, rec in enumerate(records):
+            try:
+                c = per_fn_config(rec)
+            except TypeError:
+                try:
+                    c = per_fn_config(rec, i)
+                except TypeError:
+                    c = per_fn_config(i)
+            cfgs[i] = dict(c) if c is not None else None
+        return cfgs
+    if isinstance(per_fn_config, dict):
+        keys = set(per_fn_config.keys())
+        # A mapping whose keys are pass names is a global pass_config.
+        if keys <= set(PASS_CONFIG_KEYS) | set(PASS_CONFIG_TO_ENABLE.values()) | {"dominated"}:
+            g = dict(per_fn_config)
+            for i in range(n):
+                cfgs[i] = g
+            return cfgs
+        # Otherwise treat as lookup keyed by index / fn_id / name / hash.
+        for i, rec in enumerate(records):
+            if isinstance(rec, dict):
+                lookup_keys: List[Any] = [
+                    i,
+                    str(i),
+                    rec.get("fn_id"),
+                    rec.get("name"),
+                    rec.get("clif_hash"),
+                ]
+            else:
+                lookup_keys = [
+                    i,
+                    str(i),
+                    getattr(rec, "fn_id", None),
+                    getattr(rec, "name", None),
+                ]
+            c = None
+            for lk in lookup_keys:
+                if lk is not None and lk in per_fn_config:
+                    c = per_fn_config[lk]
+                    break
+            cfgs[i] = dict(c) if isinstance(c, dict) else None
+        return cfgs
+    if isinstance(per_fn_config, (list, tuple)):
+        if len(per_fn_config) != n:
+            raise ValueError(
+                f"per_fn_config sequence length {len(per_fn_config)} != {n}"
+            )
+        for i, c in enumerate(per_fn_config):
+            cfgs[i] = dict(c) if isinstance(c, dict) else None
+        return cfgs
+    raise TypeError(f"Unsupported per_fn_config type: {type(per_fn_config)!r}")
 
 
 def rewrite_clif_records(
     records: Sequence[Any],
     *,
     workers: Optional[int] = None,
+    per_fn_config: Any = None,
     **kwargs: Any,
 ) -> List[Dict[str, Any]]:
     """Rewrite a batch of records, optionally across forked worker processes.
 
+    `per_fn_config` supports per-function pass-mask gating via:
+      * callable(rec[, idx]) -> pass_config dict,
+      * sequence of pass_config dicts aligned with `records`,
+      * mapping lookup by index / fn_id / name / clif_hash, or
+      * a global pass_config dict whose keys are PASS_CONFIG_KEYS.
     Order is preserved. Falls back to sequential rewriting on unsupported
     platforms or when the batch is tiny.
     """
     n = len(records)
+    cfgs = _resolve_per_fn_configs(records, per_fn_config) if per_fn_config is not None else None
     if workers is None:
         workers = min(12, os.cpu_count() or 1)
+
+    def _call_one(i: int) -> Dict[str, Any]:
+        kw = dict(kwargs)
+        base = kw.pop("pass_config", None)
+        cfg_i = cfgs[i] if cfgs is not None else None
+        if base or cfg_i:
+            merged = dict(base or {})
+            if cfg_i:
+                merged.update(cfg_i)
+            kw["pass_config"] = merged
+        return propose_clif_rewrites(records[i], **kw)
+
     if n < 32 or workers <= 1:
-        return [propose_clif_rewrites(r, **kwargs) for r in records]
+        return [_call_one(i) for i in range(n)]
     try:
         import multiprocessing as mp
 
         if "fork" not in mp.get_all_start_methods():
             raise RuntimeError("fork unavailable")
-        global _PAR_RECS, _PAR_KW
+        global _PAR_RECS, _PAR_KW, _PAR_CFGS
         _PAR_RECS = records
         _PAR_KW = dict(kwargs)
+        _PAR_CFGS = cfgs
         ctx = mp.get_context("fork")
         chunksize = max(1, n // (workers * 8))
         with ctx.Pool(processes=workers) as pool:
             out = list(pool.imap(_parallel_rewrite_index, range(n), chunksize=chunksize))
         _PAR_RECS = None
         _PAR_KW = {}
+        _PAR_CFGS = None
         return out
     except Exception:
         _PAR_RECS = None
         _PAR_KW = {}
-        return [propose_clif_rewrites(r, **kwargs) for r in records]
+        _PAR_CFGS = None
+        return [_call_one(i) for i in range(n)]
 
 
 # ---------------------------------------------------------------------------
