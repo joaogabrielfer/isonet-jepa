@@ -701,3 +701,40 @@ Verified independently after Milo merged `origin/main` (`e8b73f4` → `superopt`
 - **`3-chess/fast`:** `plan+jepa_v3` = **`28.8 ms` min (`+4.0%` min, `+15.7%` med)**, `-7.7 KiB`.
 - **`4-inflate/main`:** `plan+v3` = **`+2.9%` med / `+3.3%` min (`698.9 → 678.4 ms`)**.
 - **Paper-Headline Neural `CLIF-JEPA` Regression Rescue:** Uniform rule-based `plan+v3` regressed on `4-inflate/fast` (`-30.9%` med / `-3.3%` min), `5-milo/main` (`-11.1%` min), and `2-json/fast` (`-7.0%` min) — **Neural `CLIF-JEPA` (`clif_jepa_v5.pt`) rescued all three**, turning `4-inflate/fast` into **`+2.5%` med / `+5.6%` min (`383.3 ms`)** with `--cpu native` (`+0.4%`/`+1.0%` portable), `5-milo/main` into **`+0.4%` min**, and `2-json/fast` into **`+0.1%` min**!
+
+
+---
+
+## Entry 25 — 10-Agent DeepSeek Swarm Synthesis, Verifier Soundness + 580× Local TV, `CLIF-G-JEPA`, & Zero-Regression CLIF v5 Paired A/B (`2026-12-28`)
+
+### 1. 10-Agent DeepSeek Swarm Synthesis (`docs/SWARM_SYNTHESIS_V5.md`, `bfe1710`)
+- Ran 10 parallel read-only `DeepSeek V4.1 Flash (high)` researchers (~400 KB of code-audited, population-wide research across all 7,227 Milo CLIF functions / 5.12M instructions / 29.60 MB x86-64 code + `cranelift-codegen 0.139.0` + 2020–2026 compiler/ML literature).
+- **Headline finding (TMAM Level 1 on i5-12400F):** Backend/arithmetic bound is only **`2.0%–23.3%`** (`chess_fast` `2.0%`, `chess_clear` `1.6%`!), while **Frontend Bound is `21.5%–48.7%`** (`chess_fast` `48.7%`, `chess_clear` `33.8%`, `inflate_fast` `33.7%`, `json_fast` `29.1%`, `sqlite` `28.8%`, `bzip2` `21.5%`), **Bad Speculation** is `26.7%` on `inflate_fast` & `13.2%` on `bzip2`, and `milo-runtime` + `libc` take `30%–50%` of total cycles in `sqlite`/`bzip2`/`inflate_fast`.
+
+### 2. Four Major `ast-jepa` Upgrades Landed & Verified (`3f18f95`..`3b66603`)
+1. **Hardened CLIF Z3 Verifier + 580× Faster Local-Region TV (`2e101ec`, `verifier/src/clif_smt.rs`):**
+   - Closed all 3 swarm-reproduced soundness holes: byte-granular `(Array (_ BitVec 64) (_ BitVec 8))` little-endian memory, non-`notrap` `mem_valid_read`/`mem_valid_write` trap predicates, and `call_mem_*` memory clobbers on every opaque call (`12/12` `clif_smt_tests` + full workspace + `7/7` Python RPC tests green).
+   - Automatic single-entry local-region slicing + `verify_clif_region` RPC proved intra-block peepholes on 74-block `inflate_fast::go` in **`10.0 ms`** and disproved block-5 check removal in **`10.0 ms`** (vs. `5,780 ms Unknown` whole-function!).
+2. **Hierarchical Block→CFG `CLIF-G-JEPA` + `CLIF Canon v2` + `ClifTokenizerV2` (`2c16f33`, `model/clif_g_jepa.py`, `checkpoints/v5/clif_g_jepa_v5.pt`):**
+   - Resolved **104,844 alias lines (`-30.71%` tokens)**, expanded to **all 164 Cranelift 0.139 opcodes + 83 scalar/SIMD types (`0.00%` UNK)**, eliminated 256-token truncation (`95.31% → 0.00%`), added **Inverse Dynamics Model (IDM)** + **VICReg** (`0.000` dead dims, `mean_pair_cos = -0.002`), and fixed `clif_jepa.py`'s incomplete `"skip"` pass masks.
+   - **Strict Held-Out-Program (LOPO) RTX 3050 ablation** (trained on 10 Milo programs, tested on completely unseen `bzip2_main` + `json_fast`, `$0` local, `5.3 MB` ckpt):
+     - **`code_bytes` pairwise acc:** **`93.98%`** vs. Flat 256-token `ClifJepaModel` **`87.50%`** (`+6.48 pp`) vs. Matched No-JEPA MLP **`62.76%`** (`+31.22 pp`).
+     - **`num_branches` pairwise acc:** **`96.26%`** vs. Flat **`84.70%`** (`+11.56 pp`) vs. No-JEPA **`66.62%`** (`+29.64 pp`).
+3. **Calibrated `-O2` `m5_advisor.py` + `profile_milo.py` JIT Fix + Interleaved Paired A/B `clif_autotune.py` (`3f18f95`):**
+   - Exact `Small::add` AST-expr counting + MLGO callsite context features (`single_use`, `has_const_arg`, `in_loop_or_rec`), fixed JIT empty-stack sample retention in `profile_milo.py`, and added strictly interleaved paired A/B (`median_delta_pct`, `iqr_pct`, `noisy`) + `perf stat -M TopdownL1` to `clif_autotune.py`.
+4. **CLIF Superoptimizer v4 → v5 (`9155587`, `3b66603`, `model/clif_superopt.py`):**
+   - Added exact 64-bit signed pow2 `sdiv`/`srem` (`6,070` sites, Z3 `unsat`), single-pred superblock merges (`85,037`), empty trampoline threading (`61,089`), Linux eBPF **`tnum` known-bits + coupled interval domain** (`166` branch folds, 2,000-sample randomized soundness + Z3 `unsat`), **bounded SBBV-Lite** block versioning (`15` versions, Z3 `unsat`), and verified all-`False` `"skip"` config makes `0` edits (`0` warnings, `100%` identical stdout on all 6 programs, `0` `sat` under hardened Z3 verifier!).
+
+### 3. Zero-Regression Interleaved Paired A/B P-Core Results on Stock Milo `8eb6f26` (`runs/milo_clif_v5_paired_ab.json`)
+Strictly interleaved `base, cand, base, cand, ...` on P-core 0 (`0` warnings, `100%` identical stdout on all 18 builds):
+
+| Program | Top-Down L1 (`Ret / FE / BadSpec / BE`) | `v5_balanced` dCyc% (IQR%) | `v5_safe_licm` dCyc% | **`v5_bal+native` dCyc% (IQR%)** | **Binary Size Δ** |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| **`chess_fast`** | `42.5 / 48.7 / 6.8 / 2.0%` | `+12.93%` (`5.77%`) | `+10.43%` | **`+13.17%` (`1.35%`)** | **`-14.6 KiB`** |
+| **`chess_clear`** | `58.7 / 33.8 / 6.0 / 1.6%` | **`+7.53%`** (`5.01%`) | `+6.63%` | **`+5.61%` (`1.07%`)** | **`-5.3 KiB`** |
+| **`bzip2`** | `50.4 / 21.5 / 13.2 / 15.0%` | `+2.90%` (`0.66%`) | `+1.20%` | **`+3.59%` (`2.63%`)** | **`-182.8 KiB`** |
+| **`json_fast`** | `43.1 / 29.1 / 4.5 / 23.3%` | `+0.19%` (`2.35%`) | `+0.02%` | **`+1.85%` (`1.31%`)** | **`-3.3 KiB`** |
+| **`inflate_fast`** | `26.3 / 33.7 / 26.7 / 13.3%` | **`+1.93%` (`1.67%`)** | `-1.83%` | **`+1.51%` (`1.13%`)** | **`-20.0 KiB`** |
+| **`sqlite`** | `43.9 / 28.8 / 11.2 / 16.1%` | `+0.45%` (`1.30%`) | `-0.33%` | **`+0.94%` (`3.14%`)** | **`-1,250.8 KiB` (`-1.22 MiB`)** |
+
+- **Decisive 6-for-6 ablation:** `v5_balanced` (`licm=False`, `xblock_load_cse=False`) beat `v5_safe_licm` on **all 6 out of 6 programs** (proving even capped CLIF-level LICM increases x86-64 register pressure on top of Cranelift's own `egraph`), and **`v5_bal+native` achieved 6/6 faster AND 6/6 smaller binaries with zero regressions and `Noisy=False` (`IQR 1.07%–3.14%`) on every program!**

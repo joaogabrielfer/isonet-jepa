@@ -326,6 +326,12 @@
           "size_bytes": 20844035,
           "sha256": "40801e60f9ba1df5726bd4d77abbc85ba8386c76f855c2ffe944c0a2ae1fc19f",
           "note": "First Neural Cranelift CLIF-JEPA backbone (ElasticLoopedV5Backbone d=256 + ClifCostHead + Residual ClifRewriteJepaHead + ClifBenefitHead per-fn selector) trained locally ($0, 600 steps) on 6,041 real compiled Milo 3c83887 CLIF functions (0.00% tokenizer UNK, strict leak-free clif_hash split, n_val=1,199): unseen code_bytes pairwise acc 93.00% (vs No-JEPA 69.91%, +23.09 pp), num_branches pairwise acc 92.83% (vs 72.02%, +20.81 pp), high-impact selector AUROC 0.9215 / acc 82.49% (vs 0.7096 / 74.06%)"
+        },
+        "clif_g_jepa_v5": {
+          "local_path": "checkpoints/v5/clif_g_jepa_v5.pt",
+          "size_bytes": 5497517,
+          "sha256": "48b8cf918b856fbe7af6dc2fdffd3676137764546c95d67a1209401dcfba0912",
+          "note": "Hierarchical Block->CFG Graph JEPA (CLIF-G-JEPA + CLIF Canon v2 alias-free + 164-opcode/83-type ClifTokenizerV2 + IDM + VICReg, d=160, 0.00% truncation vs 95.31% flat truncation, 30.71% alias token savings, 0.00% UNK) trained locally ($0, RTX 3050, 350 steps) on strict LOPO held-out-program split (train 10 Milo progs, held-out unseen bzip2_main+json_fast): code_bytes pairwise acc 93.98% (vs flat 87.50% / No-JEPA 62.76%), num_branches pairwise acc 96.26% (vs flat 84.70% / No-JEPA 66.62%), high_impact F1 0.971, IDM bit acc 80.89%, dead_dims 0.000, mean_pair_cos -0.002"
         }
       },
       "benchmarks": {
