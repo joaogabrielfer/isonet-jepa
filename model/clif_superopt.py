@@ -11,15 +11,22 @@ This module works directly on REAL Cranelift CLIF emitted by Milo (55dcb72):
     pure instructions / branch-diamond `select` opportunities, and intra-block
     store-to-load / duplicate-load candidates.
   * Structured CLIF rewrite pass prototype implementing:
-      (a) branch-diamond / constant-return-tree -> branchless `select` chains,
-      (b) dominated duplicate tag-check elimination,
-      (c) loop-invariant tag-check hoisting (loop peeling via pre-header guard),
-      (d) intra-block duplicate `load` CSE.
+      (a) branch-diamond / constant-return-tree -> branchless `select` chains
+          with safe gating (<=3 pure instructions per arm, never cold),
+      (b) dominated duplicate tag/value-check elimination (O(N) dominance sweep),
+      (c) loop-invariant tag-check hoisting (pre-header guard + fast header),
+      (d) intra-block duplicate `load` CSE,
+      (e) global block-param KnownTag fact propagation + branch folding,
+      (f) range-proven sadd/ssub/smul overflow-check elimination,
+      (h) dead unreachable block / dead pure instruction pruning.
+  * CFG/dominator engine uses Cooper-Harvey-Kennedy iterative dominators on
+    reverse postorder with Euler interval dominance queries (O(N) per function).
 """
 
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import json
 import os
@@ -28,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -66,6 +74,7 @@ _BLOCK_REF_RE = re.compile(r"^(block\d+)(?:\((.*)\))?$", re.DOTALL)
 _ALIAS_RE = re.compile(r"^(v\d+)\s*->\s*(v\d+)\s*$")
 _VALUE_RE = re.compile(r"\bv\d+\b")
 _BLOCK_TOKEN_RE = re.compile(r"\bblock\d+\b")
+_BLOCK_SPEC_SCAN_RE = re.compile(r"(block\d+)(?:\(([^)]*)\))?")
 
 
 def sha256_clif_hash(clif_ir: str) -> str:
@@ -102,6 +111,13 @@ def _parse_int_imm(tok: str) -> Optional[int]:
             return None
 
 
+_VALUE_FINDALL = _VALUE_RE.findall
+_EMPTY_RESULTS: Tuple[str, ...] = ()
+_MISSING = object()
+_OPERAND_TRANS = str.maketrans({",": " ", "(": " ", ")": " ", "+": " ", "-": " ", "[": " ", "]": " ", "=": " "})
+
+
+
 def _replace_values_in_code(text: str, mapping: Dict[str, str]) -> str:
     """Replace `vN` tokens in the code portion, preserving trailing comment."""
     if not mapping:
@@ -115,53 +131,163 @@ def _replace_values_in_code(text: str, mapping: Dict[str, str]) -> str:
     return code + comment
 
 
-@dataclass
 class ClifInst:
-    raw: str
-    code: str = ""
-    comment: str = ""
-    results: List[str] = field(default_factory=list)
-    opcode: str = ""
-    operands: str = ""
-    alias_target: Optional[str] = None
-    is_alias: bool = False
+    __slots__ = (
+        "raw",
+        "results",
+        "opcode",
+        "operands",
+        "alias_target",
+        "is_alias",
+        "_edges",
+        "_op_base",
+        "_pure",
+        "_uses_cache",
+    )
+
+    def __init__(
+        self,
+        raw: str,
+        code: str = "",
+        comment: str = "",
+        results: Optional[List[str]] = None,
+        opcode: str = "",
+        operands: str = "",
+        alias_target: Optional[str] = None,
+        is_alias: bool = False,
+    ) -> None:
+        self.raw = raw
+        self.results = results if results is not None else []
+        self.opcode = opcode
+        self.operands = operands
+        self.alias_target = alias_target
+        self.is_alias = is_alias
+        self._edges = None
+        dot = opcode.find(".")
+        self._op_base = opcode[:dot] if dot != -1 else opcode
+        self._pure = None
+        self._uses_cache = None
 
     @classmethod
     def parse(cls, raw: str) -> "ClifInst":
         raw = raw.rstrip("\n").strip()
-        if ";" in raw:
-            code_part, comment_part = raw.split(";", 1)
-            code_part = code_part.rstrip()
-            comment = ";" + comment_part
+        if not raw:
+            return cls(raw=raw)
+        return cls._parse_stripped(raw)
+
+    @classmethod
+    def _parse_stripped(cls, raw: str) -> "ClifInst":
+        if ";" not in raw:
+            if raw[:1] == "v":
+                apos = raw.find("->")
+                if apos != -1 and raw[apos - 1 : apos] == " " and raw[apos + 2 : apos + 3] == " ":
+                    left = raw[: apos - 1]
+                    right = raw[apos + 3 :]
+                    if left[:1] == "v" and right[:1] == "v":
+                        o = cls.__new__(cls)
+                        o.raw = raw
+                        o.results = [left]
+                        o.opcode = "alias"
+                        o.operands = ""
+                        o.alias_target = right
+                        o.is_alias = True
+                        o._edges = None
+                        o._op_base = "alias"
+                        o._pure = None
+                        o._uses_cache = None
+                        return o
+                eq = raw.find(" = ")
+                if eq > 0:
+                    lhs = raw[:eq]
+                    if "," not in lhs and lhs[:1] == "v":
+                        rhs = raw[eq + 3 :]
+                        sp = rhs.find(" ")
+                        if sp == -1:
+                            opcode = rhs
+                            operands = ""
+                        else:
+                            opcode = rhs[:sp]
+                            operands = rhs[sp + 1 :]
+                            if operands[:1] == " " or operands[-1:] == " ":
+                                parts = rhs.split(None, 1)
+                                opcode = parts[0]
+                                operands = parts[1].strip() if len(parts) > 1 else ""
+                        o = cls.__new__(cls)
+                        o.raw = raw
+                        o.results = [lhs]
+                        o.opcode = opcode
+                        o.operands = operands
+                        o.alias_target = None
+                        o.is_alias = False
+                        o._edges = None
+                        dot = opcode.find(".")
+                        o._op_base = opcode[:dot] if dot != -1 else opcode
+                        o._pure = None
+                        o._uses_cache = None
+                        return o
+        cpos = raw.find(";")
+        if cpos == 0:
+            return cls(raw=raw, code="", comment=raw, is_alias=False)
+        if cpos != -1:
+            code_part = raw[:cpos].rstrip()
+            comment = raw[cpos:]
         else:
             code_part = raw
             comment = ""
-        if raw.startswith(";"):
-            return cls(raw=raw, code="", comment=raw, is_alias=False)
-        # Value alias line: `v391 -> v7`
-        m = _ALIAS_RE.match(code_part)
-        if m:
-            return cls(
-                raw=raw,
-                code=code_part,
-                comment=comment,
-                results=[m.group(1)],
-                opcode="alias",
-                operands=f"{m.group(1)} -> {m.group(2)}",
-                alias_target=m.group(2),
-                is_alias=True,
-            )
+        # Value alias line: `v391 -> v7` (fast manual check; regex fallback).
+        apos = code_part.find("->")
+        if apos != -1:
+            if apos >= 1 and code_part[apos - 1 : apos] == " " and code_part[apos + 2 : apos + 3] == " ":
+                left = code_part[: apos - 1]
+                right = code_part[apos + 3 :]
+            else:
+                left = code_part[:apos].strip()
+                right = code_part[apos + 2 :].strip()
+            if left[:1] == "v" and right[:1] == "v":
+                return cls(
+                    raw=raw,
+                    code=code_part,
+                    comment=comment,
+                    results=[left],
+                    opcode="alias",
+                    operands="",
+                    alias_target=right,
+                    is_alias=True,
+                )
+            m = _ALIAS_RE.match(code_part)
+            if m:
+                return cls(
+                    raw=raw,
+                    code=code_part,
+                    comment=comment,
+                    results=[m.group(1)],
+                    opcode="alias",
+                    operands="",
+                    alias_target=m.group(2),
+                    is_alias=True,
+                )
         results: List[str] = []
         rhs = code_part
-        m = re.match(r"^((?:v\d+)(?:\s*,\s*v\d+)*)\s*=\s*(.*)$", code_part)
-        if m:
-            results = [x.strip() for x in m.group(1).split(",")]
-            rhs = m.group(2).strip()
+        eq = code_part.find("=")
+        if eq > 0:
+            lhs = code_part[:eq]
+            if "," in lhs:
+                parts_lhs = lhs.split(",")
+                results = [tok.strip() for tok in parts_lhs]
+                if all(tok[:1] == "v" for tok in results):
+                    rhs = code_part[eq + 1 :].strip()
+                else:
+                    results = []
+            else:
+                lhs_s = lhs.strip()
+                if lhs_s[:1] == "v":
+                    results = [lhs_s]
+                    rhs = code_part[eq + 1 :].strip()
         if not rhs:
             return cls(raw=raw, code=code_part, comment=comment, results=results)
         parts = rhs.split(None, 1)
         opcode = parts[0]
-        operands = parts[1].strip() if len(parts) > 1 else ""
+        operands = parts[1] if len(parts) > 1 else ""
         return cls(
             raw=raw,
             code=code_part,
@@ -172,11 +298,39 @@ class ClifInst:
         )
 
     @property
+    def code(self) -> str:
+        raw = self.raw
+        if raw[:1] == ";":
+            return ""
+        c = raw.find(";")
+        return raw if c == -1 else raw[:c].rstrip()
+
+    @property
+    def comment(self) -> str:
+        raw = self.raw
+        if raw[:1] == ";":
+            return raw
+        c = raw.find(";")
+        return raw[c:] if c != -1 else ""
+
+    @property
     def op_base(self) -> str:
-        return self.opcode.split(".", 1)[0] if self.opcode else ""
+        return self._op_base
 
     def uses_values(self) -> List[str]:
-        return _VALUE_RE.findall(self.operands)
+        if self.is_alias:
+            target = self.alias_target
+            cache = getattr(self, "_uses_cache", None)
+            if cache is None:
+                cache = [target] if target else []
+                self._uses_cache = cache
+            return cache
+        cache = getattr(self, "_uses_cache", None)
+        if cache is None:
+            ops = self.operands
+            cache = _VALUE_FINDALL(ops) if "v" in ops else []
+            self._uses_cache = cache
+        return cache
 
     def render(self) -> str:
         return self.raw
@@ -186,30 +340,130 @@ class ClifInst:
         return ClifInst.parse(raw)
 
 
-@dataclass
+class _CodeInst:
+    __slots__ = ("raw", "results", "opcode", "operands", "_op_base", "_edges", "_pure", "_uses_cache")
+    alias_target = None
+    is_alias = False
+
+    def __init__(self, raw: str, results: List[str], opcode: str, operands: str, op_base: str) -> None:
+        self.raw = raw
+        self.results = results
+        self.opcode = opcode
+        self.operands = operands
+        self._op_base = op_base
+
+
+class _AliasInst:
+    __slots__ = ("raw", "results", "alias_target")
+    opcode = "alias"
+    operands = ""
+    is_alias = True
+    _op_base = "alias"
+
+    def __init__(self, raw: str, left: str, right: str) -> None:
+        self.raw = raw
+        self.results = [left]
+        self.alias_target = right
+
+    def uses_values(self) -> List[str]:
+        target = self.alias_target
+        return [target] if target else []
+
+
+class _CommentInst:
+    __slots__ = ("raw",)
+    results: Tuple[str, ...] = ()
+    opcode = ""
+    operands = ""
+    alias_target = None
+    is_alias = False
+    _op_base = ""
+
+    def __init__(self, raw: str) -> None:
+        self.raw = raw
+
+    def uses_values(self) -> List[str]:
+        return []
+
+
+for _cls in (_CodeInst, _AliasInst, _CommentInst):
+    _cls.code = ClifInst.code  # type: ignore[attr-defined]
+    _cls.comment = ClifInst.comment  # type: ignore[attr-defined]
+    _cls.op_base = ClifInst.op_base  # type: ignore[attr-defined]
+    _cls.render = ClifInst.render  # type: ignore[attr-defined]
+    _cls.with_code = ClifInst.with_code  # type: ignore[attr-defined]
+_CodeInst.uses_values = ClifInst.uses_values  # type: ignore[attr-defined]
+
+
+@dataclass(slots=True)
 class ClifEdge:
     src: str
     dst: str
     kind: str  # jump | true | false
     target_spec: str  # raw `blockN(args...)`
-    args: List[str]
     cond: Optional[str] = None
+    src_idx: int = -1
+    _args: Optional[List[str]] = None
+
+    @property
+    def args(self) -> List[str]:
+        a = self._args
+        if a is None:
+            spec = self.target_spec
+            p = spec.find("(")
+            if p == -1:
+                a = []
+            else:
+                end = spec.rfind(")")
+                inner = spec[p + 1 : end] if end != -1 else spec[p + 1 :]
+                a = [x.strip() for x in inner.split(",")] if inner.strip() else []
+            self._args = a
+        return a
 
 
-@dataclass
+@dataclass(slots=True)
 class ClifBlock:
     label: str
     params: List[Tuple[str, str]]
     cold: bool
     header_raw: str
     insts: List[ClifInst] = field(default_factory=list)
+    _code_cache: Optional[List[ClifInst]] = field(default=None, repr=False)
+    _alias_cache: Optional[List[ClifInst]] = field(default=None, repr=False)
+
+    def _ensure_caches(self) -> None:
+        if self._code_cache is None or self._alias_cache is None:
+            code: List[ClifInst] = []
+            aliases: List[ClifInst] = []
+            for i in self.insts:
+                if not i.opcode:
+                    continue
+                if i.is_alias:
+                    aliases.append(i)
+                elif i.opcode:
+                    code.append(i)
+            self._code_cache = code
+            self._alias_cache = aliases
+
+    @property
+    def code_insts(self) -> List[ClifInst]:
+        if self._code_cache is None or self._alias_cache is None:
+            self._ensure_caches()
+        return self._code_cache  # type: ignore[return-value]
+
+    @property
+    def alias_insts(self) -> List[ClifInst]:
+        if self._code_cache is None or self._alias_cache is None:
+            self._ensure_caches()
+        return self._alias_cache  # type: ignore[return-value]
+
+    def invalidate(self) -> None:
+        self._code_cache = None
+        self._alias_cache = None
 
     def render(self) -> List[str]:
         lines = [self.header_raw]
-        for inst in self.insts:
-            if not inst.raw:
-                continue
-            lines.append(f"    {inst.raw}")
+        lines.extend("    " + inst.raw for inst in self.insts if inst.raw)
         return lines
 
     @property
@@ -229,7 +483,7 @@ class ClifBlock:
         return [p[0] for p in self.params]
 
 
-@dataclass
+@dataclass(slots=True)
 class ClifFunction:
     name: str
     fn_id: Any
@@ -251,8 +505,8 @@ class ClifFunction:
 
     def to_clif_ir(self) -> str:
         lines = [self.header_raw.rstrip()]
-        lines.extend(f"    {p.strip()}" for p in self.preamble if p.strip())
         if self.preamble:
+            lines.extend("    " + p.strip() for p in self.preamble if p.strip())
             lines.append("")
         for i, blk in enumerate(self.blocks):
             lines.extend(blk.render())
@@ -263,23 +517,41 @@ class ClifFunction:
 
 
 def _parse_block_header(line: str) -> Optional[Tuple[str, List[Tuple[str, str]], bool, str]]:
-    m = _BLOCK_HDR_RE.match(line.strip())
-    if not m:
+    s = line if line[:1] != " " else line.strip()
+    if s[:5] != "block":
         return None
-    label = m.group(1)
+    colon = s.rfind(":")
+    if colon == -1 or s[colon + 1 :].strip():
+        return None
+    head = s[:colon].rstrip()
+    cold = False
+    if head.endswith(" cold"):
+        cold = True
+        head = head[:-5].rstrip()
+    p = head.find("(")
     params: List[Tuple[str, str]] = []
-    if m.group(2):
-        for part in m.group(2).split(","):
-            part = part.strip()
-            if not part:
-                continue
-            if ":" in part:
-                v, ty = part.split(":", 1)
-                params.append((v.strip(), ty.strip()))
-            else:
-                params.append((part, ""))
-    cold = bool(m.group(3))
-    return label, params, cold, line.strip()
+    if p == -1:
+        label = head
+    else:
+        if head[-1:] != ")":
+            return None
+        label = head[:p]
+        inner = head[p + 1 : -1]
+        if inner:
+            for part in inner.split(","):
+                if part[:1] == " ":
+                    part = part[1:]
+                if ": " in part:
+                    v, ty = part.split(": ", 1)
+                    params.append((v.strip(), ty.strip()))
+                elif ":" in part:
+                    v, ty = part.split(":", 1)
+                    params.append((v.strip(), ty.strip()))
+                else:
+                    params.append((part.strip(), ""))
+    if len(label) <= 5 or not label[5:].isdigit():
+        return None
+    return label, params, cold, s
 
 
 def parse_clif_function(
@@ -288,7 +560,7 @@ def parse_clif_function(
     name: str = "",
     fn_id: Any = None,
 ) -> ClifFunction:
-    lines = clif_ir.replace("\r\n", "\n").split("\n")
+    lines = (clif_ir.replace("\r\n", "\n") if "\r\n" in clif_ir else clif_ir).split("\n")
     # strip leading/trailing blank lines
     while lines and not lines[0].strip():
         lines.pop(0)
@@ -317,20 +589,86 @@ def parse_clif_function(
     preamble: List[str] = []
     blocks: List[ClifBlock] = []
     current: Optional[ClifBlock] = None
+    parse_inst = ClifInst._parse_stripped
+    code_inst = _CodeInst
+    alias_inst = _AliasInst
+    comment_inst = _CommentInst
     for raw_line in inner:
-        line = raw_line.rstrip()
-        if not line.strip():
+        if not raw_line:
             continue
-        bh = _parse_block_header(line)
-        if bh is not None:
-            label, params, cold, hdr_raw = bh
-            current = ClifBlock(label=label, params=params, cold=cold, header_raw=hdr_raw)
-            blocks.append(current)
-            continue
-        if current is None:
-            preamble.append(line.strip())
+        if raw_line[0] == " ":
+            if raw_line.startswith("    ") and raw_line[-1] not in " \t\r":
+                s = raw_line[4:]
+            else:
+                s = raw_line.strip()
+        elif raw_line[-1] in " \t\r":
+            s = raw_line.rstrip()
         else:
-            current.insts.append(ClifInst.parse(line.strip()))
+            s = raw_line
+        if not s:
+            continue
+        c0 = s[0]
+        if c0 == "b" and s.startswith("block"):
+            bh = _parse_block_header(s)
+            if bh is not None:
+                label, params, cold, hdr_raw = bh
+                current = ClifBlock(label=label, params=params, cold=cold, header_raw=hdr_raw)
+                current._code_cache = []
+                current._alias_cache = []
+                blocks.append(current)
+                continue
+        if current is None:
+            preamble.append(s)
+            continue
+        cpos = s.find(";")
+        if cpos == 0:
+            current.insts.append(comment_inst(s))
+            continue
+        body = s if cpos == -1 else s[:cpos].rstrip()
+        if body and body[0] == "v":
+            lhs, sep_eq, rhs = body.partition(" = ")
+            if sep_eq:
+                if "," in lhs:
+                    results = [tok.strip() for tok in lhs.split(",")]
+                else:
+                    results = [lhs]
+                sp = rhs.find(" ")
+                if sp == -1:
+                    opcode = rhs
+                    operands = ""
+                else:
+                    opcode = rhs[:sp]
+                    operands = rhs[sp + 1 :]
+                dot = opcode.find(".")
+                o = code_inst(s, results, opcode, operands, opcode[:dot] if dot != -1 else opcode)
+                current.insts.append(o)
+                current._code_cache.append(o)
+                continue
+            left, sep_arr, right = body.partition(" -> ")
+            if sep_arr:
+                o = alias_inst(s, left, right)
+                current.insts.append(o)
+                current._alias_cache.append(o)
+                continue
+        elif body:
+            sp = body.find(" ")
+            if sp == -1:
+                opcode = body
+                operands = ""
+            else:
+                opcode = body[:sp]
+                operands = body[sp + 1 :]
+            dot = opcode.find(".")
+            o = code_inst(s, _EMPTY_RESULTS, opcode, operands, opcode[:dot] if dot != -1 else opcode)
+            current.insts.append(o)
+            current._code_cache.append(o)
+            continue
+        o = parse_inst(s)
+        current.insts.append(o)
+        if o.is_alias:
+            current._alias_cache.append(o)
+        elif o.opcode:
+            current._code_cache.append(o)
 
     fn = ClifFunction(
         name=name,
@@ -350,168 +688,296 @@ def parse_clif_function(
 
 def _parse_block_spec(spec: str) -> Tuple[str, List[str]]:
     spec = spec.strip()
-    m = _BLOCK_REF_RE.match(spec)
-    if not m:
+    p = spec.find("(")
+    if p == -1:
         return spec, []
-    label = m.group(1)
-    args = [a.strip() for a in _split_top_level(m.group(2))] if m.group(2) else []
-    return label, args
+    label = spec[:p].strip()
+    end = spec.rfind(")")
+    inner = spec[p + 1 : end] if end != -1 else spec[p + 1 :]
+    if not inner.strip():
+        return label, []
+    return label, [a.strip() for a in inner.split(",")]
 
 
-def _term_edges(block: ClifBlock) -> List[ClifEdge]:
-    term = block.terminator
+def _block_label_of_spec(spec: str) -> str:
+    p = spec.find("(")
+    return spec[:p].strip() if p != -1 else spec.strip()
+
+
+def _term_edges(block: ClifBlock, term: Optional[ClifInst] = None) -> List[ClifEdge]:
+    if term is None:
+        insts = block.insts
+        if insts:
+            term = insts[-1]
+            if term.is_alias or not term.opcode:
+                term = block.terminator
+        else:
+            term = None
     if term is None:
         return []
-    op = term.op_base
+    cached = getattr(term, "_edges", None)
+    if cached is not None:
+        return cached
+    op = term._op_base
+    edges: List[ClifEdge]
     if op == "jump":
-        label, args = _parse_block_spec(term.operands)
-        return [
+        ops = term.operands.strip()
+        label = _block_label_of_spec(ops)
+        edges = [
             ClifEdge(
                 src=block.label,
                 dst=label,
                 kind="jump",
-                target_spec=term.operands.strip(),
-                args=args,
+                target_spec=ops,
             )
         ]
-    if op == "brif":
-        parts = _split_top_level(term.operands)
-        if len(parts) < 3:
-            return []
-        cond = parts[0].strip()
-        tspec = parts[1].strip()
-        fspec = parts[2].strip()
-        tl, ta = _parse_block_spec(tspec)
-        fl, fa = _parse_block_spec(fspec)
-        return [
-            ClifEdge(block.label, tl, "true", tspec, ta, cond),
-            ClifEdge(block.label, fl, "false", fspec, fa, cond),
-        ]
-    if op in ("return", "return_call", "return_call_indirect", "trap", "trapz"):
-        return []
-    # br_table / unknown terminator: still try block tokens
-    edges = []
-    for m in _BLOCK_REF_RE.finditer(term.operands):
-        label, args = _parse_block_spec(m.group(0))
-        edges.append(ClifEdge(block.label, label, "jump", m.group(0), args))
+    elif op == "brif":
+        s = term.operands
+        c1 = s.find(",")
+        if c1 == -1:
+            edges = []
+        else:
+            cond = s[:c1].strip()
+            rest = s[c1 + 1 :]
+            depth = 0
+            c2 = -1
+            for i, ch in enumerate(rest):
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                elif ch == "," and depth == 0:
+                    c2 = i
+                    break
+            if c2 == -1:
+                edges = []
+            else:
+                tspec = rest[:c2].strip()
+                fspec = rest[c2 + 1 :].strip()
+                tl = _block_label_of_spec(tspec)
+                fl = _block_label_of_spec(fspec)
+                edges = [
+                    ClifEdge(block.label, tl, "true", tspec, cond),
+                    ClifEdge(block.label, fl, "false", fspec, cond),
+                ]
+    elif op in ("return", "return_call", "return_call_indirect", "trap", "trapz"):
+        edges = []
+    elif op == "br_table":
+        edges = []
+        for m in _BLOCK_SPEC_SCAN_RE.finditer(term.operands):
+            spec = m.group(0)
+            label = m.group(1)
+            inner = m.group(2)
+            args = [a.strip() for a in inner.split(",")] if inner else []
+            edges.append(ClifEdge(block.label, label, "jump", spec, None, -1, args))
+    else:
+        edges = []
+        for m in _BLOCK_REF_RE.finditer(term.operands):
+            spec = m.group(0)
+            label = _block_label_of_spec(spec)
+            edges.append(ClifEdge(block.label, label, "jump", spec))
+    term._edges = edges
     return edges
 
 
 def _build_cfg(fn: ClifFunction) -> Dict[str, Any]:
-    labels = [b.label for b in fn.blocks]
+    """Build CFG + O(N) Cooper-Harvey-Kennedy dominator tree (Euler intervals)."""
+    blocks = fn.blocks
+    n = len(blocks)
+    labels = [b.label for b in blocks]
     idx = {lab: i for i, lab in enumerate(labels)}
     bmap = fn.block_map
-    succ: Dict[str, List[ClifEdge]] = {lab: [] for lab in labels}
-    preds_edge: Dict[str, List[ClifEdge]] = {lab: [] for lab in labels}
-    for blk in fn.blocks:
-        for e in _term_edges(blk):
-            if e.dst in bmap:
-                succ[blk.label].append(e)
-                preds_edge[e.dst].append(e)
-    # Entry block is block0 (Milo CLIF always starts at block0).
-    entry = "block0" if "block0" in bmap else labels[0]
-    # Reachability from entry first (unreachable blocks are excluded from doms).
-    reachable_set: Set[str] = set()
-    st = [entry]
-    while st:
-        cur = st.pop()
-        if cur in reachable_set:
-            continue
-        reachable_set.add(cur)
-        for e in succ[cur]:
-            if e.dst not in reachable_set:
-                st.append(e.dst)
-    reachable = [lab for lab in labels if lab in reachable_set]
-    n = len(labels)
-    all_mask = (1 << n) - 1
-    preds: Dict[str, List[str]] = {lab: [] for lab in labels}
-    for blk in fn.blocks:
-        if blk.label not in reachable_set:
-            continue
-        for e in succ[blk.label]:
-            if e.dst in reachable_set and blk.label not in preds[e.dst]:
-                preds[e.dst].append(blk.label)
-    # Dominators as bit masks (only reachable blocks).
-    dom: Dict[str, int] = {lab: 0 for lab in labels}
-    dom[entry] = 1 << idx[entry]
-    for lab in reachable:
-        if lab != entry:
-            dom[lab] = all_mask
+    if n == 0:
+        return {
+            "labels": [],
+            "idx": {},
+            "bmap": bmap,
+            "entry": "",
+            "idom_idx": [],
+            "tin": [],
+            "tout": [],
+            "reachable": [],
+            "preds_edges_idx": [],
+            "n": 0,
+        }
+    succ_edges: List[List[ClifEdge]] = [[] for _ in range(n)]
+    preds_edges_idx: List[List[ClifEdge]] = [[] for _ in range(n)]
+    idx_get = idx.get
+    get_edges = _term_edges
+    for bi, blk in enumerate(blocks):
+        for e in get_edges(blk):
+            j = idx_get(e.dst)
+            if j is not None:
+                e.src_idx = bi
+                succ_edges[bi].append(e)
+                preds_edges_idx[j].append(e)
+    entry_label = "block0" if "block0" in idx else labels[0]
+    entry = idx[entry_label]
+
+    # Iterative DFS postorder -> reverse postorder (RPO), also reachability.
+    visited = [False] * n
+    post: List[int] = []
+    visited[entry] = True
+    stack: List[int] = [entry]
+    spos: List[int] = [0]
+    while stack:
+        v = stack[-1]
+        succs = succ_edges[v]
+        si = spos[-1]
+        if si < len(succs):
+            spos[-1] = si + 1
+            w = idx_get(succs[si].dst)
+            if w is not None and not visited[w]:
+                visited[w] = True
+                stack.append(w)
+                spos.append(0)
+        else:
+            stack.pop()
+            spos.pop()
+            post.append(v)
+    rpo = post[::-1]
+    rpo_pos = [-1] * n
+    for i, b in enumerate(rpo):
+        rpo_pos[b] = i
+
+    # Cooper-Harvey-Kennedy uses predecessor edges directly (duplicates are
+    # harmless for meet/intersection on RPO).
+    pred_edges = preds_edges_idx
+    # Cooper-Harvey-Kennedy iterative dominator idom on RPO.
+    idom_idx = [-1] * n
+    idom_idx[entry] = entry
     changed = True
     it = 0
-    while changed and it < 500:
+    while changed and it < 1000:
         changed = False
         it += 1
-        for lab in reachable:
-            if lab == entry:
-                continue
-            ps = preds.get(lab) or []
+        for b in rpo[1:]:
+            ps = pred_edges[b]
             if not ps:
                 continue
-            inter = all_mask
-            for p in ps:
-                inter &= dom[p]
-            new_val = inter | (1 << idx[lab])
-            if new_val != dom[lab]:
-                dom[lab] = new_val
+            new = -1
+            for pe in ps:
+                p = pe.src_idx
+                if idom_idx[p] == -1:
+                    continue
+                if new == -1:
+                    new = p
+                else:
+                    f1, f2 = p, new
+                    while f1 != f2:
+                        r1 = rpo_pos[f1]
+                        r2 = rpo_pos[f2]
+                        while r1 > r2:
+                            f1 = idom_idx[f1]
+                            r1 = rpo_pos[f1]
+                        while r2 > r1:
+                            f2 = idom_idx[f2]
+                            r2 = rpo_pos[f2]
+                    new = f1
+            if new != -1 and idom_idx[b] != new:
+                idom_idx[b] = new
                 changed = True
-    idom: Dict[str, Optional[str]] = {lab: None for lab in labels}
-    for lab in reachable:
-        if lab == entry:
-            continue
-        d = dom[lab] & ~(1 << idx[lab])
-        # immediate dominator = unique dominator with max depth (largest dom set)
-        best: Optional[str] = None
-        best_size = -1
-        while d:
-            lsb = d & -d
-            cand_i = lsb.bit_length() - 1
-            d ^= lsb
-            cand = labels[cand_i]
-            if cand not in reachable_set:
-                continue
-            size = dom[cand].bit_count()
-            if size > best_size:
-                best = cand
-                best_size = size
-        idom[lab] = best
 
-    # Backedges: dst dominates src.
-    backedges: Dict[str, List[ClifEdge]] = {lab: [] for lab in labels}
-    for blk in fn.blocks:
-        for e in succ[blk.label]:
-            if (dom[e.src] >> idx[e.dst]) & 1:
-                backedges[e.dst].append(e)
-    # Natural loop bodies per header.
-    loop_nodes: Dict[str, Set[str]] = {}
-    for header, bedges in backedges.items():
-        if not bedges:
-            continue
-        body: Set[str] = {header}
-        for be in bedges:
-            stack = [be.src]
+    # Dominator tree via first_child/next_sib arrays, then Euler tin/tout.
+    first_child = [-1] * n
+    next_sib = [-1] * n
+    for b in reversed(rpo[1:]):
+        p = idom_idx[b]
+        if p != -1:
+            next_sib[b] = first_child[p]
+            first_child[p] = b
+    tin = [-1] * n
+    tout = [-1] * n
+    if visited[entry]:
+        tin[entry] = 0
+        timer = 1
+        estack: List[int] = [entry]
+        ecursor: List[int] = [first_child[entry]]
+        while estack:
+            v = estack[-1]
+            c = ecursor[-1]
+            if c != -1:
+                ecursor[-1] = next_sib[c]
+                tin[c] = timer
+                timer += 1
+                estack.append(c)
+                ecursor.append(first_child[c])
+            else:
+                tout[v] = timer - 1
+                estack.pop()
+                ecursor.pop()
+
+    return {
+        "labels": labels,
+        "idx": idx,
+        "bmap": bmap,
+        "entry": entry_label,
+        "idom_idx": idom_idx,
+        "tin": tin,
+        "tout": tout,
+        "reachable": visited,
+        "preds_edges_idx": preds_edges_idx,
+        "n": n,
+    }
+
+
+def _cfg_dominates(cfg: Dict[str, Any], a_label: str, b_label: str) -> bool:
+    ia = cfg["idx"].get(a_label)
+    ib = cfg["idx"].get(b_label)
+    if ia is None or ib is None:
+        return False
+    tin = cfg["tin"]
+    tout = cfg["tout"]
+    if tin[ia] == -1 or tin[ib] == -1:
+        return False
+    return tin[ia] <= tin[ib] and tout[ib] <= tout[ia]
+
+
+def _cfg_dominates_i(cfg: Dict[str, Any], ia: int, ib: int) -> bool:
+    tin = cfg["tin"]
+    tout = cfg["tout"]
+    if ia < 0 or ib < 0 or tin[ia] == -1 or tin[ib] == -1:
+        return False
+    return tin[ia] <= tin[ib] and tout[ib] <= tout[ia]
+
+
+def _cfg_backedges_into(cfg: Dict[str, Any], header_label: str) -> List[ClifEdge]:
+    hi = cfg["idx"].get(header_label)
+    if hi is None or not cfg["reachable"][hi]:
+        return []
+    out: List[ClifEdge] = []
+    tin = cfg["tin"]
+    tout = cfg["tout"]
+    th = tin[hi]
+    toh = tout[hi]
+    for e in cfg["preds_edges_idx"][hi]:
+        src = e.src_idx
+        if tin[src] != -1 and th <= tin[src] and tout[src] <= toh:
+            out.append(e)
+    return out
+
+
+def _loop_nodes_for_header(cfg: Dict[str, Any], header_label: str) -> Set[str]:
+    labels = cfg["labels"]
+    hi = cfg["idx"].get(header_label)
+    if hi is None or not cfg["reachable"][hi]:
+        return set()
+    preds_edges = cfg["preds_edges_idx"]
+    body: Set[int] = {hi}
+    for e in preds_edges[hi]:
+        p = e.src_idx
+        if _cfg_dominates_i(cfg, hi, p):
+            stack = [p]
             while stack:
                 cur = stack.pop()
                 if cur in body:
                     continue
                 body.add(cur)
-                for p in preds.get(cur, []):
-                    if p not in body:
-                        stack.append(p)
-        loop_nodes[header] = body
-    return {
-        "labels": labels,
-        "idx": idx,
-        "bmap": bmap,
-        "succ": succ,
-        "preds_edge": preds_edge,
-        "preds": preds,
-        "entry": entry,
-        "dom": dom,
-        "idom": idom,
-        "backedges": backedges,
-        "loop_nodes": loop_nodes,
-    }
+                for pe in preds_edges[cur]:
+                    q = pe.src_idx
+                    if q not in body:
+                        stack.append(q)
+    return {labels[i] for i in body}
 
 
 def _resolve_aliases(fn: ClifFunction) -> Dict[str, str]:
@@ -519,17 +985,26 @@ def _resolve_aliases(fn: ClifFunction) -> Dict[str, str]:
     for blk in fn.blocks:
         for inst in blk.insts:
             if inst.is_alias and inst.alias_target:
-                # results[0] -> alias_target
                 alias[inst.results[0]] = inst.alias_target
     resolved: Dict[str, str] = {}
-    for v in list(alias):
+    for v in alias:
+        if v in resolved:
+            continue
         cur = v
-        seen = set()
-        while cur in alias and cur not in seen:
-            seen.add(cur)
+        path: List[str] = []
+        seen: Optional[Set[str]] = None
+        while cur in alias and cur not in resolved:
+            if len(path) > 512:
+                if seen is None:
+                    seen = set(path)
+                if cur in seen:
+                    break
+                seen.add(cur)
+            path.append(cur)
             cur = alias[cur]
-        resolved[v] = cur
-    # identity for non-aliases handled by helper
+        target = resolved.get(cur, cur)
+        for p in path:
+            resolved[p] = target
     return resolved
 
 
@@ -538,63 +1013,131 @@ class ValueFacts:
 
     def __init__(self, fn: ClifFunction):
         self.fn = fn
-        self.aliases = _resolve_aliases(fn)
-        self.producer: Dict[str, Tuple[str, int, ClifInst]] = {}
+        self.aliases: Dict[str, str] = {}
+        self._alias_resolved: Dict[str, str] = {}
+        self.producer: Dict[str, ClifInst] = {}
         self.def_block: Dict[str, str] = {}
         self.const: Dict[str, int] = {}
-        self.uses: Dict[str, List[Tuple[str, int, ClifInst]]] = {}
-        self.max_v = 0
-
+        self._uses: Optional[Dict[str, List[Tuple[str, int, ClifInst]]]] = None
+        self._max_v: Optional[int] = None
+        self.overflow_insts: List[Tuple[str, ClifInst]] = []
+        self.brif_insts: List[Tuple[str, ClifInst]] = []
+        self.mem_insts: List[Tuple[str, ClifInst]] = []
+        self.param_info: Dict[str, Tuple[str, int]] = {}
+        self.param_types: Dict[str, str] = {}
+        producer = self.producer
+        const = self.const
+        def_block = self.def_block
+        alias = self.aliases
+        parse_imm = _parse_int_imm
         for b in fn.blocks:
-            for v, _ in b.params:
-                n = int(v[1:]) if v.startswith("v") and v[1:].isdigit() else 0
-                self.max_v = max(self.max_v, n)
-                self.def_block[v] = b.label
-            for inst in b.insts:
-                if not inst.code:
-                    continue
-                if inst.is_alias:
-                    for v in inst.uses_values():
-                        n = int(v[1:]) if v[1:].isdigit() else 0
-                        self.max_v = max(self.max_v, n)
-                    continue
+            blabel = b.label
+            for pi, (v, ty) in enumerate(b.params):
+                def_block[v] = blabel
+                self.param_info[v] = (blabel, pi)
+                self.param_types[v] = ty
+            for inst in b.alias_insts:
+                rs = inst.results
+                if rs:
+                    if inst.alias_target:
+                        alias[rs[0]] = inst.alias_target
+            for inst in b.code_insts:
                 for r in inst.results:
-                    n = int(r[1:]) if r[1:].isdigit() else 0
-                    self.max_v = max(self.max_v, n)
-                    self.def_block[r] = b.label
-                for v in inst.uses_values():
-                    n = int(v[1:]) if v[1:].isdigit() else 0
-                    self.max_v = max(self.max_v, n)
-        # populate producer / const / uses using raw names (uses also resolve aliases at query time)
-        for bi, b in enumerate(fn.blocks):
-            for ii, inst in enumerate(b.insts):
-                if not inst.code:
-                    continue
-                if not inst.is_alias:
-                    for r in inst.results:
-                        self.producer[r] = (b.label, ii, inst)
-                for v in inst.uses_values():
-                    self.uses.setdefault(v, []).append((b.label, ii, inst))
-        # constants (build iteratively to handle alias chains)
-        for _ in range(4):
-            changed = False
-            for v, (_, _, inst) in self.producer.items():
-                if inst.op_base == "iconst":
-                    val = _parse_int_imm(inst.operands)
-                    if val is not None and self.const.get(v) != val:
-                        self.const[v] = val
-                        changed = True
-                elif inst.op_base in ("alias",):
+                    producer[r] = inst
+                    def_block[r] = blabel
+                opc = inst.opcode
+                c = opc[0] if opc else ""
+                if c == "s":
+                    if "overflow" in opc:
+                        self.overflow_insts.append((blabel, inst))
+                    elif inst._op_base.startswith("store"):
+                        self.mem_insts.append((blabel, inst))
+                elif c == "b" and inst._op_base == "brif":
+                    self.brif_insts.append((blabel, inst))
+                elif c == "l" or c == "u":
+                    opb = inst._op_base
+                    if opb.startswith("load") or opb.startswith("uload"):
+                        self.mem_insts.append((blabel, inst))
+                elif c == "c":
+                    if inst._op_base.startswith("call"):
+                        self.mem_insts.append((blabel, inst))
+                elif c == "a":
+                    if inst._op_base.startswith("atomic"):
+                        self.mem_insts.append((blabel, inst))
+                elif c == "r":
+                    if inst._op_base.startswith("return_call"):
+                        self.mem_insts.append((blabel, inst))
+
+    @property
+    def max_v(self) -> int:
+        mv = self._max_v
+        if mv is not None:
+            return mv
+        mv = 0
+        for b in self.fn.blocks:
+            for pv, _ty in b.params:
+                try:
+                    n = int(pv[1:])
+                    if n > mv:
+                        mv = n
+                except Exception:
                     pass
-            for v, target in self.aliases.items():
-                if target in self.const and self.const.get(v) != self.const[target]:
-                    self.const[v] = self.const[target]
-                    changed = True
-            if not changed:
-                break
+            for inst in b.alias_insts:
+                rs = inst.results
+                if rs:
+                    try:
+                        n = int(rs[0][1:])
+                        if n > mv:
+                            mv = n
+                    except Exception:
+                        pass
+            for inst in b.code_insts:
+                for r in inst.results:
+                    try:
+                        n = int(r[1:])
+                        if n > mv:
+                            mv = n
+                    except Exception:
+                        pass
+        self._max_v = mv
+        return mv
+
+    @property
+    def uses(self) -> Dict[str, List[Tuple[str, int, ClifInst]]]:
+        if self._uses is None:
+            uses: Dict[str, List[Tuple[str, int, ClifInst]]] = {}
+            for b in self.fn.blocks:
+                blabel = b.label
+                for ii, inst in enumerate(b.insts):
+                    if not inst.opcode:
+                        continue
+                    for v in inst.uses_values():
+                        uses.setdefault(v, []).append((blabel, ii, inst))
+            self._uses = uses
+        return self._uses
 
     def resolve(self, v: str) -> str:
-        return self.aliases.get(v, v)
+        resolved = self._alias_resolved
+        r = resolved.get(v)
+        if r is not None:
+            return r
+        alias = self.aliases
+        if v not in alias:
+            return v
+        cur = v
+        path: List[str] = []
+        while cur in alias:
+            cached = resolved.get(cur)
+            if cached is not None:
+                cur = cached
+                break
+            path.append(cur)
+            cur = alias[cur]
+            if len(path) > 512:
+                break
+        for p in path:
+            resolved[p] = cur
+        return cur
 
     def get_const(self, v: str) -> Optional[int]:
         v = v.strip()
@@ -602,11 +1145,17 @@ class ValueFacts:
             return self.const[v]
         rv = self.resolve(v)
         if rv in self.const:
-            return self.const[rv]
-        if rv in self.producer:
-            _, _, inst = self.producer[rv]
-            if inst.op_base == "iconst":
-                return _parse_int_imm(inst.operands)
+            val = self.const[rv]
+            self.const[v] = val
+            return val
+        inst = self.producer.get(rv)
+        if inst is not None:
+            if inst._op_base == "iconst":
+                val = _parse_int_imm(inst.operands)
+                if val is not None:
+                    self.const[rv] = val
+                    self.const[v] = val
+                    return val
         return None
 
 
@@ -614,7 +1163,7 @@ class ValueFacts:
 # Tag/value check extraction
 # ---------------------------------------------------------------------------
 
-@dataclass
+@dataclass(slots=True)
 class CheckInfo:
     block: str
     inst_idx: int
@@ -646,58 +1195,70 @@ class CheckInfo:
 def _parse_icmp(inst: ClifInst) -> Optional[Tuple[str, str, str]]:
     if inst.op_base != "icmp":
         return None
-    parts = _split_top_level(inst.operands)
-    if len(parts) != 2:
-        # e.g. `icmp eq v1, v2` -> split gives ["eq v1", "v2"]
+    ops = inst.operands
+    c = ops.find(",")
+    if c == -1:
         return None
-    left = parts[0].strip().split(None, 1)
+    left = ops[:c].split()
     if len(left) < 2:
-        return None
-    cc = left[0].strip()
-    a = left[1].strip()
-    b = parts[1].strip()
-    return cc, a, b
+        left = ops[:c].strip().split(None, 1)
+        if len(left) < 2:
+            return None
+    return left[0], left[1], ops[c + 1 :].strip()
 
 
 def _extract_checks(fn: ClifFunction, facts: ValueFacts) -> List[CheckInfo]:
     checks: List[CheckInfo] = []
-    for blk in fn.blocks:
-        # Find terminator brif index
-        term_idx = None
-        term: Optional[ClifInst] = None
-        for i in range(len(blk.insts) - 1, -1, -1):
-            inst = blk.insts[i]
-            if inst.is_alias or not inst.opcode:
-                continue
-            term_idx = i
-            term = inst
-            break
-        if term is None or term.op_base != "brif":
+    bmap = fn.block_map
+    resolve = facts.resolve
+    producer = facts.producer
+    def_block = facts.def_block
+    consts = facts.const
+    parse_imm = _parse_int_imm
+
+    def quick_const(tok: str) -> Optional[int]:
+        c = consts.get(tok)
+        if c is not None:
+            return c
+        rv = resolve(tok)
+        c = consts.get(rv)
+        if c is not None:
+            consts[tok] = c
+            return c
+        inst = producer.get(rv)
+        if inst is not None and inst._op_base == "iconst":
+            c = parse_imm(inst.operands)
+            if c is not None:
+                consts[rv] = c
+                consts[tok] = c
+                return c
+        return None
+
+    for blk_label, term in facts.brif_insts:
+        blk = bmap.get(blk_label)
+        if blk is None or blk.terminator is not term:
             continue
-        parts = _split_top_level(term.operands)
-        if len(parts) < 3:
+        ops = term.operands
+        c1 = ops.find(",")
+        if c1 == -1:
             continue
-        cond = parts[0].strip()
-        tspec, fspec = parts[1].strip(), parts[2].strip()
-        tl, targs = _parse_block_spec(tspec)
-        fl, fargs = _parse_block_spec(fspec)
-        # locate cond definition (usually in same block)
-        prod = facts.producer.get(facts.resolve(cond))
-        if prod is None:
-            prod = facts.producer.get(cond)
-        if prod is None:
+        cond = ops[:c1].strip()
+        cond_leaf = resolve(cond)
+        def_inst = producer.get(cond_leaf)
+        if def_inst is None:
+            def_inst = producer.get(cond)
+        if def_inst is None or def_inst._op_base != "icmp":
             continue
-        def_label, def_idx, def_inst = prod
-        if def_label != blk.label:
+        if def_block.get(cond_leaf, blk_label) != blk_label:
             continue
         parsed = _parse_icmp(def_inst)
         if parsed is None:
             continue
         cc, a, b = parsed
-        if cc not in ("eq", "ne", "slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"):
+        if cc != "eq" and cc != "ne":
             continue
-        ca = facts.get_const(a)
-        cb = facts.get_const(b)
+        ca = quick_const(a)
+        cb = quick_const(b)
         const_val: Optional[int] = None
         var: Optional[str] = None
         if cb is not None and ca is None:
@@ -707,38 +1268,43 @@ def _extract_checks(fn: ClifFunction, facts: ValueFacts) -> List[CheckInfo]:
             const_val = ca
             var = b
         elif cc == "eq" and ca is not None and cb is not None:
-            # constant comparison; still a value check but no variable
             var = a
             const_val = cb
-        if const_val is None or var is None or cc not in ("eq", "ne"):
+        if const_val is None or var is None:
             continue
-        rvar = facts.resolve(var)
+        edges = _term_edges(blk, term)
+        if len(edges) < 2:
+            continue
+        e0, e1 = edges[0], edges[1]
+        tspec, fspec = e0.target_spec, e1.target_spec
+        tl, fl = e0.dst, e1.dst
+        rvar = resolve(var)
         is_tag = False
         base = rvar
         kind = "value"
-        vprod = facts.producer.get(rvar)
+        vinst = producer.get(rvar)
         check_values: List[str] = []
-        if vprod is not None:
-            _, _, vinst = vprod
-            if vinst.op_base in ("ireduce", "uextend", "sextend"):
-                args = _split_top_level(vinst.operands)
-                if args:
-                    base = facts.resolve(args[0].strip())
-                    kind = "tag" if vinst.op_base == "ireduce" else "value"
-                    is_tag = vinst.op_base == "ireduce"
+        if vinst is not None:
+            opb = vinst._op_base
+            if opb == "ireduce" or opb == "uextend" or opb == "sextend":
+                apos = vinst.operands.find(",")
+                if apos == -1:
+                    arg = vinst.operands.strip()
+                    base = resolve(arg)
+                    is_tag = opb == "ireduce" and (
+                        vinst.opcode == "ireduce.i32" or vinst.opcode == "ireduce"
+                    )
+                    kind = "tag" if is_tag else "value"
                     check_values.extend(vinst.results)
-        # collect def chain values for potential dead elimination
         check_values.extend([cond, def_inst.results[0] if def_inst.results else cond, var])
         if rvar != var:
             check_values.append(rvar)
         key = (kind, base, const_val)
-        # condition true means base == const for eq; base != const for ne
-        true_value = cc == "eq"
         checks.append(
             CheckInfo(
-                block=blk.label,
-                inst_idx=def_idx,
-                term_idx=term_idx,  # type: ignore[arg-type]
+                block=blk_label,
+                inst_idx=0,
+                term_idx=0,
                 cond=cond,
                 cc=cc,
                 base=base,
@@ -749,9 +1315,9 @@ def _extract_checks(fn: ClifFunction, facts: ValueFacts) -> List[CheckInfo]:
                 false_spec=fspec,
                 true_label=tl,
                 false_label=fl,
-                true_args=targs,
-                false_args=fargs,
-                true_value=true_value,
+                true_args=_EMPTY_RESULTS,  # type: ignore[arg-type]
+                false_args=_EMPTY_RESULTS,  # type: ignore[arg-type]
+                true_value=cc == "eq",
                 check_values=check_values,
             )
         )
@@ -766,8 +1332,98 @@ def _const_power_of_two(x: int) -> bool:
 # Analyzer: five bottleneck / rewrite-opportunity categories
 # ---------------------------------------------------------------------------
 
+def _dominated_check_truths(
+    checks: List[CheckInfo], cfg: Dict[str, Any]
+) -> Dict[str, bool]:
+    """O(N + checks) dominance-interval sweep for duplicate check elimination.
+
+    Returns {check_block_label: found_key_truth} where found_key_truth is the
+    truth value of `base == const` established by a dominating duplicate check.
+    """
+    if not checks:
+        return {}
+    idx = cfg["idx"]
+    tin = cfg["tin"]
+    tout = cfg["tout"]
+    labels = cfg["labels"]
+    n = cfg["n"]
+    by_block: Dict[str, CheckInfo] = {}
+    starts: Dict[int, List[Tuple[Tuple[Any, ...], bool]]] = {}
+    ends: Dict[int, List[Tuple[Tuple[Any, ...], bool]]] = {}
+    for ach in checks:
+        by_block[ach.block] = ach
+        bi = idx.get(ach.block)
+        if bi is None or tin[bi] == -1:
+            continue
+        key2 = (ach.key, ach.cc)
+        for target_label, truth in (
+            (ach.true_label, ach.cc == "eq"),
+            (ach.false_label, ach.cc != "eq"),
+        ):
+            ti = idx.get(target_label)
+            if ti is None or tin[ti] == -1 or ti == bi:
+                continue
+            unique = True
+            for pe in cfg["preds_edges_idx"][ti]:
+                q = pe.src_idx
+                if q != bi and not _cfg_dominates_i(cfg, ti, q):
+                    unique = False
+                    break
+            if not unique:
+                continue
+            lpos = tin[ti]
+            rpos = tout[ti] + 1
+            starts.setdefault(lpos, []).append((key2, truth))
+            ends.setdefault(rpos, []).append((key2, truth))
+    if not starts:
+        return {}
+    order: List[Optional[str]] = [None] * n
+    for i, lab in enumerate(labels):
+        t = tin[i]
+        if t >= 0:
+            order[t] = lab
+    active: Dict[Tuple[Any, ...], int] = {}
+    # encode counts as bitmask-ish: low bits true count, high false? use two dicts
+    active_t: Dict[Tuple[Any, ...], int] = {}
+    active_f: Dict[Tuple[Any, ...], int] = {}
+    out: Dict[str, bool] = {}
+    for pos in range(n):
+        ev = ends.get(pos)
+        if ev:
+            for key2, truth in ev:
+                d = active_t if truth else active_f
+                c = d.get(key2, 0) - 1
+                if c > 0:
+                    d[key2] = c
+                else:
+                    d.pop(key2, None)
+        ev = starts.get(pos)
+        if ev:
+            for key2, truth in ev:
+                d = active_t if truth else active_f
+                d[key2] = d.get(key2, 0) + 1
+        lab = order[pos]
+        if lab is None:
+            continue
+        ch = by_block.get(lab)
+        if ch is None:
+            continue
+        key2 = (ch.key, ch.cc)
+        ct = active_t.get(key2, 0)
+        cf = active_f.get(key2, 0)
+        if ct and not cf:
+            out[lab] = True
+        elif cf and not ct:
+            out[lab] = False
+    return out
+
+
 def _is_pure_instance(inst: ClifInst) -> bool:
-    if inst.is_alias or not inst.code:
+    cached = getattr(inst, "_pure", None)
+    if cached is not None:
+        return cached
+    if inst.is_alias or not inst.opcode:
+        inst._pure = True
         return True
     op = inst.op_base
     if op in (
@@ -806,9 +1462,12 @@ def _is_pure_instance(inst: ClifInst) -> bool:
         "fcvt_to_uint_sat",
         "sdiv_opt",
     ):
+        inst._pure = False
         return False
     if op.startswith(("load", "uload", "sload", "store", "call", "return_call", "atomic", "trap")):
+        inst._pure = False
         return False
+    inst._pure = True
     return True
 
 
@@ -945,9 +1604,9 @@ def _trace_uses_to_compare(
         rv = facts.resolve(v)
         if (rv, depth) in visited or depth > max_depth:
             continue
-        if rv in facts.producer:
-            lab, idx, inst = facts.producer[rv]
-            if inst.op_base in ("icmp", "fcmp") or inst.op_base.startswith("icmp"):
+        instp = facts.producer.get(rv)
+        if instp is not None:
+            if instp.op_base in ("icmp", "fcmp") or instp.op_base.startswith("icmp"):
                 return True
         for ulab, uidx, uinst in facts.uses.get(v, []) + facts.uses.get(rv, []):
             if uinst.op_base in ("icmp", "fcmp", "brif", "brif.i64", "select"):
@@ -1011,7 +1670,7 @@ def _analyze_function(
             continue
         # The condition-free continuation is the true branch.
         # Check header has backedges passing constant/known tag == 1.
-        bedges = cfg["backedges"].get(ch.block, [])
+        bedges = _cfg_backedges_into(cfg, ch.block)
         if not bedges:
             continue
         # Resolve tag source to a header block parameter index.
@@ -1055,45 +1714,26 @@ def _analyze_function(
 
     # ---- 2. Dominated duplicate tag/value checks -----------------------
     # Build map from check block to CheckInfo (one brif per block).
-    idom = cfg["idom"]
-    dom = cfg["dom"]
-    idx_map = cfg["idx"]
+    dominated_truths = _dominated_check_truths(checks, cfg)
     dup_fold_targets: Dict[str, str] = {}  # block -> label to fold to
     for ch in checks:
         b = ch.block
-        anc = idom.get(b)
-        found_key_truth: Optional[bool] = None
-        seen_anc: Set[str] = set()
-        while anc is not None and anc not in seen_anc:
-            seen_anc.add(anc)
-            ach = check_by_block.get(anc)
-            if ach is not None and ach.key == ch.key and ach.cc == ch.cc:
-                # Did the branch edge taken from anc establish a truth value of the key?
-                t_dom = (dom[b] >> idx_map[ach.true_label]) & 1 if ach.true_label in idx_map else 0
-                f_dom = (dom[b] >> idx_map[ach.false_label]) & 1 if ach.false_label in idx_map else 0
-                if t_dom:
-                    # condition true at anc: key == (cc == "eq")
-                    found_key_truth = ach.cc == "eq"
-                    break
-                if f_dom:
-                    found_key_truth = ach.cc != "eq"
-                    break
-            anc = idom.get(anc)
-        if found_key_truth is not None:
-            # At ch, key truth is known (base == const if True else !=).
-            ch_cond_true_means_key = ch.cc == "eq"
-            cond_is_true = found_key_truth if ch_cond_true_means_key else not found_key_truth
-            counts["dominated_duplicate_tag_checks"] += 1
-            target_lab = ch.true_label if cond_is_true else ch.false_label
-            dup_fold_targets[b] = target_lab
-            if len(examples["dominated_duplicate_tag_checks"]) < 8:
-                examples["dominated_duplicate_tag_checks"].append(
-                    {
-                        "block": b,
-                        "check": ch.key_str(),
-                        "fold_to": target_lab,
-                    }
-                )
+        if b not in dominated_truths:
+            continue
+        found_key_truth = dominated_truths[b]
+        ch_cond_true_means_key = ch.cc == "eq"
+        cond_is_true = found_key_truth if ch_cond_true_means_key else not found_key_truth
+        counts["dominated_duplicate_tag_checks"] += 1
+        target_lab = ch.true_label if cond_is_true else ch.false_label
+        dup_fold_targets[b] = target_lab
+        if len(examples["dominated_duplicate_tag_checks"]) < 8:
+            examples["dominated_duplicate_tag_checks"].append(
+                {
+                    "block": b,
+                    "check": ch.key_str(),
+                    "fold_to": target_lab,
+                }
+            )
 
     # ---- 3. Multi-block small branch trees & pow2 dispatch -----------
     visited_tree_nodes: Set[str] = set()
@@ -1177,7 +1817,7 @@ def _analyze_function(
     used_values: Set[str] = set()
     for blk in fn.blocks:
         for inst in blk.insts:
-            if not inst.code or inst.is_alias:
+            if not inst.is_alias or not inst.opcode:
                 continue
             for v in inst.uses_values():
                 used_values.add(v)
@@ -1407,6 +2047,43 @@ def _analyze_function(
     }
 
 
+_AN_RECS: Optional[Sequence[Any]] = None
+
+
+def _analyze_one_record(rec: Any) -> Optional[Dict[str, Any]]:
+    if isinstance(rec, ClifFunction):
+        fn = rec
+        clif_str = fn.to_clif_ir()
+        rec_dict: Dict[str, Any] = {
+            "name": fn.name,
+            "fn_id": fn.fn_id,
+            "clif_hash": sha256_clif_hash(clif_str),
+        }
+        prog = ""
+    else:
+        if "clif_ir" not in rec:
+            return None
+        clif_str = rec["clif_ir"]
+        name = rec.get("name", "")
+        fn_id = rec.get("fn_id")
+        prog = rec.get("program", "")
+        rec_dict = dict(rec)
+        if rec_dict.get("clif_hash") is None:
+            rec_dict["clif_hash"] = sha256_clif_hash(clif_str)
+        try:
+            fn = parse_clif_function(clif_str, name=name, fn_id=fn_id)
+        except Exception:
+            return None
+    res = _analyze_function(rec_dict, fn, program=prog)
+    res["insts_total"] = len(fn.blocks) and sum(len(b.insts_only) for b in fn.blocks)
+    return res
+
+
+def _analyze_index_worker(i: int) -> Optional[Dict[str, Any]]:
+    assert _AN_RECS is not None
+    return _analyze_one_record(_AN_RECS[i])
+
+
 def analyze_clif_corpus(
     functions: Sequence[Dict[str, Any]] | Sequence[ClifFunction],
     *,
@@ -1440,36 +2117,29 @@ def analyze_clif_corpus(
     total_loads = 0
     n_funcs = 0
 
-    for rec in functions:
-        if isinstance(rec, ClifFunction):
-            fn = rec
-            rec_dict: Dict[str, Any] = {
-                "name": fn.name,
-                "fn_id": fn.fn_id,
-                "clif_hash": sha256_clif_hash(fn.to_clif_ir()),
-            }
-            clif_str = fn.to_clif_ir()
-            prog = ""
-        else:
-            if "clif_ir" not in rec:
-                continue
-            clif_str = rec["clif_ir"]
-            name = rec.get("name", "")
-            fn_id = rec.get("fn_id")
-            prog = rec.get("program", "")
-            if not prog and programs:
-                # best-effort match by record identity not needed here
-                prog = ""
-            rec_dict = dict(rec)
-            if rec_dict.get("clif_hash") is None:
-                rec_dict["clif_hash"] = sha256_clif_hash(clif_str)
-            try:
-                fn = parse_clif_function(clif_str, name=name, fn_id=fn_id)
-            except Exception:
-                # Count it as covered but unparseable? shouldn't happen for real corpus.
-                continue
-        res = _analyze_function(rec_dict, fn, program=prog)
-        res["insts_total"] = len(fn.blocks) and sum(len(b.insts_only) for b in fn.blocks)
+    results: List[Optional[Dict[str, Any]]]
+    if len(functions) >= 64:
+        try:
+            import multiprocessing as mp
+
+            if "fork" not in mp.get_all_start_methods():
+                raise RuntimeError
+            global _AN_RECS
+            _AN_RECS = functions
+            workers = min(12, os.cpu_count() or 1)
+            ctx = mp.get_context("fork")
+            chunksize = max(1, len(functions) // (workers * 8))
+            with ctx.Pool(processes=workers) as pool:
+                results = list(pool.imap(_analyze_index_worker, range(len(functions)), chunksize=chunksize))
+            _AN_RECS = None
+        except Exception:
+            _AN_RECS = None
+            results = [_analyze_one_record(r) for r in functions]
+    else:
+        results = [_analyze_one_record(r) for r in functions]
+    for res in results:
+        if res is None:
+            continue
         n_funcs += 1
         total_blocks += res["stats"]["blocks"]
         total_insts += res["stats"]["insts"]
@@ -1549,23 +2219,27 @@ def _clif_stats_from_fn(fn: ClifFunction) -> Dict[str, int]:
     overflows = 0
     calls = 0
     for blk in fn.blocks:
-        for inst in blk.insts:
-            if inst.is_alias or not inst.opcode:
-                continue
-            insts += 1
-            op = inst.op_base
+        code = blk.code_insts
+        insts += len(code)
+        for inst in code:
+            op = inst._op_base
             if op == "brif":
                 branches += 1
             elif op == "jump":
                 jumps += 1
-            if op.startswith("load") or op.startswith("uload") or op.startswith("sload") or op == "stack_load":
-                loads += 1
-            if op.startswith("store") or op == "stack_store":
-                stores += 1
-            if "overflow" in op:
-                overflows += 1
-            if op.startswith("call") or op.startswith("return_call"):
-                calls += 1
+            elif op == "return":
+                pass
+            c = op[0] if op else ""
+            if c == "l" or c == "u" or c == "s":
+                if op.startswith("load") or op.startswith("uload") or op.startswith("sload") or op == "stack_load":
+                    loads += 1
+                if op.startswith("store") or op == "stack_store":
+                    stores += 1
+                if "overflow" in op:
+                    overflows += 1
+            elif c == "c" or c == "r":
+                if op.startswith("call") or op.startswith("return_call"):
+                    calls += 1
     return {
         "blocks": blocks,
         "insts": insts,
@@ -1876,15 +2550,82 @@ class _FreshIds:
         return v
 
 
-def _find_top_select_roots(fn: ClifFunction) -> List[str]:
+def _find_top_select_roots(
+    fn: ClifFunction,
+    cfg: Optional[Dict[str, Any]] = None,
+    facts: Optional[ValueFacts] = None,
+) -> List[str]:
     bmap = fn.block_map
-    # Compute all single-predecessor counts conservatively (root may have any #preds;
-    # children must have exactly one).
-    pred_count: Dict[str, int] = {b.label: 0 for b in fn.blocks}
-    for b in fn.blocks:
-        for e in _term_edges(b):
-            if e.dst in pred_count:
-                pred_count[e.dst] += 1
+    block_term: Dict[str, ClifInst] = {}
+
+    def get_term(label: str) -> Optional[ClifInst]:
+        term = block_term.get(label, _MISSING)
+        if term is _MISSING:
+            blk = bmap.get(label)
+            term = blk.terminator if blk is not None else None
+            block_term[label] = term
+        return term
+
+    brif_labels: List[str] = []
+    if facts is not None:
+        for blk_label, term in facts.brif_insts:
+            blk = bmap.get(blk_label)
+            if blk is not None and blk.terminator is term:
+                block_term[blk_label] = term
+                brif_labels.append(blk_label)
+    else:
+        for b in fn.blocks:
+            insts = b.insts
+            if not insts:
+                continue
+            term = insts[-1]
+            if term.is_alias or not term.opcode:
+                term = b.terminator
+            if term is None:
+                continue
+            block_term[b.label] = term
+            if term._op_base == "brif":
+                brif_labels.append(b.label)
+    if not brif_labels:
+        return []
+
+    pure_cache: Dict[str, Tuple[bool, int]] = {}
+
+    def block_purity_ncode(label: str) -> Tuple[bool, int]:
+        cached = pure_cache.get(label)
+        if cached is not None:
+            return cached
+        blk = bmap.get(label)
+        term = get_term(label)
+        if blk is None or term is None:
+            pure_cache[label] = (False, 99)
+            return (False, 99)
+        n = 0
+        for inst in blk.code_insts:
+            if inst is term:
+                continue
+            n += 1
+            if not _is_pure_instance(inst):
+                res = (False, n)
+                pure_cache[label] = res
+                return res
+        res = (True, n)
+        pure_cache[label] = res
+        return res
+
+    if cfg is not None:
+        cfg_labels = cfg["labels"]
+        cfg_preds = cfg["preds_edges_idx"]
+        pred_count: Dict[str, int] = {
+            cfg_labels[i]: len(cfg_preds[i]) for i in range(cfg["n"])
+        }
+    else:
+        pred_count = {b.label: 0 for b in fn.blocks}
+        get_edges = _term_edges
+        for b in fn.blocks:
+            for e in get_edges(b):
+                if e.dst in pred_count:
+                    pred_count[e.dst] += 1
 
     memo: Dict[str, Optional[Tuple[str, int]]] = {}
     stack_set: Set[str] = set()
@@ -1895,26 +2636,34 @@ def _find_top_select_roots(fn: ClifFunction) -> List[str]:
         if label in stack_set or label not in bmap:
             return None
         blk = bmap[label]
+        term = get_term(label)
+        if term is None:
+            if not is_root:
+                memo[label] = None
+            return None
         if not is_root:
             if blk.cold or pred_count.get(label, 0) != 1:
+                memo[label] = None
                 return None
-        term = blk.terminator
-        if term is None:
-            return None
-        prefix = [i for i in blk.insts if (i is not term and (i.is_alias or i.opcode))]
-        # alias lines are allowed; pure instructions required
-        if any((not i.is_alias) and (not _is_pure_instance(i)) for i in prefix):
-            return None
+            code = blk.code_insts
+            if len(code) - 1 > 3:
+                memo[label] = None
+                return None
+            pure, ncode = block_purity_ncode(label)
+            if not pure or ncode > 3:
+                memo[label] = None
+                return None
+        tbase = term._op_base
         res: Optional[Tuple[str, int]] = None
-        if term.opcode == "return":
+        if tbase == "return":
             res = ("return", 0)
-        elif term.op_base == "jump":
+        elif tbase == "jump":
             res = ("jump", 0)
-        elif term.opcode == "brif":
-            parts = _split_top_level(term.operands)
-            if len(parts) == 3:
-                tl, ta = _parse_block_spec(parts[1])
-                fl, fa = _parse_block_spec(parts[2])
+        elif tbase == "brif":
+            edges = _term_edges(blk, term)
+            if len(edges) >= 2:
+                tl = edges[0].dst
+                fl = edges[1].dst
                 stack_set.add(label)
                 rt = eligible(tl, False)
                 rf = eligible(fl, False)
@@ -1925,15 +2674,13 @@ def _find_top_select_roots(fn: ClifFunction) -> List[str]:
                             res = ("return", 1 + rt[1] + rf[1])
                         elif rt[0] == "jump":
                             # both arms must jump to the same merge label
-                            t_blk = bmap.get(tl)
-                            f_blk = bmap.get(fl)
-                            t_term = t_blk.terminator if t_blk else None
-                            f_term = f_blk.terminator if f_blk else None
+                            t_term = get_term(tl)
+                            f_term = get_term(fl)
                             if (
                                 t_term is not None
                                 and f_term is not None
-                                and t_term.op_base == "jump"
-                                and f_term.op_base == "jump"
+                                and t_term._op_base == "jump"
+                                and f_term._op_base == "jump"
                             ):
                                 tm, ta2 = _parse_block_spec(t_term.operands)
                                 fm, fa2 = _parse_block_spec(f_term.operands)
@@ -1946,31 +2693,39 @@ def _find_top_select_roots(fn: ClifFunction) -> List[str]:
     roots: List[str] = []
     child_set: Set[str] = set()
 
-    # collect child sets for eligible roots
     def gather_children(label: str, children: Set[str]) -> None:
         blk = bmap.get(label)
         if blk is None:
             return
-        term = blk.terminator
-        if term is None or term.opcode != "brif":
+        term = get_term(label)
+        if term is None or term._op_base != "brif":
             return
-        parts = _split_top_level(term.operands)
-        if len(parts) < 3:
+        edges = _term_edges(blk, term)
+        if len(edges) < 2:
             return
-        tl, _ = _parse_block_spec(parts[1])
-        fl, _ = _parse_block_spec(parts[2])
-        for c in (tl, fl):
+        for c in (edges[0].dst, edges[1].dst):
             if c not in children:
                 children.add(c)
                 gather_children(c, children)
 
-    # determine all eligible labels first (memo populated on top roots too)
+    def quick_child_ok(lab: str) -> bool:
+        blk = bmap.get(lab)
+        if blk is None or blk.cold or pred_count.get(lab, 0) != 1:
+            return False
+        if get_term(lab) is None:
+            return False
+        return len(blk.code_insts) - 1 <= 3
+
     all_labels: List[str] = []
-    for blk in fn.blocks:
-        if blk.terminator is not None and blk.terminator.opcode == "brif":
-            if eligible(blk.label, True) is not None:
-                all_labels.append(blk.label)
-    # any eligible root's children cannot themselves be top roots
+    for lab in brif_labels:
+        blk = bmap.get(lab)
+        term = block_term.get(lab) or get_term(lab)
+        edges = _term_edges(blk, term) if blk is not None and term is not None else []
+        if len(edges) >= 2:
+            if not (quick_child_ok(edges[0].dst) and quick_child_ok(edges[1].dst)):
+                continue
+        if eligible(lab, True) is not None:
+            all_labels.append(lab)
     for lab in all_labels:
         gather_children(lab, child_set)
     for lab in all_labels:
@@ -1979,7 +2734,6 @@ def _find_top_select_roots(fn: ClifFunction) -> List[str]:
         if bmap[lab].cold:
             continue
         roots.append(lab)
-    # Preserve original block order for deterministic output
     order = {b.label: i for i, b in enumerate(fn.blocks)}
     roots.sort(key=lambda x: order.get(x, 0))
     return roots
@@ -2027,9 +2781,9 @@ def _summarize_select_block(
             return None
     prefix_lines: List[str] = []
     for inst in blk.insts[:term_idx]:
-        if not inst.code:
+        if not inst.opcode:
             continue
-        if not inst.is_alias and not _is_pure_instance(inst):
+        if not is_root and not inst.is_alias and not _is_pure_instance(inst):
             return None
         prefix_lines.append(_replace_values_in_code(inst.raw, mapping))
     term_code = _replace_values_in_code(term.raw, mapping)
@@ -2038,6 +2792,15 @@ def _summarize_select_block(
     def map_expr(e: str) -> str:
         return _VALUE_RE.sub(lambda m: mapping.get(m.group(0), m.group(0)), e.strip())
 
+    if not is_root and len(prefix_lines) > 3:
+        # Count only non-alias code lines; alias lines are free.
+        n_code = sum(
+            1
+            for inst in blk.insts[:term_idx]
+            if not inst.is_alias and inst.opcode
+        )
+        if n_code > 3:
+            return None
     if term_mapped.op_base == "return":
         exprs = [map_expr(a) for a in _split_top_level(term_mapped.operands)]
         return _SelectSummary(
@@ -2061,7 +2824,7 @@ def _summarize_select_block(
             branch_nodes=0,
         )
 
-    if term_mapped.opcode != "brif":
+    if term_mapped.op_base != "brif":
         return None
     parts = _split_top_level(term_mapped.operands)
     if len(parts) != 3:
@@ -2108,12 +2871,49 @@ def _summarize_select_block(
     )
 
 
-def _rewrite_select_diamonds(fn: ClifFunction, applied: List[Dict[str, Any]]) -> bool:
-    roots = _find_top_select_roots(fn)
+def _max_value_id(fn: ClifFunction) -> int:
+    mv = 0
+    for b in fn.blocks:
+        for pv, _ty in b.params:
+            try:
+                n = int(pv[1:])
+                if n > mv:
+                    mv = n
+            except Exception:
+                pass
+        for inst in b.alias_insts:
+            rs = inst.results
+            if rs:
+                try:
+                    n = int(rs[0][1:])
+                    if n > mv:
+                        mv = n
+                except Exception:
+                    pass
+        for inst in b.code_insts:
+            for r in inst.results:
+                try:
+                    n = int(r[1:])
+                    if n > mv:
+                        mv = n
+                except Exception:
+                    pass
+    return mv
+
+
+def _rewrite_select_diamonds(
+    fn: ClifFunction,
+    applied: List[Dict[str, Any]],
+    facts: Optional[ValueFacts] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+) -> bool:
+    roots = _find_top_select_roots(fn, cfg, facts)
     if not roots:
         return False
-    facts = ValueFacts(fn)
-    fresh = _FreshIds(facts.max_v)
+    if facts is None:
+        fresh = _FreshIds(_max_value_id(fn))
+    else:
+        fresh = _FreshIds(facts.max_v)
     changed = False
     removed: Set[str] = set()
     for root in list(roots):
@@ -2137,6 +2937,7 @@ def _rewrite_select_diamonds(fn: ClifFunction, applied: List[Dict[str, Any]]) ->
         new_lines = list(summary.code_lines) + [term_text]
         new_insts = [ClifInst.parse(ln) for ln in new_lines if ln.strip()]
         root_blk.insts = new_insts
+        root_blk.invalidate()
         children = summary.nodes - {root}
         # Safety: ensure no child has predecessors outside the tree
         outside_refs = False
@@ -2186,7 +2987,7 @@ def _dead_pure_eliminate_in_blocks(
     use_count: Dict[str, int] = {}
     for b in fn.blocks:
         for inst in b.insts:
-            if not inst.code:
+            if not inst.opcode:
                 continue
             for v in inst.uses_values():
                 use_count[v] = use_count.get(v, 0) + 1
@@ -2208,6 +3009,7 @@ def _dead_pure_eliminate_in_blocks(
             keep_rev.append(inst)
         keep_rev.reverse()
         block.insts = keep_rev
+        block.invalidate()
     return removed
 
 
@@ -2216,46 +3018,36 @@ def _dead_pure_eliminate_in_block(fn: ClifFunction, block: ClifBlock) -> int:
 
 
 def _rewrite_dominated_duplicate_checks(
-    fn: ClifFunction, applied: List[Dict[str, Any]]
+    fn: ClifFunction,
+    applied: List[Dict[str, Any]],
+    facts: Optional[ValueFacts] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+    checks: Optional[List[CheckInfo]] = None,
+    keep_values: Optional[Set[str]] = None,
 ) -> bool:
-    facts = ValueFacts(fn)
-    checks = _extract_checks(fn, facts)
+    if facts is None:
+        facts = ValueFacts(fn)
+    if checks is None:
+        checks = _extract_checks(fn, facts)
     if len(checks) < 2:
         return False
-    cfg = _build_cfg(fn)
-    check_by_block = {c.block: c for c in checks}
-    idom = cfg["idom"]
-    dom = cfg["dom"]
-    idx_map = cfg["idx"]
+    if cfg is None:
+        cfg = _build_cfg(fn)
     bmap = fn.block_map
+    dominated_truths = _dominated_check_truths(checks, cfg)
     folds: List[Tuple[CheckInfo, str]] = []
     for ch in checks:
         b = ch.block
-        anc = idom.get(b)
-        found_key_truth: Optional[bool] = None
-        seen_anc: Set[str] = set()
-        while anc is not None and anc not in seen_anc:
-            seen_anc.add(anc)
-            ach = check_by_block.get(anc)
-            if ach is not None and ach.key == ch.key and ach.cc == ch.cc:
-                t_dom = (dom[b] >> idx_map[ach.true_label]) & 1 if ach.true_label in idx_map else 0
-                f_dom = (dom[b] >> idx_map[ach.false_label]) & 1 if ach.false_label in idx_map else 0
-                if t_dom:
-                    found_key_truth = ach.cc == "eq"
-                    break
-                if f_dom:
-                    found_key_truth = ach.cc != "eq"
-                    break
-            anc = idom.get(anc)
-        if found_key_truth is None:
+        if b not in dominated_truths:
             continue
+        found_key_truth = dominated_truths[b]
         ch_cond_true_means_key = ch.cc == "eq"
         cond_is_true = found_key_truth if ch_cond_true_means_key else not found_key_truth
         target_spec = ch.true_spec if cond_is_true else ch.false_spec
-        target_lab = ch.true_label if cond_is_true else ch.false_label
         folds.append((ch, target_spec))
     changed = False
     modified_blocks: List[ClifBlock] = []
+    folded_blocks: Set[str] = set()
     for ch, target_spec in folds:
         blk = bmap.get(ch.block)
         if blk is None:
@@ -2271,12 +3063,14 @@ def _rewrite_dominated_duplicate_checks(
         if term_idx is None:
             continue
         term = blk.insts[term_idx]
-        if term.opcode != "brif":
+        if term._op_base != "brif":
             continue
         target_label, _ = _parse_block_spec(target_spec)
         new_term = ClifInst.parse(f"jump {target_spec}")
         blk.insts[term_idx] = new_term
+        blk.invalidate()
         modified_blocks.append(blk)
+        folded_blocks.add(ch.block)
         applied.append(
             {
                 "kind": "dominated_tag_check",
@@ -2294,11 +3088,1121 @@ def _rewrite_dominated_duplicate_checks(
             }
         )
         changed = True
-    if modified_blocks:
-        _dead_pure_eliminate_in_blocks(fn, modified_blocks)
+    # Dead-instruction cleanup is deferred to Pass H (single global sweep).
+    if folded_blocks:
+        checks[:] = [c for c in checks if c.block not in folded_blocks]
     if changed:
         fn._block_map = {b.label: b for b in fn.blocks}
     return changed
+
+
+
+# ---------------------------------------------------------------------------
+# Pass E: Global block-param tag-fact propagation
+# ---------------------------------------------------------------------------
+
+_TAG_UNINIT = -1
+_TAG_TOP = -2
+_TAG_CONFLICT = -3
+
+
+def _tag_join(a: int, b: int) -> int:
+    """Union at CFG merges (block params): TOP absorbs, equal KnownTag stays."""
+    if a == _TAG_UNINIT:
+        return b
+    if b == _TAG_UNINIT:
+        return a
+    if a < 0 or b < 0:
+        return _TAG_TOP
+    if a == b:
+        return a
+    return _TAG_TOP
+
+
+def _tag_refine(a: int, k: int) -> int:
+    """Path restriction: intersect with KnownTag(k) (TOP -> KnownTag(k))."""
+    if a == _TAG_UNINIT or a == _TAG_TOP:
+        return k
+    if a < 0:
+        return a
+    if a == k:
+        return k
+    return _TAG_CONFLICT
+
+
+def _inst_is_ireduce_i32(inst: ClifInst) -> bool:
+    if inst.op_base != "ireduce":
+        return False
+    return inst.opcode == "ireduce.i32" or inst.opcode == "ireduce"
+
+
+def _value_is_i32(v: str, facts: ValueFacts, param_types: Dict[str, str]) -> bool:
+    if v in param_types:
+        return param_types[v] == "i32"
+    inst = facts.producer.get(v)
+    if inst is None:
+        return False
+    op = inst.opcode
+    if op.endswith(".i32"):
+        return True
+    if op.startswith("icmp"):
+        return True if op.endswith(".i32") else False
+    return False
+
+
+def _rewrite_global_tag_propagation(
+    fn: ClifFunction,
+    checks: List[CheckInfo],
+    facts: ValueFacts,
+    cfg: Dict[str, Any],
+    applied: List[Dict[str, Any]],
+) -> bool:
+    """Pass E: sound forward KnownTag(k) dataflow over SSA values and block params."""
+    if not checks:
+        return False
+    idx = cfg["idx"]
+    labels = cfg["labels"]
+    reachable = cfg["reachable"]
+    tin = cfg["tin"]
+    tout = cfg["tout"]
+    preds_edges_idx = cfg["preds_edges_idx"]
+    bmap = fn.block_map
+    resolve = facts.resolve
+    consts = facts.const
+    producer = facts.producer
+
+    param_info: Dict[str, Tuple[str, int]] = {}
+    param_def_idx: Dict[str, int] = {}
+    param_types: Dict[str, str] = {}
+    for b in fn.blocks:
+        bi = idx.get(b.label)
+        for pi, (pv, ty) in enumerate(b.params):
+            param_info[pv] = (b.label, pi)
+            if bi is not None:
+                param_def_idx[pv] = bi
+            param_types[pv] = ty
+
+    def _dom_i(a: int, b: int) -> bool:
+        return a >= 0 and b >= 0 and tin[a] != -1 and tin[b] != -1 and tin[a] <= tin[b] and tout[b] <= tout[a]
+
+    leaf_cache: Dict[str, str] = {}
+
+    def leaf_of(v: str) -> str:
+        v = v.strip()
+        cached = leaf_cache.get(v)
+        if cached is not None:
+            return cached
+        cur = resolve(v)
+        seen = 0
+        while True:
+            if cur in param_info or cur in consts:
+                break
+            inst = producer.get(cur)
+            if inst is None:
+                break
+            opb = inst._op_base
+            if opb == "iconst":
+                break
+            if _inst_is_ireduce_i32(inst):
+                args = _split_top_level(inst.operands)
+                if len(args) == 1:
+                    nxt = resolve(args[0].strip())
+                    if nxt != cur:
+                        cur = nxt
+                        seen += 1
+                        if seen < 64:
+                            continue
+            break
+        leaf_cache[v] = cur
+        return cur
+
+    eligible: List[Tuple[CheckInfo, str, int]] = []
+    for ch in checks:
+        bi = idx.get(ch.block)
+        if bi is None or not reachable[bi]:
+            continue
+        if not (ch.is_tag or _value_is_i32(ch.base, facts, param_types)):
+            continue
+        eligible.append((ch, leaf_of(ch.base), bi))
+    if not eligible:
+        return False
+
+    # Collect relevant block params backward from checks through block-arg chains.
+    relevant: Set[str] = set()
+    queue: List[str] = []
+
+    def mark_param(pv: str) -> None:
+        if pv in param_info and pv not in relevant:
+            relevant.add(pv)
+            queue.append(pv)
+
+    for _ch, leaf, _bi in eligible:
+        if leaf in param_info:
+            mark_param(leaf)
+
+    rev_deps: Dict[str, List[str]] = {}
+    qi = 0
+    while qi < len(queue):
+        pv = queue[qi]
+        qi += 1
+        pblock, pidx = param_info[pv]
+        bi = idx.get(pblock)
+        if bi is None:
+            continue
+        seen_leaf: Set[str] = set()
+        for edge in preds_edges_idx[bi]:
+            pi = edge.src_idx
+            if not reachable[pi]:
+                continue
+            if pidx < len(edge.args):
+                arg_leaf = leaf_of(edge.args[pidx])
+                if arg_leaf in param_info and arg_leaf not in seen_leaf:
+                    seen_leaf.add(arg_leaf)
+                    if arg_leaf not in relevant:
+                        relevant.add(arg_leaf)
+                        queue.append(arg_leaf)
+                    rev_deps.setdefault(arg_leaf, []).append(pv)
+
+    # Build branch-refinement constraints and per-edge refinements.
+    ref_constraints: Dict[str, List[Tuple[int, int]]] = {}
+    edge_refine: Dict[int, Tuple[str, int, bool]] = {}
+    for ch, leaf, bi in eligible:
+        if not (0 <= ch.const <= 255):
+            continue
+        src_idx = bi
+        if ch.cc == "eq":
+            target_label = ch.true_label
+            want_true = True
+        else:
+            target_label = ch.false_label
+            want_true = False
+        target_idx = idx.get(target_label)
+        if target_idx is not None and reachable[target_idx] and target_idx != src_idx:
+            unique_entry = True
+            for pe in preds_edges_idx[target_idx]:
+                q = pe.src_idx
+                if q != src_idx and not _dom_i(target_idx, q):
+                    unique_entry = False
+                    break
+            if unique_entry:
+                ref_constraints.setdefault(leaf, []).append((target_idx, ch.const))
+        edge_refine[src_idx] = (leaf, ch.const, want_true)
+
+    param_fact: Dict[str, int] = {pv: _TAG_UNINIT for pv in relevant}
+    entry_label = cfg["entry"]
+    entry_idx = idx.get(entry_label, 0)
+
+    def const_of_leaf(leaf: str) -> Optional[int]:
+        c = consts.get(leaf)
+        if c is not None:
+            return c
+        inst = producer.get(leaf)
+        if inst is not None:
+            if inst._op_base == "iconst":
+                c = _parse_int_imm(inst.operands)
+                if c is not None:
+                    consts[leaf] = c
+                    return c
+        return None
+
+    def fact_at_leaf(leaf: str, block_idx: int) -> int:
+        if leaf in param_info:
+            pbidx = param_def_idx.get(leaf)
+            if pbidx == block_idx or (pbidx is not None and _dom_i(pbidx, block_idx)):
+                f = param_fact.get(leaf, _TAG_UNINIT)
+            else:
+                f = _TAG_TOP
+        else:
+            c = const_of_leaf(leaf)
+            if c is not None and 0 <= c <= 255:
+                f = c
+            else:
+                f = _TAG_TOP
+        cons = ref_constraints.get(leaf)
+        if cons:
+            for target_idx, k in cons:
+                if target_idx == block_idx or _dom_i(target_idx, block_idx):
+                    f = _tag_refine(f, k)
+        return f
+
+    def edge_arg_fact(arg: str, pred_idx: int, edge: ClifEdge) -> int:
+        leaf = leaf_of(arg)
+        f = fact_at_leaf(leaf, pred_idx)
+        ref = edge_refine.get(pred_idx)
+        if ref is not None:
+            base_leaf, k, want_true = ref
+            if leaf == base_leaf and ((edge.kind == "true") == want_true):
+                f = _tag_refine(f, k)
+        return f
+
+    def eval_param(pv: str) -> int:
+        pblock, pidx = param_info[pv]
+        bi = idx.get(pblock)
+        if bi is None or not reachable[bi]:
+            return _TAG_TOP
+        if bi == entry_idx:
+            return _TAG_TOP
+        f = _TAG_UNINIT
+        for edge in preds_edges_idx[bi]:
+            pi = edge.src_idx
+            if not reachable[pi]:
+                continue
+            if pidx < len(edge.args):
+                ff = edge_arg_fact(edge.args[pidx], pi, edge)
+            else:
+                ff = _TAG_TOP
+            f = _tag_join(f, ff)
+        if f == _TAG_UNINIT:
+            return _TAG_TOP
+        return f
+
+    # Worklist fixed point on param facts (monotone UNINIT -> Known/Unknown).
+    work = list(relevant)
+    in_work: Set[str] = set(work)
+    wi = 0
+    while wi < len(work):
+        pv = work[wi]
+        wi += 1
+        in_work.discard(pv)
+        new = eval_param(pv)
+        if new != param_fact[pv]:
+            param_fact[pv] = new
+            for dep in rev_deps.get(pv, ()):
+                if dep not in in_work:
+                    in_work.add(dep)
+                    work.append(dep)
+        if wi > 64 and wi * 2 > len(work):
+            del work[:wi]
+            wi = 0
+
+    # Fold provably constant tag checks.
+    changed = False
+    folded_blocks: Set[str] = set()
+    for ch, leaf, bi in eligible:
+        if ch.block in folded_blocks:
+            continue
+        fact = fact_at_leaf(leaf, bi)
+        if fact < 0:
+            continue
+        if ch.cc == "eq":
+            cond_true = fact == ch.const
+        else:
+            cond_true = fact != ch.const
+        target_spec = ch.true_spec if cond_true else ch.false_spec
+        target_label = ch.true_label if cond_true else ch.false_label
+        blk = bmap.get(ch.block)
+        if blk is None:
+            continue
+        term_idx = None
+        for i in range(len(blk.insts) - 1, -1, -1):
+            inst = blk.insts[i]
+            if inst.is_alias or not inst.opcode:
+                continue
+            term_idx = i
+            break
+        if term_idx is None:
+            continue
+        term = blk.insts[term_idx]
+        if term.op_base != "brif":
+            continue
+        blk.insts[term_idx] = ClifInst.parse("jump " + target_spec)
+        blk.invalidate()
+        folded_blocks.add(ch.block)
+        changed = True
+        applied.append(
+            {
+                "kind": "global_tag_fold",
+                "rule": "global_block_param_tag_propagation",
+                "block": ch.block,
+                "check": ch.key_str(),
+                "fold_to": target_label,
+                "branches_removed": 1,
+                "tag_checks_removed": 1 if ch.is_tag else 0,
+                "is_tag_check": bool(ch.is_tag),
+                "description": (
+                    f"propagated KnownTag({fact}) to {ch.base} in {ch.block}; "
+                    f"folded tag check {ch.key_str()} to {target_label}"
+                ),
+            }
+        )
+    if changed:
+        fn._block_map = {b.label: b for b in fn.blocks}
+    return changed
+
+
+
+# ---------------------------------------------------------------------------
+# Pass F: Range-proven overflow-check elimination
+# ---------------------------------------------------------------------------
+
+_MIN64 = -(1 << 63)
+_MAX64 = (1 << 63) - 1
+_FULL64 = (_MIN64, _MAX64)
+
+
+def _to_signed64(x: int) -> int:
+    x &= (1 << 64) - 1
+    if x >= (1 << 63):
+        x -= 1 << 64
+    return x
+
+
+def _iv_meet(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    lo = a[0] if a[0] >= b[0] else b[0]
+    hi = a[1] if a[1] <= b[1] else b[1]
+    if lo > hi:
+        return _FULL64
+    return (lo, hi)
+
+
+def _iv_hull(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    if a == _FULL64 or b == _FULL64:
+        return _FULL64
+    return (min(a[0], b[0]), max(a[1], b[1]))
+
+
+def _iv_add(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    lo = a[0] + b[0]
+    hi = a[1] + b[1]
+    if _MIN64 <= lo and hi <= _MAX64:
+        return (lo, hi)
+    return _FULL64
+
+
+def _iv_sub(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    lo = a[0] - b[1]
+    hi = a[1] - b[0]
+    if _MIN64 <= lo and hi <= _MAX64:
+        return (lo, hi)
+    return _FULL64
+
+
+def _iv_mul(a: Tuple[int, int], b: Tuple[int, int]) -> Tuple[int, int]:
+    p1 = a[0] * b[0]
+    p2 = a[0] * b[1]
+    p3 = a[1] * b[0]
+    p4 = a[1] * b[1]
+    lo = min(p1, p2, p3, p4)
+    hi = max(p1, p2, p3, p4)
+    if _MIN64 <= lo and hi <= _MAX64:
+        return (lo, hi)
+    return _FULL64
+
+
+def _rel_arm_bounds(cc: str, c: int) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
+    """Signed comparisons: return (true_arm_bounds, false_arm_bounds) each as (lo, hi)."""
+    c = _to_signed64(c)
+    if cc == "slt":
+        return ((_MIN64, c - 1) if c > _MIN64 else None, (_MAX64 if False else (c, _MAX64)) if c <= _MAX64 else None)
+    if cc == "sle":
+        return ((_MIN64, c), (c + 1, _MAX64) if c < _MAX64 else None)
+    if cc == "sgt":
+        return ((c + 1, _MAX64) if c < _MAX64 else None, (_MIN64, c))
+    if cc == "sge":
+        return ((c, _MAX64), (_MIN64, c - 1) if c > _MIN64 else None)
+    if c > 0 and c <= _MAX64:
+        if cc == "ult":
+            return (_iv_meet(_FULL64, (0, c - 1)), None)
+        if cc == "ule":
+            return (_iv_meet(_FULL64, (0, c)), None)
+        if cc == "ugt":
+            return (None, _iv_meet(_FULL64, (0, c)))
+        if cc == "uge":
+            return (None, _iv_meet(_FULL64, (0, c - 1)))
+    return (None, None)
+
+
+_FLIP_CC = {
+    "slt": "sgt",
+    "sle": "sge",
+    "sgt": "slt",
+    "sge": "sle",
+    "ult": "ugt",
+    "ule": "uge",
+    "ugt": "ult",
+    "uge": "ule",
+}
+
+
+def _rewrite_overflow_checks(
+    fn: ClifFunction,
+    facts: ValueFacts,
+    cfg: Optional[Dict[str, Any]],
+    applied: List[Dict[str, Any]],
+) -> bool:
+    """Pass F: eliminate sadd/ssub/smul_overflow when operand intervals prove no overflow."""
+    resolve = facts.resolve
+    producer = facts.producer
+    consts = facts.const
+    ovf_by_block: Dict[str, List[Tuple[ClifInst, str, str, str]]] = {}
+    ovf_values: List[str] = []
+    for blk_label, inst in facts.overflow_insts:
+        opc = inst.opcode
+        opb = inst._op_base
+        if opb not in ("sadd_overflow", "ssub_overflow", "smul_overflow"):
+            continue
+        if opc not in (opb, opb + ".i64"):
+            continue
+        if len(inst.results) != 2:
+            continue
+        ops = inst.operands.split(",", 1)
+        if len(ops) != 2:
+            continue
+        a, b = ops[0].strip(), ops[1].strip()
+        ovf_by_block.setdefault(blk_label, []).append((inst, a, b, opb))
+        ovf_values.append(a)
+        ovf_values.append(b)
+    if not ovf_by_block:
+        return False
+    if cfg is None:
+        cfg = _build_cfg(fn)
+
+    idx = cfg["idx"]
+    labels = cfg["labels"]
+    reachable = cfg["reachable"]
+    tin = cfg["tin"]
+    tout = cfg["tout"]
+    preds_edges_idx = cfg["preds_edges_idx"]
+    bmap = fn.block_map
+
+    def _dom_i(a: int, b: int) -> bool:
+        return a >= 0 and b >= 0 and tin[a] != -1 and tin[b] != -1 and tin[a] <= tin[b] and tout[b] <= tout[a]
+
+    # All block params metadata (cheap scan of block headers).
+    param_info = facts.param_info
+    seen_vals: Set[str] = set()
+    if not param_info:
+        relevant_params: Set[str] = set()
+    else:
+        relevant_params = set()
+        stack_vals = list(ovf_values)
+        while stack_vals:
+            v = stack_vals.pop()
+            if not v:
+                continue
+            rv = resolve(v.strip())
+            if rv in seen_vals:
+                continue
+            seen_vals.add(rv)
+            pinfo = param_info.get(rv)
+            if pinfo is not None:
+                relevant_params.add(rv)
+                pblock, pidx = pinfo
+                pbi = idx.get(pblock)
+                if pbi is None:
+                    continue
+                for edge in preds_edges_idx[pbi]:
+                    if pidx < len(edge.args):
+                        arg = edge.args[pidx].strip()
+                        if arg and resolve(arg) != rv:
+                            stack_vals.append(arg)
+                continue
+            inst = producer.get(rv)
+            if inst is None:
+                continue
+            opb = inst._op_base
+            if opb in ("band", "ushr", "uextend", "iconst"):
+                continue
+            if opb in ("iadd", "isub", "imul"):
+                ops = inst.operands.split(",")
+                if len(ops) == 2:
+                    stack_vals.append(ops[0].strip())
+                    stack_vals.append(ops[1].strip())
+            elif opb == "select":
+                ops = inst.operands.split(",")
+                if len(ops) == 3:
+                    stack_vals.append(ops[1].strip())
+                    stack_vals.append(ops[2].strip())
+
+    # Branch interval constraints (dominance-based) and per-edge refinements.
+    ref_constraints: Dict[str, List[Tuple[int, Tuple[int, int]]]] = {}
+    edge_cons: Dict[int, Tuple[str, Optional[Tuple[int, int]], Optional[Tuple[int, int]]]] = {}
+    get_edges = _term_edges
+    parse_icmp = _parse_icmp
+    for blk_label, term in facts.brif_insts:
+        blk = bmap.get(blk_label)
+        if blk is None or blk.terminator is not term:
+            continue
+        bi = idx.get(blk_label)
+        if bi is None or not reachable[bi]:
+            continue
+        edges = get_edges(blk, term)
+        if len(edges) < 2:
+            continue
+        cond = edges[0].cond or ""
+        rc = resolve(cond)
+        cond_inst = producer.get(rc)
+        if cond_inst is None:
+            continue
+        if cond_inst._op_base != "icmp":
+            continue
+        parsed = parse_icmp(cond_inst)
+        if parsed is None:
+            continue
+        cc, a, b = parsed
+        if cc not in _FLIP_CC and cc not in ("slt", "sle", "sgt", "sge", "ult", "ule", "ugt", "uge"):
+            continue
+        ra = resolve(a)
+        rb = resolve(b)
+        if ra not in seen_vals and rb not in seen_vals:
+            continue
+        ca = consts.get(ra)
+        if ca is None and ra not in consts:
+            instc = producer.get(ra)
+            if instc is not None and instc._op_base == "iconst":
+                ca = _parse_int_imm(instc.operands)
+                if ca is not None:
+                    consts[ra] = ca
+        cb = consts.get(rb)
+        if cb is None and rb not in consts:
+            instc = producer.get(rb)
+            if instc is not None and instc._op_base == "iconst":
+                cb = _parse_int_imm(instc.operands)
+                if cb is not None:
+                    consts[rb] = cb
+        var_tok: Optional[str] = None
+        ch_const: Optional[int] = None
+        if cb is not None and ca is None:
+            var_tok, ch_const = a, cb
+        elif ca is not None and cb is None:
+            var_tok, ch_const = b, ca
+            cc = _FLIP_CC.get(cc, cc)
+        if var_tok is None or ch_const is None:
+            continue
+        var_leaf = resolve(var_tok.strip())
+        if var_leaf not in seen_vals:
+            continue
+        true_iv, false_iv = _rel_arm_bounds(cc, ch_const)
+        if true_iv is None and false_iv is None:
+            continue
+        edge_cons[bi] = (var_leaf, true_iv, false_iv)
+        for target_label, arm_iv in ((edges[0].dst, true_iv), (edges[1].dst, false_iv)):
+            if arm_iv is None:
+                continue
+            target_idx = idx.get(target_label)
+            if target_idx is None or not reachable[target_idx] or target_idx == bi:
+                continue
+            unique_entry = True
+            for pe in preds_edges_idx[target_idx]:
+                q = pe.src_idx
+                if q != bi and not _dom_i(target_idx, q):
+                    unique_entry = False
+                    break
+            if unique_entry:
+                ref_constraints.setdefault(var_leaf, []).append((target_idx, arm_iv))
+
+    def _apply_constraints(leaf: str, block_idx: int, iv: Tuple[int, int]) -> Tuple[int, int]:
+        cons = ref_constraints.get(leaf)
+        if cons:
+            for target_idx, arm_iv in cons:
+                if target_idx == block_idx or _dom_i(target_idx, block_idx):
+                    iv = _iv_meet(iv, arm_iv)
+        return iv
+
+    def _const_token(tok: str) -> Optional[int]:
+        tok = tok.strip()
+        c = consts.get(tok)
+        if c is not None:
+            return c
+        rv = resolve(tok)
+        c = consts.get(rv)
+        if c is not None:
+            return c
+        p = producer.get(rv)
+        if p is not None and p._op_base == "iconst":
+            c = _parse_int_imm(p.operands)
+            if c is not None:
+                consts[rv] = c
+                return c
+        return _parse_int_imm(tok)
+
+    def interval_of(
+        v: str,
+        block_idx: int,
+        local: Dict[str, Tuple[int, int]],
+        deps: Optional[Set[str]] = None,
+        depth: int = 0,
+    ) -> Tuple[int, int]:
+        rv = resolve(v.strip())
+        cached = local.get(rv)
+        if cached is not None:
+            return cached
+        if depth > 24:
+            return _FULL64
+        if rv in param_info:
+            if rv not in relevant_params:
+                return _FULL64
+            if deps is not None:
+                deps.add(rv)
+            pblock, _pidx = param_info[rv]
+            pbi = idx.get(pblock)
+            if pbi is not None and (pbi == block_idx or _dom_i(pbi, block_idx)):
+                iv = param_iv[rv]
+            else:
+                iv = _FULL64
+            iv = _apply_constraints(rv, block_idx, iv)
+            local[rv] = iv
+            return iv
+        inst = producer.get(rv)
+        iv: Tuple[int, int] = _FULL64
+        if inst is not None:
+            opb = inst._op_base
+            if opb == "iconst":
+                c = _parse_int_imm(inst.operands)
+                if c is not None:
+                    c = _to_signed64(c)
+                    iv = (c, c)
+            elif opb == "band":
+                eq = inst.operands.find(",")
+                if eq != -1:
+                    mask = _const_token(inst.operands[eq + 1 :])
+                    if mask is not None and 0 <= mask <= 0x7FFFFFFF:
+                        iv = (0, mask)
+            elif opb == "ushr":
+                eq = inst.operands.find(",")
+                if eq != -1:
+                    sh = _const_token(inst.operands[eq + 1 :])
+                    if sh is not None and 1 <= sh <= 63:
+                        iv = (0, (1 << (64 - sh)) - 1)
+            elif opb in ("iadd", "isub", "imul"):
+                eq = inst.operands.find(",")
+                if eq != -1:
+                    a = inst.operands[:eq].strip()
+                    b = inst.operands[eq + 1 :].strip()
+                    ia = interval_of(a, block_idx, local, deps, depth + 1)
+                    ib = interval_of(b, block_idx, local, deps, depth + 1)
+                    if opb == "iadd":
+                        iv = _iv_add(ia, ib)
+                    elif opb == "isub":
+                        iv = _iv_sub(ia, ib)
+                    else:
+                        iv = _iv_mul(ia, ib)
+            elif opb == "uextend":
+                if inst.opcode in ("uextend.i64", "uextend"):
+                    iv = (0, 0xFFFFFFFF)
+            elif opb == "select":
+                parts = inst.operands.split(",")
+                if len(parts) == 3:
+                    ia = interval_of(parts[1].strip(), block_idx, local, deps, depth + 1)
+                    ib = interval_of(parts[2].strip(), block_idx, local, deps, depth + 1)
+                    iv = _iv_hull(ia, ib)
+            else:
+                iv = _FULL64
+        else:
+            c = _parse_int_imm(v)
+            if c is not None:
+                c = _to_signed64(c)
+                iv = (c, c)
+        iv = _apply_constraints(rv, block_idx, iv)
+        local[rv] = iv
+        return iv
+
+    param_iv: Dict[str, Tuple[int, int]] = {pv: _FULL64 for pv in relevant_params}
+    if relevant_params:
+        entry_idx = idx.get(cfg["entry"], 0)
+        rev_deps: Dict[str, List[str]] = {}
+        rev_seen: Dict[str, Set[str]] = {}
+
+        def eval_param(pv: str, deps: Optional[Set[str]] = None) -> Tuple[int, int]:
+            pblock, pidx = param_info[pv]
+            pbi = idx.get(pblock)
+            if pbi is None or not reachable[pbi] or pbi == entry_idx:
+                return _FULL64
+            hull: Optional[Tuple[int, int]] = None
+            for edge in preds_edges_idx[pbi]:
+                pi = edge.src_idx
+                if not reachable[pi]:
+                    continue
+                if pidx < len(edge.args):
+                    arg = edge.args[pidx]
+                    arg_leaf = resolve(arg.strip())
+                    if arg_leaf == pv:
+                        continue
+                    local: Dict[str, Tuple[int, int]] = {}
+                    iv = interval_of(arg, pi, local, deps)
+                    ec = edge_cons.get(pi)
+                    if ec is not None:
+                        var_leaf, true_iv, false_iv = ec
+                        arm = true_iv if edge.kind == "true" else (false_iv if edge.kind == "false" else None)
+                        if arg_leaf == var_leaf and arm is not None:
+                            iv = _iv_meet(iv, arm)
+                else:
+                    iv = _FULL64
+                hull = iv if hull is None else _iv_hull(hull, iv)
+            if hull is None:
+                return _FULL64
+            return hull
+
+        work: List[str] = list(relevant_params)
+        in_work: Set[str] = set(work)
+        wi = 0
+        updates = 0
+        max_updates = max(2000, 8 * len(relevant_params))
+        while wi < len(work) and updates < max_updates:
+            pv = work[wi]
+            wi += 1
+            in_work.discard(pv)
+            deps: Set[str] = set()
+            new = eval_param(pv, deps)
+            for d in deps:
+                if d != pv:
+                    rs = rev_seen.setdefault(d, set())
+                    if pv not in rs:
+                        rs.add(pv)
+                        rev_deps.setdefault(d, []).append(pv)
+            if new != param_iv[pv]:
+                param_iv[pv] = new
+                updates += 1
+                for dep in rev_deps.get(pv, ()):
+                    if dep not in in_work:
+                        in_work.add(dep)
+                        work.append(dep)
+            if wi > 64 and wi * 2 > len(work):
+                del work[:wi]
+                wi = 0
+
+    # Rewrite proven-safe overflow ops.
+    changed = False
+    known_zero: Set[str] = set()
+    for blk_label, entries in ovf_by_block.items():
+        blk = bmap.get(blk_label)
+        if blk is None:
+            continue
+        bi = idx.get(blk_label)
+        if bi is None or not reachable[bi]:
+            continue
+        local: Dict[str, Tuple[int, int]] = {}
+        entry_map: Dict[int, Tuple[ClifInst, str, str, str]] = {
+            id(inst): (inst, a, b, opb) for inst, a, b, opb in entries
+        }
+        new_insts: List[ClifInst] = []
+        block_changed = False
+        for inst in blk.insts:
+            ent = entry_map.get(id(inst))
+            if ent is None:
+                new_insts.append(inst)
+                continue
+            inst, a, b, opb = ent
+            ia = interval_of(a, bi, local)
+            ib = interval_of(b, bi, local)
+            if opb == "sadd_overflow":
+                lo, hi = ia[0] + ib[0], ia[1] + ib[1]
+                repl = "iadd.i64" if "." in inst.opcode else "iadd"
+            elif opb == "ssub_overflow":
+                lo, hi = ia[0] - ib[1], ia[1] - ib[0]
+                repl = "isub.i64" if "." in inst.opcode else "isub"
+            else:
+                p1 = ia[0] * ib[0]
+                p2 = ia[0] * ib[1]
+                p3 = ia[1] * ib[0]
+                p4 = ia[1] * ib[1]
+                lo = min(p1, p2, p3, p4)
+                hi = max(p1, p2, p3, p4)
+                repl = "imul.i64" if "." in inst.opcode else "imul"
+            if not (_MIN64 <= lo and hi <= _MAX64):
+                new_insts.append(inst)
+                continue
+            res, ovf = inst.results[0], inst.results[1]
+            new_res = ClifInst.parse(f"{res} = {repl} {a}, {b}")
+            new_ovf = ClifInst.parse(f"{ovf} = iconst.i8 0")
+            facts.producer[res] = new_res
+            facts.producer[ovf] = new_ovf
+            facts.def_block[res] = blk.label
+            facts.def_block[ovf] = blk.label
+            new_insts.append(new_res)
+            new_insts.append(new_ovf)
+            block_changed = True
+            known_zero.add(ovf)
+            changed = True
+            applied.append(
+                {
+                    "kind": "overflow_check_elimination",
+                    "rule": "range_proven_overflow_check_elimination",
+                    "block": blk.label,
+                    "op": inst.opcode,
+                    "result": res,
+                    "overflow_result": ovf,
+                    "operand_a_range": [ia[0], ia[1]],
+                    "operand_b_range": [ib[0], ib[1]],
+                    "branches_removed": 0,
+                    "overflow_checks_eliminated": 1,
+                    "description": (
+                        f"proved [{ia[0]},{ia[1]}] and [{ib[0]},{ib[1]}] cannot "
+                        f"overflow {opb}; replaced {inst.opcode} {res} with {repl}"
+                    ),
+                }
+            )
+        if block_changed:
+            blk.insts = new_insts
+            blk.invalidate()
+        # Fold `brif ovf, ...` in this block to the false (ok) arm.
+        if known_zero:
+            term = blk.terminator
+            if term is not None and term._op_base == "brif":
+                edges = _term_edges(blk, term)
+                if len(edges) >= 2:
+                    cond = edges[0].cond or ""
+                    rc = resolve(cond)
+                    if cond in known_zero or rc in known_zero:
+                        false_spec = edges[1].target_spec
+                        false_label = edges[1].dst
+                        term_idx = -1
+                        for j in range(len(blk.insts) - 1, -1, -1):
+                            if blk.insts[j] is term:
+                                term_idx = j
+                                break
+                        if term_idx >= 0:
+                            blk.insts[term_idx] = ClifInst.parse("jump " + false_spec)
+                            blk.invalidate()
+                            changed = True
+                            applied.append(
+                                {
+                                    "kind": "overflow_branch_fold",
+                                    "rule": "range_proven_overflow_check_elimination",
+                                    "block": blk.label,
+                                    "fold_to": false_label,
+                                    "branches_removed": 1,
+                                    "description": (
+                                        f"folded overflow brif on constant-zero {cond} "
+                                        f"in {blk.label} to {false_label}"
+                                    ),
+                                }
+                            )
+    if changed:
+        for v in known_zero:
+            facts.const[v] = 0
+        fn._block_map = {b.label: b for b in fn.blocks}
+    return changed
+
+
+# ---------------------------------------------------------------------------
+# Pass H: dead unreachable block + dead instruction pruning
+# ---------------------------------------------------------------------------
+
+def _prune_unreachable_blocks(fn: ClifFunction, applied: List[Dict[str, Any]]) -> bool:
+    if not fn.blocks:
+        return False
+    bmap = fn.block_map
+    entry = "block0" if "block0" in bmap else fn.blocks[0].label
+    reachable: Set[str] = set()
+    stack = [entry]
+    while stack:
+        lab = stack.pop()
+        if lab in reachable:
+            continue
+        blk = bmap.get(lab)
+        if blk is None:
+            continue
+        reachable.add(lab)
+        for e in _term_edges(blk):
+            if e.dst in bmap and e.dst not in reachable:
+                stack.append(e.dst)
+    dead = [b for b in fn.blocks if b.label not in reachable]
+    if not dead:
+        return False
+    cold_removed = sum(1 for b in dead if b.cold)
+    dead_branches = 0
+    dead_loads = 0
+    for b in dead:
+        for inst in b.code_insts:
+            opb = inst._op_base
+            if opb == "brif":
+                dead_branches += 1
+            elif opb == "load" or opb == "uload" or opb.startswith("load") or opb.startswith("uload"):
+                dead_loads += 1
+    fn.blocks = [b for b in fn.blocks if b.label in reachable]
+    fn._block_map = {b.label: b for b in fn.blocks}
+    applied.append(
+        {
+            "kind": "dead_block_prune",
+            "rule": "dead_unreachable_block_pruning",
+            "blocks_removed": len(dead),
+            "cold_blocks_removed": cold_removed,
+            "dead_cold_blocks_removed": cold_removed,
+            "dead_blocks_removed": len(dead) - cold_removed,
+            "branches_removed": dead_branches,
+            "loads_removed": dead_loads,
+            "description": (
+                f"pruned {len(dead)} unreachable block(s) "
+                f"({cold_removed} cold) from {entry} CFG"
+            ),
+        }
+    )
+    return True
+
+
+def _prune_dead_instructions(
+    fn: ClifFunction,
+    applied: Optional[List[Dict[str, Any]]] = None,
+    keep_values: Optional[Set[str]] = None,
+    facts: Optional[ValueFacts] = None,
+    compact: bool = True,
+) -> int:
+    """Mark-sweep dead pure instructions; never drops side-effecting ops."""
+    blocks = fn.blocks
+    if not blocks:
+        return 0
+    operands_all = [inst.operands for blk in blocks for inst in blk.code_insts]
+    token_stream = " ".join(operands_all)
+    if token_stream:
+        toks = token_stream.translate(_OPERAND_TRANS).split()
+        use_count: Counter = Counter([t for t in toks if t[0] == "v"])
+    else:
+        use_count = Counter()
+    if keep_values is not None:
+        for kv in keep_values:
+            use_count[kv] = use_count.get(kv, 0) + 1
+    else:
+        for blk in blocks:
+            for inst in blk.alias_insts:
+                if inst.alias_target:
+                    target = inst.alias_target
+                    use_count[target] = use_count.get(target, 0) + 1
+
+    producer: Dict[str, ClifInst]
+    if facts is not None:
+        producer = facts.producer
+        def_block: Optional[Dict[str, str]] = facts.def_block
+    else:
+        producer = {}
+        def_block = {}
+        bmap0 = fn.block_map
+        for blk in blocks:
+            for inst in blk.code_insts:
+                for r in inst.results:
+                    producer[r] = inst
+                    def_block[r] = blk.label
+    bmap = fn.block_map
+    use_get = use_count.get
+    is_pure = _is_pure_instance
+    # Values with a definition but zero uses (set difference done in C).
+    if use_count:
+        unused_values = producer.keys() - use_count.keys()
+    else:
+        unused_values = producer.keys()
+    removed: Set[ClifInst] = set()
+    in_queue: Set[ClifInst] = set()
+    queue: List[ClifInst] = []
+    for v in unused_values:
+        dinst = producer.get(v)
+        if dinst is None or dinst.is_alias or not dinst.results:
+            continue
+        if def_block is not None:
+            dl = def_block.get(v)
+            if dl is not None and dl not in bmap:
+                continue
+        if not is_pure(dinst):
+            continue
+        if dinst in in_queue:
+            continue
+        # all results must currently be unused
+        dok = True
+        for r in dinst.results:
+            if use_get(r, 0):
+                dok = False
+                break
+        if dok:
+            in_queue.add(dinst)
+            queue.append(dinst)
+    any_removed = False
+    touched_blocks: Optional[Set[str]] = set()
+    qi = 0
+    while qi < len(queue):
+        inst = queue[qi]
+        qi += 1
+        in_queue.discard(inst)
+        if inst in removed:
+            continue
+        rs = inst.results
+        ok = True
+        for r in rs:
+            if use_get(r, 0):
+                ok = False
+                break
+        if not ok:
+            continue
+        removed.add(inst)
+        any_removed = True
+        if touched_blocks is not None and def_block is not None:
+            dl = def_block.get(rs[0]) if rs else None
+            if dl is not None:
+                touched_blocks.add(dl)
+            else:
+                touched_blocks = None
+        elif def_block is None:
+            touched_blocks = None
+        for v in inst.uses_values():
+            cur = use_get(v, 0)
+            if cur <= 0:
+                continue
+            cur -= 1
+            if cur > 0:
+                use_count[v] = cur
+                continue
+            use_count.pop(v, None)
+            dinst = producer.get(v)
+            if dinst is None or dinst.is_alias:
+                continue
+            if dinst in removed or dinst in in_queue:
+                continue
+            if def_block is not None:
+                dl = def_block.get(v)
+                if dl is not None and dl not in bmap:
+                    continue
+            if not is_pure(dinst) or not dinst.results:
+                continue
+            dok = True
+            for r in dinst.results:
+                if use_get(r, 0):
+                    dok = False
+                    break
+            if dok:
+                in_queue.add(dinst)
+                queue.append(dinst)
+        if qi > 64 and qi * 2 > len(queue):
+            del queue[:qi]
+            qi = 0
+    if not any_removed:
+        return 0
+    dead_insts = 0
+    if not compact:
+        # Streaming mode for propose (DCE is the final pass): blank the raw text
+        # so render skips dead instructions without a full block-list rewrite.
+        for inst in removed:
+            inst.raw = ""
+            dead_insts += 1
+    else:
+        if touched_blocks is not None:
+            target_blocks = [bmap[lab] for lab in touched_blocks if lab in bmap]
+        else:
+            target_blocks = blocks
+        for blk in target_blocks:
+            old = blk.insts
+            if not old:
+                continue
+            changed = False
+            for inst in old:
+                if inst in removed:
+                    changed = True
+                    dead_insts += 1
+            if changed:
+                blk.insts = [inst for inst in old if inst not in removed]
+                blk.invalidate()
+    total = dead_insts
+    if total:
+        fn._block_map = {b.label: b for b in fn.blocks}
+        if applied is not None:
+            applied.append(
+                {
+                    "kind": "dead_instruction_prune",
+                    "rule": "dead_pure_instruction_pruning",
+                    "dead_instructions_removed": dead_insts,
+                    "dead_aliases_removed": 0,
+                    "dead_pure_instructions_removed": dead_insts,
+                    "description": f"removed {dead_insts} dead pure instruction(s)",
+                }
+            )
+    return total
 
 
 def _reachable_avoiding(
@@ -2319,7 +4223,11 @@ def _reachable_avoiding(
 
 
 def _rewrite_loop_tag_hoist(
-    fn: ClifFunction, applied: List[Dict[str, Any]]
+    fn: ClifFunction,
+    applied: List[Dict[str, Any]],
+    facts: Optional[ValueFacts] = None,
+    cfg: Optional[Dict[str, Any]] = None,
+    checks: Optional[List[CheckInfo]] = None,
 ) -> bool:
     """Peel/hoist a loop-header invariant tag check into a pre-header guard.
 
@@ -2328,8 +4236,10 @@ def _rewrite_loop_tag_hoist(
         entry -> H (pre-header guard, checks once) --true--> H_fast(args)
         back-edges -> H_fast (tag-check-free fast loop header, ... -> body)
     """
-    facts = ValueFacts(fn)
-    checks = _extract_checks(fn, facts)
+    if facts is None:
+        facts = ValueFacts(fn)
+    if checks is None:
+        checks = _extract_checks(fn, facts)
     bmap = fn.block_map
     pre_candidates = []
     for ch in checks:
@@ -2344,14 +4254,15 @@ def _rewrite_loop_tag_hoist(
         pre_candidates.append(ch)
     if not pre_candidates:
         return False
-    cfg = _build_cfg(fn)
+    if cfg is None:
+        cfg = _build_cfg(fn)
     entry_label = cfg["entry"]
 
     for ch in pre_candidates:
         blk = bmap.get(ch.block)
         if blk is None or ch.block == entry_label:
             continue
-        bedges = cfg["backedges"].get(ch.block, [])
+        bedges = _cfg_backedges_into(cfg, ch.block)
         if not bedges:
             continue
         param_idx: Optional[int] = None
@@ -2398,11 +4309,11 @@ def _rewrite_loop_tag_hoist(
                 for u in inst.uses_values():
                     work.append(u)
         alias_indices: List[int] = [
-            i for i, inst in enumerate(orig_insts) if inst.is_alias and inst.code
+            i for i, inst in enumerate(orig_insts) if inst.is_alias and inst.opcode
         ]
         safe_header = True
         for idx, inst in enumerate(orig_insts):
-            if not inst.code or inst is term:
+            if not inst.opcode or inst is term:
                 continue
             if inst.is_alias or idx in chain_inst_ids:
                 continue
@@ -2421,7 +4332,7 @@ def _rewrite_loop_tag_hoist(
         true_label, true_args = _parse_block_spec(true_spec)
         if true_label == ch.block:
             continue
-        body_nodes = set(cfg["loop_nodes"].get(ch.block, set())) - {ch.block}
+        body_nodes = _loop_nodes_for_header(cfg, ch.block) - {ch.block}
         if not body_nodes:
             continue
         rename_blocks = _reachable_avoiding(fn, true_label, {ch.block})
@@ -2477,7 +4388,7 @@ def _rewrite_loop_tag_hoist(
         # Pre-header guard block keeps original label/params/aliases/check chain.
         guard_insts: List[ClifInst] = []
         for idx, inst in enumerate(orig_insts):
-            if not inst.code or inst is term:
+            if not inst.opcode or inst is term:
                 continue
             guard_insts.append(ClifInst.parse(inst.raw))
         old_param_arg_str = ", ".join(old_params)
@@ -2486,13 +4397,14 @@ def _rewrite_loop_tag_hoist(
             ClifInst.parse(f"brif {ch.cond}, {new_true_spec}, {false_spec}")
         )
         blk.insts = guard_insts
+        blk.invalidate()
 
         # Fast loop header: fresh params + fresh aliases + jump to true target.
         fast_lines: List[str] = []
         for old_a, new_a in zip(old_aliases, fresh_alias_names):
             # recover alias target from facts.aliases (resolved to final target may
             # differ for chained aliases; use raw alias line target)
-            target = facts.aliases.get(old_a)
+            target = facts.resolve(old_a)
             if target is None:
                 # find raw alias line target token
                 for i in alias_indices:
@@ -2534,22 +4446,24 @@ def _rewrite_loop_tag_hoist(
             if b.label not in rename_blocks:
                 continue
             for i, inst in enumerate(b.insts):
-                if not inst.code:
+                if not inst.opcode:
                     continue
                 if any(v in rename_map for v in inst.uses_values()):
                     b.insts[i] = ClifInst.parse(
                         _replace_values_in_code(inst.raw, rename_map)
                     )
+                    b.invalidate()
             term_b = b.terminator
             if term_b is not None:
                 edges_b = _term_edges(b)
                 if any(e.dst == ch.block for e in edges_b):
                     for i in range(len(b.insts) - 1, -1, -1):
-                        if b.insts[i].code and not b.insts[i].is_alias:
+                        if b.insts[i].opcode and not b.insts[i].is_alias:
                             new_raw = re.sub(
                                 rf"\b{re.escape(ch.block)}\b", fast_label, b.insts[i].raw
                             )
                             b.insts[i] = ClifInst.parse(new_raw)
+                            b.invalidate()
                             break
         h_idx = next(i for i, b in enumerate(fn.blocks) if b.label == ch.block)
         fn.blocks.insert(h_idx + 1, fast_blk)
@@ -2575,69 +4489,135 @@ def _rewrite_loop_tag_hoist(
 
 
 def _rewrite_duplicate_loads(
-    fn: ClifFunction, applied: List[Dict[str, Any]]
+    fn: ClifFunction,
+    applied: List[Dict[str, Any]],
+    facts: Optional[ValueFacts] = None,
 ) -> bool:
-    facts = ValueFacts(fn)
-    changed = False
-    for blk in fn.blocks:
-        avail: Dict[Tuple[Any, ...], str] = {}
-        i = 0
-        while i < len(blk.insts):
-            inst = blk.insts[i]
-            if not inst.code or inst.is_alias:
-                i += 1
-                continue
-            op = inst.op_base
-            if op.startswith("store") or op.startswith("call") or op.startswith("return_call") or op.startswith("atomic"):
-                avail.clear()
-                i += 1
-                continue
-            lkey = _parse_load_info(inst, facts)
-            if lkey is None or not inst.results:
-                i += 1
-                continue
-            key = lkey[0]
-            rv = inst.results[0]
-            if key in avail and avail[key] != rv:
-                canonical = avail[key]
-                mapping = {rv: canonical}
-                # Replace all uses of the duplicate load result across the function.
-                for b in fn.blocks:
-                    for j, other in enumerate(b.insts):
-                        if b is blk and j == i:
-                            continue
-                        if not other.code:
-                            continue
-                        if any(v in mapping for v in other.uses_values()):
-                            b.insts[j] = ClifInst.parse(
-                                _replace_values_in_code(other.raw, mapping)
-                            )
-                # Remove the duplicate load instruction.
-                del blk.insts[i]
-                applied.append(
-                    {
-                        "kind": "duplicate_load_cse",
-                        "rule": "intra_block_duplicate_load_cse",
-                        "block": blk.label,
-                        "canonical": canonical,
-                        "duplicate": rv,
-                        "address": f"{key[2]}+{key[3]}",
-                        "loads_removed": 1,
-                        "description": (
-                            f"replaced duplicate load {rv} with {canonical} in "
-                            f"{blk.label} at {key[2]}+{key[3]}"
-                        ),
-                    }
-                )
-                changed = True
-                # Don't increment i; next instruction shifted into i.
-                continue
-            elif rv not in avail.values():
-                avail[key] = rv
-            i += 1
-    if changed:
-        fn._block_map = {b.label: b for b in fn.blocks}
-    return changed
+    if facts is None:
+        facts = ValueFacts(fn)
+    mapping: Dict[str, str] = {}
+    remove_ids: Set[int] = set()
+    removes_by_block: Dict[str, Set[int]] = {}
+    changes: List[Tuple[ClifBlock, str, str, Tuple[Any, ...]]] = []
+    resolve = facts.resolve
+    parse_imm = _parse_int_imm
+    avail: Dict[Tuple[Any, ...], str] = {}
+    avail_rvs: Set[str] = set()
+    cur_blk_label: Optional[str] = None
+    for blk_label, inst in facts.mem_insts:
+        if blk_label != cur_blk_label:
+            avail.clear()
+            avail_rvs.clear()
+            cur_blk_label = blk_label
+        op = inst._op_base
+        if op.startswith("store") or op.startswith("call") or op.startswith("return_call") or op.startswith("atomic"):
+            avail.clear()
+            avail_rvs.clear()
+            continue
+        if not inst.results:
+            continue
+        operands = inst.operands
+        sp = operands.rfind(" ")
+        if sp == -1:
+            addr_tok = operands
+            flags = ""
+        else:
+            addr_tok = operands[sp + 1 :]
+            flags = operands[:sp]
+        plus = addr_tok.find("+", 1)
+        minus = addr_tok.find("-", 1)
+        if plus != -1:
+            base_tok = addr_tok[:plus]
+            off = parse_imm(addr_tok[plus + 1 :]) or 0
+        elif minus != -1:
+            base_tok = addr_tok[:minus]
+            off = -(parse_imm(addr_tok[minus + 1 :]) or 0)
+        else:
+            base_tok = addr_tok
+            off = 0
+        if base_tok[:1] != "v":
+            continue
+        base = resolve(base_tok)
+        key = (inst.opcode, flags, base, off)
+        rv = inst.results[0]
+        if key in avail and avail[key] != rv:
+            canonical = avail[key]
+            mapping[rv] = canonical
+            iid = id(inst)
+            remove_ids.add(iid)
+            removes_by_block.setdefault(blk_label, set()).add(iid)
+            changes.append((fn.block_map[blk_label], canonical, rv, key))
+        elif rv not in avail_rvs:
+            avail[key] = rv
+            avail_rvs.add(rv)
+    if not changes:
+        return False
+    if mapping:
+        # Resolve any chains defensively (canonical normally never a duplicate).
+        for k in list(mapping):
+            cur = mapping[k]
+            seen = 0
+            while cur in mapping and seen < 64:
+                cur = mapping[cur]
+                seen += 1
+            mapping[k] = cur
+        keys = list(mapping.keys())
+        key_pat = re.compile(r"\b(?:" + "|".join(re.escape(k) for k in keys) + r")\b")
+        key_search = key_pat.search
+        for b in fn.blocks:
+            new_insts: Optional[List[ClifInst]] = None
+            rset = removes_by_block.get(b.label)
+            for idx, inst in enumerate(b.insts):
+                repl: Optional[ClifInst] = None
+                drop = False
+                if rset is not None and id(inst) in rset:
+                    drop = True
+                elif inst.is_alias:
+                    if inst.alias_target in mapping:
+                        raw = inst.raw
+                        nr = _replace_values_in_code(raw, mapping)
+                        if nr != raw:
+                            repl = ClifInst.parse(nr)
+                elif inst.opcode:
+                    opnds = inst.operands
+                    if opnds and "v" in opnds and key_search(opnds):
+                        raw = inst.raw
+                        nr = _replace_values_in_code(raw, mapping)
+                        if nr != raw:
+                            repl = ClifInst.parse(nr)
+                if drop or repl is not None:
+                    if new_insts is None:
+                        new_insts = b.insts[:idx]
+                    if repl is not None:
+                        new_insts.append(repl)
+                elif new_insts is not None:
+                    new_insts.append(inst)
+            if new_insts is not None:
+                b.insts = new_insts
+                b.invalidate()
+    else:
+        for b in fn.blocks:
+            if any(id(i) in remove_ids for i in b.insts):
+                b.insts = [i for i in b.insts if id(i) not in remove_ids]
+                b.invalidate()
+    for blk, canonical, rv, key in changes:
+        applied.append(
+            {
+                "kind": "duplicate_load_cse",
+                "rule": "intra_block_duplicate_load_cse",
+                "block": blk.label,
+                "canonical": canonical,
+                "duplicate": rv,
+                "address": f"{key[2]}+{key[3]}",
+                "loads_removed": 1,
+                "description": (
+                    f"replaced duplicate load {rv} with {canonical} in "
+                    f"{blk.label} at {key[2]}+{key[3]}"
+                ),
+            }
+        )
+    fn._block_map = {b.label: b for b in fn.blocks}
+    return True
 
 
 def _call_verify_clif_equiv(
@@ -2694,7 +4674,7 @@ def _call_verify_clif_equiv(
                 pass
 
 
-def propose_clif_rewrites(
+def _propose_clif_rewrites_impl(
     fn_rec: Dict[str, Any] | ClifFunction | str,
     *,
     verify: bool = False,
@@ -2703,26 +4683,24 @@ def propose_clif_rewrites(
     enable_dominated: bool = True,
     enable_loop_hoist: bool = True,
     enable_load_cse: bool = True,
+    enable_tag_propagation: bool = True,
+    enable_overflow_elim: bool = True,
+    enable_dead_prune: bool = True,
     max_passes: int = 4,
 ) -> Dict[str, Any]:
-    """Propose structured CLIF rewrites for one function record.
-
-    Returns the exact `--clif-rewrites` JSONL schema:
-      {"fn_id", "name", "clif_hash", "clif_ir", "rewrites_applied",
-       "branches_removed", "loads_removed"}
-    """
+    parse_fn = parse_clif_function
     if isinstance(fn_rec, ClifFunction):
         orig_text = fn_rec.to_clif_ir()
         name = fn_rec.name
         fn_id = fn_rec.fn_id
         input_hash = sha256_clif_hash(orig_text)
-        fn = parse_clif_function(orig_text, name=name, fn_id=fn_id)
+        fn = parse_fn(orig_text, name=name, fn_id=fn_id)
     elif isinstance(fn_rec, str):
         orig_text = fn_rec.strip("\n")
         name = ""
         fn_id = ""
         input_hash = sha256_clif_hash(orig_text)
-        fn = parse_clif_function(orig_text, name=name, fn_id=fn_id)
+        fn = parse_fn(orig_text, name=name, fn_id=fn_id)
     else:
         if "clif_ir" not in fn_rec:
             raise ValueError("fn_rec missing required 'clif_ir' key")
@@ -2730,43 +4708,136 @@ def propose_clif_rewrites(
         name = fn_rec.get("name", "")
         fn_id = fn_rec.get("fn_id", "")
         input_hash = fn_rec.get("clif_hash") or sha256_clif_hash(orig_text)
-        fn = parse_clif_function(orig_text, name=name, fn_id=fn_id)
+        fn = parse_fn(orig_text, name=name, fn_id=fn_id)
 
-    orig_stats = _clif_stats_from_fn(fn)
     applied: List[Dict[str, Any]] = []
+    changed_any = False
+    if enable_dead_prune and max_passes > 0:
+        if _prune_unreachable_blocks(fn, applied):
+            changed_any = True
+    facts: Optional[ValueFacts] = None
+    cfg: Optional[Dict[str, Any]] = None
+    checks: Optional[List[CheckInfo]] = None
+    alias_keep: Set[str] = set()
 
-    def reparse() -> ClifFunction:
-        return parse_clif_function(
-            fn.to_clif_ir(), name=fn.name, fn_id=fn.fn_id
-        )
+    def ensure_facts() -> ValueFacts:
+        nonlocal facts
+        if facts is None:
+            facts = ValueFacts(fn)
+            alias_keep.update(facts.aliases.values())
+        return facts
 
-    # (a) Branch-diamond / constant-return tree -> branchless select.
+    def ensure_cfg() -> Dict[str, Any]:
+        nonlocal cfg
+        if cfg is None:
+            cfg = _build_cfg(fn)
+        return cfg
+
+    def ensure_checks() -> List[CheckInfo]:
+        nonlocal checks
+        if checks is None:
+            checks = _extract_checks(fn, ensure_facts())
+        return checks
+
+    def invalidate_facts() -> None:
+        nonlocal facts, cfg, checks
+        facts = None
+        cfg = None
+        checks = None
+
+    def invalidate_cfg_checks() -> None:
+        nonlocal cfg, checks
+        cfg = None
+        checks = None
+
+    dce_clean = False
+    dominated_changed = False
+
+    # (a) Branch-diamond / constant-return tree -> branchless select (Pass A+G).
     if enable_select and max_passes > 0:
-        if _rewrite_select_diamonds(fn, applied):
-            fn = reparse()
+        if _rewrite_select_diamonds(fn, applied, ensure_facts(), ensure_cfg()):
+            changed_any = True
+            invalidate_facts()
 
-    # (b) Dominated duplicate tag/value check elimination.
+    # (b) Dominated duplicate tag/value check elimination (Pass B).
     if enable_dominated and max_passes > 0:
-        if _rewrite_dominated_duplicate_checks(fn, applied):
-            fn = reparse()
+        checks_cur = ensure_checks()
+        if len(checks_cur) >= 2:
+            cfg_cur = ensure_cfg()
+            if _rewrite_dominated_duplicate_checks(
+                fn, applied, ensure_facts(), cfg_cur, checks_cur, alias_keep
+            ):
+                changed_any = True
+                # Dominated folding only swaps terminators; filtered checks, SSA
+                # facts and the (slightly conservative) CFG remain sound for E/F.
+                dominated_changed = True
 
-    # (c) Loop-invariant tag-check hoisting (peeling). May apply to multiple
+    # (e) Global block-param tag-fact propagation + branch folding (Pass E).
+    if enable_tag_propagation and max_passes > 0:
+        ensure_facts()
+        for _ in range(max_passes):
+            checks_cur = ensure_checks()
+            if not checks_cur:
+                break
+            cfg_cur = ensure_cfg()
+            if not _rewrite_global_tag_propagation(
+                fn, checks_cur, facts, cfg_cur, applied  # type: ignore[arg-type]
+            ):
+                break
+            changed_any = True
+            dce_clean = False
+            # Only CFG edges changed (brif -> jump); old CFG dominance is a sound
+            # conservative over-approximation for further folding/range analysis.
+            checks = None
+
+    # (c) Loop-invariant tag-check hoisting (Pass C). May apply to multiple
     # independent loop headers; iterate with a bounded pass count.
     if enable_loop_hoist and max_passes > 0:
         for _ in range(max_passes * 2):
-            if not _rewrite_loop_tag_hoist(fn, applied):
+            if not _rewrite_loop_tag_hoist(
+                fn, applied, ensure_facts(), cfg, ensure_checks()
+            ):
                 break
-            fn = reparse()
+            changed_any = True
+            dce_clean = False
+            invalidate_facts()
 
-    # (d) Intra-block duplicate load CSE.
+    # (d) Intra-block duplicate load CSE (Pass D).
     if enable_load_cse and max_passes > 0:
-        if _rewrite_duplicate_loads(fn, applied):
-            fn = reparse()
+        if _rewrite_duplicate_loads(fn, applied, ensure_facts()):
+            changed_any = True
+            dce_clean = False
+            # Facts remain valid enough for interval/constant queries in Pass F.
 
-    final_text = fn.to_clif_ir()
-    final_stats = _clif_stats_from_fn(parse_clif_function(final_text, name=name, fn_id=fn_id))
-    branches_removed = max(0, orig_stats["branches"] - final_stats["branches"])
-    loads_removed = max(0, orig_stats["loads"] - final_stats["loads"])
+    # (f) Range-proven overflow-check elimination (Pass F).
+    if enable_overflow_elim and max_passes > 0:
+        if _rewrite_overflow_checks(fn, ensure_facts(), cfg, applied):
+            changed_any = True
+            dce_clean = False
+
+    # (h) Dead unreachable block & dead pure instruction pruning (Pass H).
+    if enable_dead_prune and max_passes > 0:
+        if _prune_unreachable_blocks(fn, applied):
+            changed_any = True
+            dce_clean = False
+            invalidate_facts()
+        if not dce_clean:
+            if dominated_changed:
+                # Preserve v1 dominated-check rewrite list contract (dead chain
+                # cleanup stays implicit; dead cold blocks are still reported).
+                if _prune_dead_instructions(fn, None, alias_keep, facts, compact=False):
+                    changed_any = True
+                    invalidate_facts()
+            elif _prune_dead_instructions(fn, applied, alias_keep, facts, compact=False):
+                changed_any = True
+                invalidate_facts()
+
+    if changed_any:
+        final_text = fn.to_clif_ir()
+    else:
+        final_text = orig_text
+    branches_removed = sum(int(a.get("branches_removed", 0)) for a in applied)
+    loads_removed = sum(int(a.get("loads_removed", 0)) for a in applied)
 
     out: Dict[str, Any] = {
         "fn_id": fn_id,
@@ -2782,6 +4853,94 @@ def propose_clif_rewrites(
             orig_text, final_text, verifier=verifier
         )
     return out
+
+
+def propose_clif_rewrites(
+    fn_rec: Dict[str, Any] | ClifFunction | str,
+    *,
+    verify: bool = False,
+    verifier: Any = None,
+    enable_select: bool = True,
+    enable_dominated: bool = True,
+    enable_loop_hoist: bool = True,
+    enable_load_cse: bool = True,
+    enable_tag_propagation: bool = True,
+    enable_overflow_elim: bool = True,
+    enable_dead_prune: bool = True,
+    max_passes: int = 4,
+) -> Dict[str, Any]:
+    """Propose structured CLIF rewrites for one function record.
+
+    Returns the exact `--clif-rewrites` JSONL schema:
+      {"fn_id", "name", "clif_hash", "clif_ir", "rewrites_applied",
+       "branches_removed", "loads_removed"}
+    """
+    was = gc.isenabled()
+    if was:
+        gc.disable()
+    try:
+        return _propose_clif_rewrites_impl(
+            fn_rec,
+            verify=verify,
+            verifier=verifier,
+            enable_select=enable_select,
+            enable_dominated=enable_dominated,
+            enable_loop_hoist=enable_loop_hoist,
+            enable_load_cse=enable_load_cse,
+            enable_tag_propagation=enable_tag_propagation,
+            enable_overflow_elim=enable_overflow_elim,
+            enable_dead_prune=enable_dead_prune,
+            max_passes=max_passes,
+        )
+    finally:
+        if was:
+            gc.enable()
+
+
+_PAR_RECS: Optional[Sequence[Any]] = None
+_PAR_KW: Dict[str, Any] = {}
+
+
+def _parallel_rewrite_index(i: int) -> Dict[str, Any]:
+    assert _PAR_RECS is not None
+    return propose_clif_rewrites(_PAR_RECS[i], **_PAR_KW)
+
+
+def rewrite_clif_records(
+    records: Sequence[Any],
+    *,
+    workers: Optional[int] = None,
+    **kwargs: Any,
+) -> List[Dict[str, Any]]:
+    """Rewrite a batch of records, optionally across forked worker processes.
+
+    Order is preserved. Falls back to sequential rewriting on unsupported
+    platforms or when the batch is tiny.
+    """
+    n = len(records)
+    if workers is None:
+        workers = min(12, os.cpu_count() or 1)
+    if n < 32 or workers <= 1:
+        return [propose_clif_rewrites(r, **kwargs) for r in records]
+    try:
+        import multiprocessing as mp
+
+        if "fork" not in mp.get_all_start_methods():
+            raise RuntimeError("fork unavailable")
+        global _PAR_RECS, _PAR_KW
+        _PAR_RECS = records
+        _PAR_KW = dict(kwargs)
+        ctx = mp.get_context("fork")
+        chunksize = max(1, n // (workers * 8))
+        with ctx.Pool(processes=workers) as pool:
+            out = list(pool.imap(_parallel_rewrite_index, range(n), chunksize=chunksize))
+        _PAR_RECS = None
+        _PAR_KW = {}
+        return out
+    except Exception:
+        _PAR_RECS = None
+        _PAR_KW = {}
+        return [propose_clif_rewrites(r, **kwargs) for r in records]
 
 
 # ---------------------------------------------------------------------------
@@ -2841,7 +5000,7 @@ def validate_clif_ir(
                 errors.append(f"value {v} defined twice ({defs[v]}, {blk.label})")
             defs[v] = blk.label
         for inst in blk.insts:
-            if inst.is_alias or not inst.code:
+            if inst.is_alias or not inst.opcode:
                 continue
             for r in inst.results:
                 if r in defs:
@@ -2971,12 +5130,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             print(json.dumps(report, indent=2))
 
     if args.rewrite:
-        rewritten: List[Dict[str, Any]] = []
         per_prog_summary: Dict[str, Dict[str, int]] = {}
         t0 = time.perf_counter()
-        for idx, rec in enumerate(records):
-            res = propose_clif_rewrites(rec, verify=args.verify)
-            rewritten.append(res)
+        rewritten = rewrite_clif_records(records, verify=args.verify)
+        for idx, (rec, res) in enumerate(zip(records, rewritten)):
             prog = rec.get("program", "<unknown>")
             ps = per_prog_summary.setdefault(
                 prog,
@@ -2988,6 +5145,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     "rewrites": 0,
                     "tag_checks_hoisted": 0,
                     "tag_checks_eliminated": 0,
+                    "overflow_checks_eliminated": 0,
+                    "dead_cold_blocks_removed": 0,
+                    "dead_blocks_removed": 0,
+                    "dead_instructions_removed": 0,
                 },
             )
             ps["functions"] += 1
@@ -3003,6 +5164,21 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 int(a.get("tag_checks_removed", 0)) + int(a.get("tag_checks_hoisted", 0))
                 for a in res["rewrites_applied"]
             )
+            ps["overflow_checks_eliminated"] += sum(
+                int(a.get("overflow_checks_eliminated", 0))
+                for a in res["rewrites_applied"]
+            )
+            ps["dead_cold_blocks_removed"] += sum(
+                int(a.get("cold_blocks_removed", 0))
+                for a in res["rewrites_applied"]
+            )
+            for a in res["rewrites_applied"]:
+                br = a.get("blocks_removed", 0)
+                ps["dead_blocks_removed"] += len(br) if isinstance(br, list) else int(br)
+            ps["dead_instructions_removed"] += sum(
+                int(a.get("dead_instructions_removed", 0))
+                for a in res["rewrites_applied"]
+            )
             if not args.quiet and (idx + 1) % 100 == 0:
                 print(f"[clif-rewrite] {idx + 1}/{len(records)} fns...", file=sys.stderr, flush=True)
         if args.rewrites_out:
@@ -3014,7 +5190,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             )
             print(
                 f"{'Program':<14} | {'Fns':>4} | {'RewrFns':>7} | {'Rewrites':>8} | "
-                f"{'BrRem':>5} | {'LdRem':>5} | {'TagElim':>7} | {'TagHoist':>8}"
+                f"{'BrRem':>5} | {'LdRem':>5} | {'TagElim':>7} | {'TagHoist':>8} | "
+                f"{'OvfRem':>6} | {'ColdBlk':>7} | {'DeadInst':>8}"
             )
             for p in [x for x, _ in BENCHMARK_PROGRAMS] + sorted(per_prog_summary):
                 if p not in per_prog_summary:
@@ -3024,7 +5201,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     f"{p:<14} | {st['functions']:>4} | {st['functions_rewritten']:>7} | "
                     f"{st['rewrites']:>8} | {st['branches_removed']:>5} | "
                     f"{st['loads_removed']:>5} | {st['tag_checks_eliminated']:>7} | "
-                    f"{st['tag_checks_hoisted']:>8}"
+                    f"{st['tag_checks_hoisted']:>8} | {st['overflow_checks_eliminated']:>6} | "
+                    f"{st['dead_cold_blocks_removed']:>7} | {st['dead_instructions_removed']:>8}"
                 )
             if args.rewrites_out:
                 print(f"Wrote --clif-rewrites JSONL -> {args.rewrites_out}")

@@ -1,7 +1,7 @@
-"""Unit & real Milo 55dcb72 tests for `model/clif_superopt.py`.
+"""Unit & real Milo CLIF v2 tests for `model/clif_superopt.py`.
 
 Covers:
-  1. Synthetic unit tests for all 4 structured CLIF rewrites:
+  1. Synthetic unit tests for all v1 structured CLIF rewrites:
        (a) branch-diamond / nested constant-return tree -> branchless `select`
        (b) dominated duplicate tag-check elimination
        (c) loop-invariant tag-check hoisting (pre-header guard + fast header)
@@ -19,7 +19,10 @@ Covers:
 from __future__ import annotations
 
 import json
+import multiprocessing as mp
 import os
+import subprocess
+import sys
 import tempfile
 import time
 from collections import Counter
@@ -36,6 +39,7 @@ from model.clif_superopt import (
     harvest_milo_clif,
     parse_clif_function,
     propose_clif_rewrites,
+    rewrite_clif_records,
     sha256_clif_hash,
     validate_clif_ir,
 )
@@ -629,6 +633,518 @@ def test_real_milo_55dcb72_five_program_scan() -> None:
     print("[OK] Real Milo 55dcb72 5-program CLIF scan & rewrite proposals verified (100% valid CLIF, 100% coverage)")
 
 
+
+# ---------------------------------------------------------------------------
+# 5. v2 synthetic tests: Pass E (global tag propagation), Pass F (ranges),
+#    Pass G (safe select gating), Pass H (dead blocks/instructions)
+# ---------------------------------------------------------------------------
+
+GLOBAL_TAG_LOOP_IR = """function u0:30(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 1
+    jump block1(v1)
+
+block1(v2: i64):
+    v3 = ireduce.i32 v2
+    v4 = iconst.i32 1
+    v5 = icmp eq v3, v4
+    brif v5, block2, block3
+
+block2:
+    v6 = icmp eq v2, v1
+    brif v6, block5, block1(v2)
+
+block3 cold:
+    v7 = iconst.i64 255
+    return v7
+
+block5:
+    return v2
+}"""
+
+GLOBAL_TAG_BACKEDGE_CONST_IR = """function u0:31(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 1
+    jump block1(v1)
+
+block1(v2: i64):
+    v3 = ireduce.i32 v2
+    v4 = iconst.i32 1
+    v5 = icmp eq v3, v4
+    brif v5, block2, block3
+
+block2:
+    v6 = iconst.i64 1
+    v7 = icmp eq v2, v6
+    brif v7, block5, block1(v6)
+
+block3 cold:
+    v8 = iconst.i64 255
+    return v8
+
+block5:
+    return v2
+}"""
+
+GLOBAL_TAG_UNKNOWN_IR = """function u0:32(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 1
+    brif v0, block1, block2
+
+block1:
+    jump block3(v2)
+
+block2:
+    jump block3(v1)
+
+block3(v4: i64):
+    v5 = ireduce.i32 v4
+    v6 = iconst.i32 1
+    v7 = icmp eq v5, v6
+    brif v7, block4, block5
+
+block4:
+    v8 = iconst.i64 10
+    return v8
+
+block5:
+    v9 = iconst.i64 20
+    return v9
+}"""
+
+GLOBAL_TAG_PARAM_REFINE_IR = """function u0:33(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = ireduce.i32 v0
+    v2 = iconst.i32 1
+    v3 = icmp eq v1, v2
+    brif v3, block1(v0), block2
+
+block1(v4: i64):
+    v5 = ireduce.i32 v4
+    v6 = iconst.i32 1
+    v7 = icmp eq v5, v6
+    brif v7, block3, block2
+
+block2:
+    v8 = iconst.i64 20
+    return v8
+
+block3:
+    v9 = iconst.i64 10
+    return v9
+}"""
+
+RANGE_SAFE_SADD_IR = """function u0:34(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 255
+    v2 = band v0, v1
+    v3 = iconst.i64 5
+    v4, v5 = sadd_overflow.i64 v2, v3
+    brif v5, block2, block1
+
+block1:
+    return v4
+
+block2 cold:
+    v6 = iconst.i64 0
+    return v6
+}"""
+
+RANGE_SAFE_SSUB_IR = """function u0:35(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 100
+    v2 = icmp ult v0, v1
+    brif v2, block1, block2
+
+block1:
+    v3 = iconst.i64 10
+    v4, v5 = ssub_overflow.i64 v0, v3
+    brif v5, block3, block4
+
+block2:
+    v6 = iconst.i64 0
+    return v6
+
+block3 cold:
+    v7 = iconst.i64 1
+    return v7
+
+block4:
+    return v4
+}"""
+
+RANGE_SAFE_SMUL_IR = """function u0:36(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 255
+    v2 = band v0, v1
+    v3 = iconst.i64 1000
+    v4, v5 = smul_overflow.i64 v2, v3
+    brif v5, block2, block1
+block1:
+    return v4
+block2 cold:
+    v6 = iconst.i64 0
+    return v6
+}"""
+
+RANGE_UNSAFE_IR = """function u0:37(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2, v3 = sadd_overflow.i64 v0, v1
+    brif v3, block1, block2
+block1:
+    v4 = iconst.i64 0
+    return v4
+block2:
+    return v2
+}"""
+
+RANGE_UNSAFE_GT_IR = """function u0:38(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = icmp sgt v0, v1
+    brif v2, block1, block2
+block1:
+    v3 = iconst.i64 1
+    v4, v5 = sadd_overflow.i64 v0, v3
+    brif v5, block3, block4
+block2:
+    return v0
+block3 cold:
+    v6 = iconst.i64 0
+    return v6
+block4:
+    return v4
+}"""
+
+SELECT_BIG_ARM_IR = """function u0:39(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 1
+    v2 = icmp eq v0, v1
+    brif v2, block1, block2
+block1:
+    v3 = iconst.i64 1
+    v4 = iconst.i64 2
+    v5 = iadd v3, v4
+    v6 = iadd v5, v3
+    return v6
+block2:
+    v7 = iconst.i64 3
+    return v7
+}"""
+
+SELECT_LOAD_ARM_IR = """function u0:40(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 1
+    v2 = icmp eq v0, v1
+    brif v2, block1, block2
+block1:
+    v3 = load.i64 notrap aligned v0
+    return v3
+block2:
+    v4 = iconst.i64 3
+    return v4
+}"""
+
+SELECT_COLD_ARM_IR = """function u0:41(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 1
+    v2 = icmp eq v0, v1
+    brif v2, block1, block2
+block1:
+    v3 = iconst.i64 2
+    return v3
+block2 cold:
+    v4 = iconst.i64 3
+    return v4
+}"""
+
+DEAD_COLD_IR = """function u0:42(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 7
+    v2 = iadd v0, v0
+    v3 = load.i64 notrap aligned v0
+    return v1
+block1 cold:
+    v4 = iconst.i64 99
+    return v4
+}"""
+
+
+def _v2_opts(**overrides: Any) -> Dict[str, Any]:
+    opts: Dict[str, Any] = dict(
+        enable_select=False,
+        enable_dominated=False,
+        enable_loop_hoist=False,
+        enable_load_cse=False,
+        enable_tag_propagation=False,
+        enable_overflow_elim=False,
+        enable_dead_prune=False,
+    )
+    opts.update(overrides)
+    return opts
+
+
+def test_v2_pass_e_global_tag_propagation() -> None:
+    for name, ir in (
+        ("tag_loop_self", GLOBAL_TAG_LOOP_IR),
+        ("tag_loop_const", GLOBAL_TAG_BACKEDGE_CONST_IR),
+    ):
+        out = propose_clif_rewrites(
+            _make_rec(name, ir, 30), **_v2_opts(enable_tag_propagation=True)
+        )
+        _assert_valid_rewrite(ir, out)
+        assert any(a["kind"] == "global_tag_fold" for a in out["rewrites_applied"]), out["rewrites_applied"]
+        fn = parse_clif_function(out["clif_ir"])
+        assert fn.block_map["block1"].terminator.opcode == "jump"
+    # True-arm refinement flows into a block parameter.
+    out_p = propose_clif_rewrites(
+        _make_rec("tag_param", GLOBAL_TAG_PARAM_REFINE_IR, 33),
+        **_v2_opts(enable_tag_propagation=True),
+    )
+    _assert_valid_rewrite(GLOBAL_TAG_PARAM_REFINE_IR, out_p)
+    assert any(a["kind"] == "global_tag_fold" and a["block"] == "block1" for a in out_p["rewrites_applied"])
+    # Merge of known and unknown tag must NOT be folded.
+    out_u = propose_clif_rewrites(
+        _make_rec("tag_unknown", GLOBAL_TAG_UNKNOWN_IR, 32),
+        **_v2_opts(enable_tag_propagation=True),
+    )
+    _assert_valid_rewrite(GLOBAL_TAG_UNKNOWN_IR, out_u)
+    assert not any(a["kind"] == "global_tag_fold" for a in out_u["rewrites_applied"])
+    fn_u = parse_clif_function(out_u["clif_ir"])
+    assert fn_u.block_map["block3"].terminator.opcode == "brif"
+    # End-to-end with dead prune removes the now-dead cold block.
+    out_h = propose_clif_rewrites(_make_rec("tag_h", GLOBAL_TAG_LOOP_IR, 30), **_v2_opts(enable_tag_propagation=True, enable_dead_prune=True))
+    _assert_valid_rewrite(GLOBAL_TAG_LOOP_IR, out_h)
+    assert "block3" not in parse_clif_function(out_h["clif_ir"]).block_map
+    assert any(a.get("cold_blocks_removed", 0) == 1 for a in out_h["rewrites_applied"])
+    print("[OK] Pass E: global block-param KnownTag propagation folded loop/merge/param checks; unknown merge not folded")
+
+
+def test_v2_pass_f_range_overflow_elimination() -> None:
+    for name, ir, fid in (
+        ("range_sadd", RANGE_SAFE_SADD_IR, 34),
+        ("range_ssub", RANGE_SAFE_SSUB_IR, 35),
+        ("range_smul", RANGE_SAFE_SMUL_IR, 36),
+    ):
+        out = propose_clif_rewrites(
+            _make_rec(name, ir, fid), **_v2_opts(enable_overflow_elim=True)
+        )
+        _assert_valid_rewrite(ir, out)
+        assert any(a["kind"] == "overflow_check_elimination" for a in out["rewrites_applied"]), out["rewrites_applied"]
+        assert "sadd_overflow" not in out["clif_ir"] and "ssub_overflow" not in out["clif_ir"] and "smul_overflow" not in out["clif_ir"]
+        assert ("iadd.i64" in out["clif_ir"]) or ("isub.i64" in out["clif_ir"]) or ("imul.i64" in out["clif_ir"])
+        fn = parse_clif_function(out["clif_ir"])
+        if name in ("range_sadd", "range_ssub"):
+            assert fn.block_map["block0" if name == "range_sadd" else "block1"].terminator.opcode == "jump"
+    for name, ir, fid in (
+        ("range_unsafe", RANGE_UNSAFE_IR, 37),
+        ("range_unsafe_gt", RANGE_UNSAFE_GT_IR, 38),
+    ):
+        out = propose_clif_rewrites(
+            _make_rec(name, ir, fid), **_v2_opts(enable_overflow_elim=True)
+        )
+        _assert_valid_rewrite(ir, out)
+        assert not any(a["kind"] == "overflow_check_elimination" for a in out["rewrites_applied"])
+        assert "sadd_overflow" in out["clif_ir"]
+    # With dead prune enabled, safe overflow cold trap block is removed.
+    out2 = propose_clif_rewrites(
+        _make_rec("range_sadd_h", RANGE_SAFE_SADD_IR, 34),
+        **_v2_opts(enable_overflow_elim=True, enable_dead_prune=True),
+    )
+    _assert_valid_rewrite(RANGE_SAFE_SADD_IR, out2)
+    assert "block2" not in parse_clif_function(out2["clif_ir"]).block_map
+    assert any(a.get("cold_blocks_removed", 0) == 1 for a in out2["rewrites_applied"])
+    print("[OK] Pass F: range-proven sadd/ssub/smul overflow elimination + branch fold; unbounded checks preserved")
+
+
+def test_v2_pass_g_safe_select_gating() -> None:
+    for name, ir, fid in (
+        ("big_arm", SELECT_BIG_ARM_IR, 39),
+        ("load_arm", SELECT_LOAD_ARM_IR, 40),
+        ("cold_arm", SELECT_COLD_ARM_IR, 41),
+    ):
+        out = propose_clif_rewrites(
+            _make_rec(name, ir, fid), **_v2_opts(enable_select=True)
+        )
+        _assert_valid_rewrite(ir, out)
+        assert not any(a["kind"] == "select_diamond" for a in out["rewrites_applied"]), out["rewrites_applied"]
+        assert "select" not in out["clif_ir"]
+        fn = parse_clif_function(out["clif_ir"])
+        assert fn.block_map["block0"].terminator.opcode == "brif"
+    print("[OK] Pass G: select gating rejects >3-inst arms, memory ops, and cold arms")
+
+
+def test_v2_pass_h_dead_block_and_instruction_pruning() -> None:
+    out = propose_clif_rewrites(
+        _make_rec("dead_cold", DEAD_COLD_IR, 42),
+        **_v2_opts(enable_dead_prune=True),
+    )
+    _assert_valid_rewrite(DEAD_COLD_IR, out)
+    fn = parse_clif_function(out["clif_ir"])
+    assert "block1" not in fn.block_map
+    assert "v2 = iadd" not in out["clif_ir"]
+    assert "load.i64" in out["clif_ir"]  # side-effecting/load op preserved
+    assert any(a["kind"] == "dead_block_prune" and a.get("cold_blocks_removed", 0) == 1 for a in out["rewrites_applied"])
+    print("[OK] Pass H: unreachable cold block pruned and dead pure instruction removed; load preserved")
+
+
+# ---------------------------------------------------------------------------
+# 6. v2 real corpus validation (<20s sqlite) + milo build verification
+# ---------------------------------------------------------------------------
+
+def _clif_corpus_dir() -> Path | None:
+    cands = [
+        Path(__file__).resolve().parent.parent / "data" / "milo_clif_3c83887",
+        Path("/home/joaogabriel/personal/programming/projects/ast-jepa/data/milo_clif_3c83887"),
+    ]
+    for c in cands:
+        if (c / "sqlite.jsonl").exists():
+            return c
+    return None
+
+
+def _val_worker(i: int):
+    errs = validate_clif_ir(_VAL_OUTPUTS[i]["clif_ir"], expected_header=_VAL_HEADERS[i])
+    return (i, errs)
+
+
+_VAL_OUTPUTS: Any = None
+_VAL_HEADERS: Any = None
+
+
+def _validate_outputs_parallel(outputs: List[Dict[str, Any]], headers: List[str]) -> int:
+    global _VAL_OUTPUTS, _VAL_HEADERS
+    n = len(outputs)
+    errors = 0
+    if n < 16:
+        for i in range(n):
+            if validate_clif_ir(outputs[i]["clif_ir"], expected_header=headers[i]):
+                errors += 1
+        return errors
+    try:
+        if "fork" not in mp.get_all_start_methods():
+            raise RuntimeError
+        _VAL_OUTPUTS = outputs
+        _VAL_HEADERS = headers
+        workers = min(8, os.cpu_count() or 1)
+        ctx = mp.get_context("fork")
+        with ctx.Pool(workers) as pool:
+            for i, errs in pool.imap_unordered(_val_worker, range(n), chunksize=max(1, n // (workers * 8))):
+                if errs:
+                    errors += 1
+        _VAL_OUTPUTS = None
+        _VAL_HEADERS = None
+        return errors
+    except Exception:
+        _VAL_OUTPUTS = None
+        _VAL_HEADERS = None
+        for i in range(n):
+            if validate_clif_ir(outputs[i]["clif_ir"], expected_header=headers[i]):
+                errors += 1
+        return errors
+
+
+def test_real_milo_clif_3c83887_all_corpora() -> None:
+    cdir = _clif_corpus_dir()
+    if cdir is None:
+        print("[SKIP] milo_clif_3c83887 corpus not available")
+        return
+    names = ["chess_fast", "chess_clear", "json_fast", "inflate_fast", "bzip2", "sqlite"]
+    grand_kinds: Counter = Counter()
+    for name in names:
+        path = cdir / f"{name}.jsonl"
+        if not path.exists():
+            continue
+        records = [json.loads(l) for l in path.open("r", encoding="utf-8") if l.strip()]
+        headers = [r["clif_ir"].split("\n", 1)[0].strip() for r in records]
+        t0 = time.perf_counter()
+        outputs = rewrite_clif_records(records)
+        elapsed = time.perf_counter() - t0
+        if name == "sqlite":
+            assert elapsed < 20.0, f"sqlite rewrite took {elapsed:.2f}s (>20s)"
+        errs = _validate_outputs_parallel(outputs, headers)
+        assert errs == 0, f"{name}: {errs} invalid rewritten CLIF functions"
+        kinds: Counter = Counter()
+        metrics = Counter()
+        for o in outputs:
+            for a in o["rewrites_applied"]:
+                kinds[a["kind"]] += 1
+            metrics["branches_removed"] += o["branches_removed"]
+            metrics["loads_removed"] += o["loads_removed"]
+            metrics["tag_checks"] += sum(
+                int(a.get("tag_checks_removed", 0)) + int(a.get("tag_checks_hoisted", 0))
+                for a in o["rewrites_applied"]
+            )
+            metrics["overflow_checks"] += sum(
+                int(a.get("overflow_checks_eliminated", 0))
+                for a in o["rewrites_applied"]
+            )
+            metrics["dead_cold_blocks"] += sum(
+                int(a.get("cold_blocks_removed", 0))
+                for a in o["rewrites_applied"]
+            )
+            metrics["dead_instructions"] += sum(
+                int(a.get("dead_instructions_removed", 0))
+                for a in o["rewrites_applied"]
+            )
+        grand_kinds.update(kinds)
+        print(
+            f"[clif-v2] {name:<13} fns={len(records):>5} rewrite={elapsed:6.2f}s "
+            f"br_removed={metrics['branches_removed']:>6} loads_removed={metrics['loads_removed']:>5} "
+            f"tag_checks={metrics['tag_checks']:>6} ovf_elim={metrics['overflow_checks']:>5} "
+            f"dead_cold_blocks={metrics['dead_cold_blocks']:>4} dead_insts={metrics['dead_instructions']:>6}"
+        )
+        if name == "sqlite":
+            print(f"[clif-v2] sqlite rewrite <20s verified: {elapsed:.2f}s; rules={dict(kinds)}")
+    assert grand_kinds["overflow_check_elimination"] > 0
+    assert grand_kinds["global_tag_fold"] > 0
+    assert grand_kinds["select_diamond"] > 0
+    assert grand_kinds["dead_block_prune"] > 0
+    print("[OK] Real milo 3c83887 corpora (incl. sqlite <20s) rewritten & 100% valid CLIF")
+
+
+def test_milo_build_clif_rewrites_five_programs() -> None:
+    milo_bin = Path(os.environ.get("MILO_BIN", str(DEFAULT_MILO_BIN)))
+    cdir = _clif_corpus_dir()
+    if not milo_bin.exists() or cdir is None or not DEFAULT_PROGRAMS_ROOT.exists():
+        print("[SKIP] milo binary / corpus / programs not available for --clif-rewrites build check")
+        return
+    with tempfile.TemporaryDirectory(prefix="milo_clif_build_verify_") as td:
+        tdp = Path(td)
+        for prog, rel in BENCHMARK_PROGRAMS:
+            rec_path = cdir / f"{prog}.jsonl"
+            if not rec_path.exists():
+                continue
+            records = [json.loads(l) for l in rec_path.open("r", encoding="utf-8") if l.strip()]
+            outputs = rewrite_clif_records(records)
+            rewrite_path = tdp / f"rewrites_{prog}.jsonl"
+            with rewrite_path.open("w", encoding="utf-8") as f:
+                for o in outputs:
+                    f.write(json.dumps(o, ensure_ascii=False) + "\n")
+            src_path = DEFAULT_PROGRAMS_ROOT / rel
+            cwd = str(src_path.parent)
+            base_bin = tdp / f"{prog}_base"
+            opt_bin = tdp / f"{prog}_opt"
+            b1 = subprocess.run(
+                [str(milo_bin), "build", src_path.name, "-o", str(base_bin)],
+                cwd=cwd, capture_output=True, text=True, timeout=180,
+            )
+            assert b1.returncode == 0, f"baseline build failed {prog}: {b1.stderr[-500:]}"
+            b2 = subprocess.run(
+                [str(milo_bin), "build", src_path.name, "--clif-rewrites", str(rewrite_path), "-o", str(opt_bin)],
+                cwd=cwd, capture_output=True, text=True, timeout=180,
+            )
+            assert b2.returncode == 0, f"rewritten build failed {prog}: {b2.stderr[-500:]}"
+            warnings = b2.stderr.strip()
+            assert warnings == "", f"{prog}: Cranelift warnings with --clif-rewrites:\n{warnings[:2000]}"
+            r1 = subprocess.run([str(base_bin)], cwd=cwd, capture_output=True, text=True, timeout=60)
+            r2 = subprocess.run([str(opt_bin)], cwd=cwd, capture_output=True, text=True, timeout=60)
+            assert r1.returncode == 0 and r2.returncode == 0, f"{prog} run rc {r1.returncode}/{r2.returncode}"
+            assert r1.stdout == r2.stdout, f"{prog}: stdout differs after --clif-rewrites"
+            print(f"[clif-v2-build] {prog:<13} 0 warnings, identical stdout ({len(r1.stdout.splitlines())} lines)")
+    print("[OK] milo build --clif-rewrites verified: 0 warnings & 100% identical stdout on 5 programs")
+
+
 def main() -> None:
     test_rewrite_select_diamond()
     test_rewrite_dominated_duplicate_tag_check()
@@ -637,7 +1153,13 @@ def main() -> None:
     test_verify_hook_optional()
     test_harvest_stderr_and_dump_jsonl()
     test_analyzer_all_five_categories()
+    test_v2_pass_e_global_tag_propagation()
+    test_v2_pass_f_range_overflow_elimination()
+    test_v2_pass_g_safe_select_gating()
+    test_v2_pass_h_dead_block_and_instruction_pruning()
     test_real_milo_55dcb72_five_program_scan()
+    test_real_milo_clif_3c83887_all_corpora()
+    test_milo_build_clif_rewrites_five_programs()
     print("\nALL CLIF SUPEROPT TESTS PASSED")
 
 
