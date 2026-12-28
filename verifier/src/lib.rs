@@ -1,11 +1,15 @@
 pub mod baseline;
 pub mod clif_cost;
+pub mod clif_smt;
 pub mod fuzz;
 pub mod smt;
 pub mod v5_smt;
 
 pub use baseline::{egg_extract_candidates, egg_superoptimize, mcmc_superoptimize, BaselineResult};
 pub use clif_cost::{compile_clif_cost, ClifCost};
+pub use clif_smt::{
+    parse_clif_function, verify_clif_equiv, ClifFunction, ClifParamGuard, ClifSig, ValType,
+};
 pub use fuzz::{build_fuzz_probes, fuzz_equiv, fuzz_equiv_with_bounds, FuzzError, FuzzOutcome};
 pub use smt::{
     check_equiv_z3, check_equiv_z3_with_bounds, check_equiv_z3_with_opts, emit_equiv_smt2,

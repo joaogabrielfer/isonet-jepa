@@ -6,8 +6,9 @@ use std::io::{self, BufRead, BufWriter, Write};
 use verifier::{
     check_equiv_z3_with_bounds, compile_clif_cost, egg_extract_candidates, egg_superoptimize,
     emit_equiv_smt2_with_bounds, fuzz_equiv_with_bounds, mcmc_superoptimize,
-    verify_guarded_array_equiv_with_opts, verify_loop_bisim, ArrExpr, ArrGuard, BaselineResult,
-    ClifCost, FuzzOutcome, LoopBisimulationSpec, LoopSpec, SmtOutcome, V5BoolExpr,
+    verify_clif_equiv, verify_guarded_array_equiv_with_opts, verify_loop_bisim, ArrExpr, ArrGuard,
+    BaselineResult, ClifCost, ClifParamGuard, FuzzOutcome, LoopBisimulationSpec, LoopSpec,
+    SmtOutcome, V5BoolExpr,
 };
 
 #[derive(Deserialize)]
@@ -115,6 +116,16 @@ enum Request {
         #[serde(default)]
         z3_bin: Option<String>,
     },
+    VerifyClifEquiv {
+        orig_clif: String,
+        cand_clif: String,
+        #[serde(default)]
+        guards: Vec<ClifParamGuard>,
+        #[serde(default = "default_clif_timeout_ms")]
+        timeout_ms: u64,
+        #[serde(default)]
+        z3_bin: Option<String>,
+    },
 }
 
 fn default_probes() -> usize {
@@ -143,6 +154,9 @@ fn default_trap_true() -> bool {
 }
 fn default_timeout_ms() -> u64 {
     1500
+}
+fn default_clif_timeout_ms() -> u64 {
+    2000
 }
 
 #[derive(Serialize)]
@@ -222,6 +236,13 @@ enum WireResponse {
         base_ok: bool,
         step_ok: bool,
         exit_ok: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    VerifyClifEquiv {
+        ok: bool,
+        smt_proven: bool,
+        status: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
@@ -537,6 +558,36 @@ fn handle_request(req: Request) -> WireResponse {
                     error: None,
                 },
                 Err(e) => WireResponse::VerifyArrayEquiv {
+                    ok: false,
+                    smt_proven: false,
+                    status: "unknown".to_string(),
+                    error: Some(e.to_string()),
+                },
+            }
+        }
+        Request::VerifyClifEquiv {
+            orig_clif,
+            cand_clif,
+            guards,
+            timeout_ms,
+            z3_bin,
+        } => {
+            let z3 = resolve_z3_bin(z3_bin);
+            let timeout_ms = timeout_ms.min(u32::MAX as u64) as u32;
+            match verify_clif_equiv(
+                &orig_clif,
+                &cand_clif,
+                &z3,
+                timeout_ms,
+                &guards,
+            ) {
+                Ok(outcome) => WireResponse::VerifyClifEquiv {
+                    ok: true,
+                    smt_proven: outcome.is_proven(),
+                    status: outcome.status_str().to_string(),
+                    error: None,
+                },
+                Err(e) => WireResponse::VerifyClifEquiv {
                     ok: false,
                     smt_proven: false,
                     status: "unknown".to_string(),

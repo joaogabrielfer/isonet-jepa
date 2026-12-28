@@ -1,0 +1,4234 @@
+//! 64-bit Z3 (`QF_ABV`/`QF_AUFBV`) Cranelift CLIF SSA equivalence verifier.
+//!
+//! Parses Cranelift `clif` textual IR emitted by Milo (`MILO_CLIF=1`), symbolically
+//! executes both original and candidate functions with path-merged SSA state, and
+//! discharges equivalence with Z3:
+//! - Acyclic CFGs (single blocks, branch trees, DAGs) are checked *exactly*.
+//! - Memory is modeled as a symbolic 64-bit word array `(Array (_ BitVec 64) (_ BitVec 64))`
+//!   using `select`/`store` and merged across branches with `ite`.
+//! - Opaque calls are modeled as shared uninterpreted functions plus an exact ordered
+//!   effect log (sequence arrays), so dropping/reordering/changing call arguments is `sat`.
+//! - Natural loops are proven with an inductive lockstep relation (`entry`, `step` with
+//!   inferred invariant predicate) supporting loop-invariant guard hoisting; unsupported
+//!   loops return `SmtOutcome::Unknown` (never a false `unsat`).
+
+use crate::smt::{SmtError, SmtOutcome};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+// ---------------------------------------------------------------------------
+// Public data structures
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ValType {
+    pub width: u32,
+}
+
+impl ValType {
+    pub fn i8() -> Self {
+        Self { width: 8 }
+    }
+    pub fn i64() -> Self {
+        Self { width: 64 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClifParamGuard {
+    pub param: usize,
+    pub op: String,
+    pub val: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ClifSig {
+    pub params: Vec<ValType>,
+    pub returns: Vec<ValType>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClifFnDecl {
+    pub key: String,
+    pub sig: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClifTarget {
+    pub block: u32,
+    pub args: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum ClifTerm {
+    Jump {
+        target: ClifTarget,
+    },
+    Brif {
+        cond: String,
+        then_t: ClifTarget,
+        else_t: ClifTarget,
+    },
+    Return {
+        vals: Vec<String>,
+    },
+    Trap {
+        raw: String,
+    },
+    ReturnCall {
+        callee: String,
+        args: Vec<String>,
+        known: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct ClifInstr {
+    pub dests: Vec<String>,
+    pub op: String,
+    pub ty: Option<ValType>,
+    pub cc: Option<String>,
+    pub operands: Vec<String>,
+    pub imm: Option<String>,
+    pub callee: Option<String>,
+    pub flags: Vec<String>,
+    pub mem_addr: Option<String>,
+    pub store_val: Option<String>,
+    pub raw: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClifBlock {
+    pub id: u32,
+    pub cold: bool,
+    pub params: Vec<(String, ValType)>,
+    pub instrs: Vec<ClifInstr>,
+    pub term: Option<ClifTerm>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClifFunction {
+    pub name: String,
+    pub params: Vec<ValType>,
+    pub returns: Vec<ValType>,
+    pub blocks: Vec<ClifBlock>,
+    pub block_by_id: HashMap<u32, usize>,
+    pub entry_block: u32,
+    pub aliases: HashMap<String, String>,
+    pub globals: HashMap<String, String>,
+    pub sigs: HashMap<String, ClifSig>,
+    pub fns: HashMap<String, ClifFnDecl>,
+}
+
+// ---------------------------------------------------------------------------
+// Parsing helpers
+// ---------------------------------------------------------------------------
+
+fn strip_comment(line: &str) -> &str {
+    match line.find(';') {
+        Some(i) => &line[..i],
+        None => line,
+    }
+}
+
+fn parse_val_type(s: &str) -> Result<ValType, String> {
+    let t = s.trim();
+    let width = match t {
+        "i1" | "b1" => 1,
+        "i8" | "b8" => 8,
+        "i16" => 16,
+        "i32" => 32,
+        "i64" => 64,
+        "i128" => 128,
+        _ => return Err(format!("unsupported CLIF value type '{t}'")),
+    };
+    Ok(ValType { width })
+}
+
+fn is_type_like(tok: &str) -> bool {
+    let t = tok.trim();
+    parse_val_type(t).is_ok()
+        || t.starts_with("f32")
+        || t.starts_with("f64")
+        || t.starts_with('f')
+        || t.starts_with('v')
+}
+
+fn parse_int_literal(raw: &str) -> Result<i128, String> {
+    let s = raw.trim().replace('_', "");
+    if s.is_empty() {
+        return Err("empty integer literal".into());
+    }
+    let (neg, body) = if let Some(rest) = s.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = s.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, s.as_str())
+    };
+    let val = if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        u128::from_str_radix(hex, 16).map_err(|e| format!("bad hex literal '{raw}': {e}"))?
+    } else if let Some(bin) = body.strip_prefix("0b").or_else(|| body.strip_prefix("0B")) {
+        u128::from_str_radix(bin, 2).map_err(|e| format!("bad binary literal '{raw}': {e}"))?
+    } else {
+        body.parse::<u128>()
+            .map_err(|e| format!("bad integer literal '{raw}': {e}"))?
+    };
+    if neg {
+        Ok(-(val as i128))
+    } else {
+        Ok(val as i128)
+    }
+}
+
+fn split_top_level(s: &str, sep: char) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for ch in s.chars() {
+        match ch {
+            '(' | '[' | '{' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            c if c == sep && depth == 0 => {
+                out.push(cur.trim().to_string());
+                cur.clear();
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() || !out.is_empty() {
+        out.push(cur.trim().to_string());
+    }
+    out
+}
+
+fn split_ws_top_level(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0i32;
+    for ch in s.chars() {
+        match ch {
+            '(' | '[' | '{' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            c if c.is_whitespace() && depth == 0 => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn parse_block_target(raw: &str) -> Result<ClifTarget, String> {
+    let s = raw.trim();
+    let (head, args) = if let Some(open) = s.find('(') {
+        let close = s
+            .rfind(')')
+            .ok_or_else(|| format!("missing ')' in block target '{s}'"))?;
+        let inside = &s[open + 1..close];
+        let args = split_top_level(inside, ',')
+            .into_iter()
+            .filter(|a| !a.is_empty())
+            .collect::<Vec<_>>();
+        (&s[..open], args)
+    } else {
+        (s, Vec::new())
+    };
+    let head = head.trim();
+    let digits: String = head.chars().filter(|c| c.is_ascii_digit()).collect();
+    let block: u32 = digits
+        .parse()
+        .map_err(|_| format!("bad block target '{raw}'"))?;
+    Ok(ClifTarget { block, args })
+}
+
+fn parse_call_expr(raw: &str) -> Result<(String, Vec<String>), String> {
+    let s = raw.trim();
+    let open = s
+        .find('(')
+        .ok_or_else(|| format!("malformed call expression '{raw}'"))?;
+    let close = s
+        .rfind(')')
+        .ok_or_else(|| format!("missing ')' in call expression '{raw}'"))?;
+    let callee = s[..open].trim().to_string();
+    let inside = &s[open + 1..close];
+    let args = split_top_level(inside, ',')
+        .into_iter()
+        .map(|a| a.trim().to_string())
+        .filter(|a| !a.is_empty())
+        .collect();
+    Ok((callee, args))
+}
+
+fn parse_block_header(line: &str) -> Result<(u32, bool, Vec<(String, ValType)>), String> {
+    let s = line.trim();
+    let after = s
+        .strip_prefix("block")
+        .ok_or_else(|| format!("invalid block header '{line}'"))?;
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let id: u32 = digits
+        .parse()
+        .map_err(|_| format!("invalid block id in '{line}'"))?;
+    let rest = after[digits.len()..].trim();
+    let cold = rest
+        .split(|c: char| c.is_whitespace() || c == '(' || c == ':')
+        .any(|w| w == "cold");
+    let mut params = Vec::new();
+    if let Some(open) = rest.find('(') {
+        let close = rest
+            .rfind(')')
+            .ok_or_else(|| format!("missing ')' in block header '{line}'"))?;
+        let inside = &rest[open + 1..close];
+        if !inside.trim().is_empty() {
+            for part in split_top_level(inside, ',') {
+                if part.trim().is_empty() {
+                    continue;
+                }
+                let (name, ty) = part
+                    .split_once(':')
+                    .ok_or_else(|| format!("bad block param '{part}' in '{line}'"))?;
+                params.push((name.trim().to_string(), parse_val_type(ty)?));
+            }
+        }
+    }
+    Ok((id, cold, params))
+}
+
+fn parse_rhs_instr(dests: Vec<String>, rhs: &str, raw: &str) -> Result<ClifInstr, String> {
+    let rhs = rhs.trim();
+    if rhs.is_empty() {
+        return Err(format!("empty instruction '{raw}'"));
+    }
+    let ws = split_ws_top_level(rhs);
+    let op_tok = ws
+        .first()
+        .ok_or_else(|| format!("bad instruction '{raw}'"))?
+        .clone();
+    let rest = rhs[op_tok.len()..].trim();
+    let (base_op, suffix) = match op_tok.find('.') {
+        Some(idx) => (
+            op_tok[..idx].to_string(),
+            Some(op_tok[idx + 1..].to_string()),
+        ),
+        None => (op_tok.clone(), None),
+    };
+    let ty = match suffix {
+        Some(s) if !s.is_empty() => Some(parse_val_type(&s)?),
+        _ => None,
+    };
+    let mut instr = ClifInstr {
+        dests,
+        op: base_op.clone(),
+        ty,
+        cc: None,
+        operands: Vec::new(),
+        imm: None,
+        callee: None,
+        flags: Vec::new(),
+        mem_addr: None,
+        store_val: None,
+        raw: raw.to_string(),
+    };
+    match base_op.as_str() {
+        "iconst" | "bconst" | "f32const" | "f64const" => {
+            instr.imm = Some(rest.to_string());
+        }
+        "icmp" | "fcmp" => {
+            let parts = split_ws_top_level(rest);
+            if parts.is_empty() {
+                return Err(format!("missing icmp condition in '{raw}'"));
+            }
+            instr.cc = Some(parts[0].to_lowercase());
+            let arg_str = rest[parts[0].len()..].trim();
+            instr.operands = split_top_level(arg_str, ',')
+                .into_iter()
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect();
+        }
+        "select" | "select_spectre_guard" => {
+            instr.operands = split_top_level(rest, ',')
+                .into_iter()
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect();
+        }
+        "load" | "uload8" | "uload16" | "uload32" | "sload8" | "sload16" | "sload32" => {
+            let toks = split_ws_top_level(rest);
+            if toks.is_empty() {
+                return Err(format!("missing load operand in '{raw}'"));
+            }
+            let addr = toks.last().unwrap().clone();
+            instr.mem_addr = Some(addr);
+            instr.flags = toks[..toks.len() - 1].to_vec();
+            if instr.ty.is_none() {
+                if let Some(w) = base_op
+                    .strip_prefix("uload")
+                    .or_else(|| base_op.strip_prefix("sload"))
+                {
+                    if let Ok(n) = w.parse::<u32>() {
+                        instr.ty = Some(ValType { width: n });
+                    }
+                }
+            }
+        }
+        "store" => {
+            let parts = split_top_level(rest, ',');
+            if parts.len() < 2 {
+                return Err(format!("store requires value, address: '{raw}'"));
+            }
+            let lhs_toks = split_ws_top_level(&parts[0]);
+            if lhs_toks.is_empty() {
+                return Err(format!("store missing value: '{raw}'"));
+            }
+            let val_tok = lhs_toks.last().unwrap().clone();
+            instr.flags = lhs_toks[..lhs_toks.len() - 1].to_vec();
+            instr.store_val = Some(val_tok);
+            instr.mem_addr = Some(parts[1..].join(",").trim().to_string());
+        }
+        "call" => {
+            let (callee, args) = parse_call_expr(rest)?;
+            instr.callee = Some(callee);
+            instr.operands = args;
+        }
+        "symbol_value" => {
+            instr.operands = vec![rest.to_string()];
+        }
+        "get_stack_pointer" => {}
+        "stack_addr" => {
+            instr.operands = vec![rest.to_string()];
+        }
+        _ => {
+            if rest.is_empty() {
+                instr.operands = Vec::new();
+            } else if rest.contains(',') {
+                instr.operands = split_top_level(rest, ',')
+                    .into_iter()
+                    .map(|x| x.trim().to_string())
+                    .filter(|x| !x.is_empty())
+                    .collect();
+            } else {
+                instr.operands = split_ws_top_level(rest);
+            }
+        }
+    }
+    Ok(instr)
+}
+
+fn parse_term_line(line: &str) -> Result<ClifTerm, String> {
+    let ws = split_ws_top_level(line);
+    let op_tok = ws
+        .first()
+        .ok_or_else(|| format!("empty terminator '{line}'"))?
+        .clone();
+    let (base, _suffix) = match op_tok.find('.') {
+        Some(i) => (&op_tok[..i], Some(&op_tok[i + 1..])),
+        None => (op_tok.as_str(), None),
+    };
+    let rest = line[op_tok.len()..].trim();
+    match base {
+        "jump" => {
+            let target = parse_block_target(rest)?;
+            Ok(ClifTerm::Jump { target })
+        }
+        "brif" => {
+            let parts = split_top_level(rest, ',');
+            if parts.len() != 3 {
+                return Err(format!("brif expects cond, then, else: '{line}'"));
+            }
+            let cond = parts[0].trim().to_string();
+            let then_t = parse_block_target(&parts[1])?;
+            let else_t = parse_block_target(&parts[2])?;
+            Ok(ClifTerm::Brif {
+                cond,
+                then_t,
+                else_t,
+            })
+        }
+        "return" => {
+            let vals = split_top_level(rest, ',')
+                .into_iter()
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect();
+            Ok(ClifTerm::Return { vals })
+        }
+        "trap" => Ok(ClifTerm::Trap {
+            raw: rest.to_string(),
+        }),
+        "return_call" | "return_call_known" => {
+            let (callee, args) = parse_call_expr(rest)?;
+            Ok(ClifTerm::ReturnCall {
+                callee,
+                args,
+                known: base == "return_call_known",
+            })
+        }
+        "return_call_indirect" | "return_call_unknown" => Err(format!(
+            "unsupported indirect tail call in '{line}'"
+        )),
+        _ => Err(format!("unsupported terminator '{line}'")),
+    }
+}
+
+fn is_terminator_line(line: &str) -> bool {
+    let first = line.split_whitespace().next().unwrap_or("");
+    let base = first.split('.').next().unwrap_or(first);
+    matches!(
+        base,
+        "jump"
+            | "brif"
+            | "return"
+            | "trap"
+            | "return_call"
+            | "return_call_known"
+            | "return_call_indirect"
+            | "return_call_unknown"
+    )
+}
+
+/// Parse a single Cranelift CLIF function (as emitted by Milo `MILO_CLIF=1`).
+pub fn parse_clif_function(src: &str) -> Result<ClifFunction, String> {
+    let lines: Vec<String> = src
+        .lines()
+        .map(|l| strip_comment(l).trim().to_string())
+        .collect();
+
+    let mut func = ClifFunction {
+        name: String::new(),
+        params: Vec::new(),
+        returns: Vec::new(),
+        blocks: Vec::new(),
+        block_by_id: HashMap::new(),
+        entry_block: 0,
+        aliases: HashMap::new(),
+        globals: HashMap::new(),
+        sigs: HashMap::new(),
+        fns: HashMap::new(),
+    };
+
+    let mut idx = 0usize;
+    while idx < lines.len() && lines[idx].is_empty() {
+        idx += 1;
+    }
+    if idx >= lines.len() {
+        return Err("empty CLIF input".into());
+    }
+    let header_line = lines[idx].clone();
+    idx += 1;
+    if !header_line.starts_with("function ") {
+        return Err(format!("expected 'function ...' header, got '{header_line}'"));
+    }
+    let h = header_line["function ".len()..].trim();
+    let open = h
+        .find('(')
+        .ok_or_else(|| "function header missing '('/signature".to_string())?;
+    let close = h
+        .find(')')
+        .ok_or_else(|| "function header missing ')'".to_string())?;
+    func.name = h[..open].trim().to_string();
+    let params_inside = &h[open + 1..close];
+    if !params_inside.trim().is_empty() {
+        for p in split_top_level(params_inside, ',') {
+            func.params.push(parse_val_type(&p)?);
+        }
+    }
+    let after_paren = &h[close + 1..];
+    if let Some(arrow) = after_paren.find("->") {
+        let mut ret_str = &after_paren[arrow + 2..];
+        if let Some(brace) = ret_str.find('{') {
+            ret_str = &ret_str[..brace];
+        }
+        for tok in ret_str.split(|c: char| c == ',' || c.is_whitespace()) {
+            let t = tok.trim();
+            if t.is_empty() {
+                continue;
+            }
+            match parse_val_type(t) {
+                Ok(vt) => func.returns.push(vt),
+                Err(e) => {
+                    if is_type_like(t) {
+                        return Err(e);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut cur_block: Option<usize> = None;
+    let mut closed = false;
+    while idx < lines.len() {
+        let line = lines[idx].trim().to_string();
+        idx += 1;
+        if line.is_empty() {
+            continue;
+        }
+        if line == "}" {
+            closed = true;
+            break;
+        }
+        if line.starts_with("block") {
+            let (id, cold, params) = parse_block_header(&line)?;
+            if func.block_by_id.contains_key(&id) {
+                return Err(format!("duplicate block{id}"));
+            }
+            let pos = func.blocks.len();
+            func.block_by_id.insert(id, pos);
+            func.blocks.push(ClifBlock {
+                id,
+                cold,
+                params,
+                instrs: Vec::new(),
+                term: None,
+            });
+            cur_block = Some(pos);
+            continue;
+        }
+        if cur_block.is_none() {
+            if let Some((lhs, rhs)) = line.split_once('=') {
+                let lhs = lhs.trim();
+                let rhs = rhs.trim();
+                if lhs.starts_with("gv") {
+                    if let Some(sym) = rhs.strip_prefix("symbol ") {
+                        func.globals.insert(lhs.to_string(), sym.trim().to_string());
+                    }
+                    continue;
+                }
+                if lhs.starts_with("sig") {
+                    let expr = rhs.trim_end_matches('{').trim();
+                    let (pstr, rstr) = if let Some(close) = expr.find(')') {
+                        let p = expr
+                            .strip_prefix('(')
+                            .map(|_| &expr[1..close])
+                            .unwrap_or("");
+                        let rest = expr[close + 1..].trim();
+                        let r = rest.strip_prefix("->").unwrap_or("").trim();
+                        (p, r)
+                    } else {
+                        ("", "")
+                    };
+                    let mut sig = ClifSig::default();
+                    if !pstr.trim().is_empty() {
+                        for t in split_top_level(pstr, ',') {
+                            sig.params.push(parse_val_type(&t)?);
+                        }
+                    }
+                    for tok in rstr.split(|c: char| c == ',' || c.is_whitespace()) {
+                        let t = tok.trim();
+                        if t.is_empty() {
+                            continue;
+                        }
+                        match parse_val_type(t) {
+                            Ok(vt) => sig.returns.push(vt),
+                            Err(_) => break,
+                        }
+                    }
+                    func.sigs.insert(lhs.to_string(), sig);
+                    continue;
+                }
+                if lhs.starts_with("fn") {
+                    let mut toks = split_ws_top_level(rhs);
+                    if !toks.is_empty() && toks[0] == "colocated" {
+                        toks.remove(0);
+                    }
+                    if toks.is_empty() {
+                        continue;
+                    }
+                    let key = toks[0].trim().to_string();
+                    let sig = toks
+                        .iter()
+                        .skip(1)
+                        .find(|t| t.starts_with("sig"))
+                        .cloned();
+                    func.fns.insert(lhs.to_string(), ClifFnDecl { key, sig });
+                    continue;
+                }
+                continue;
+            }
+            continue;
+        }
+        let bpos = cur_block.unwrap();
+        if line.contains("->") && !line.contains('=') {
+            let (dst, src) = line
+                .split_once("->")
+                .ok_or_else(|| format!("bad value alias '{line}'"))?;
+            if func.blocks[bpos].term.is_some() {
+                return Err(format!(
+                    "alias after terminator in block{}",
+                    func.blocks[bpos].id
+                ));
+            }
+            func.aliases
+                .insert(dst.trim().to_string(), src.trim().to_string());
+            continue;
+        }
+        if func.blocks[bpos].term.is_some() {
+            return Err(format!(
+                "instruction after terminator in block{}: '{line}'",
+                func.blocks[bpos].id
+            ));
+        }
+        if is_terminator_line(&line) {
+            let t = parse_term_line(&line)?;
+            func.blocks[bpos].term = Some(t);
+            continue;
+        }
+        let (dests, rhs) = if let Some((lhs, rhs)) = line.split_once('=') {
+            let dests: Vec<String> = split_top_level(lhs, ',')
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            (dests, rhs.trim().to_string())
+        } else {
+            (Vec::new(), line.clone())
+        };
+        let instr = parse_rhs_instr(dests, &rhs, &line)?;
+        func.blocks[bpos].instrs.push(instr);
+    }
+    if !closed && cur_block.is_none() {
+        return Err("unterminated CLIF function".into());
+    }
+    if func.blocks.is_empty() {
+        return Err("CLIF function has no blocks".into());
+    }
+    func.entry_block = if func.block_by_id.contains_key(&0) {
+        0
+    } else {
+        func.blocks[0].id
+    };
+    for b in &func.blocks {
+        if b.term.is_none() {
+            return Err(format!("block{} has no terminator", b.id));
+        }
+    }
+    Ok(func)
+}
+
+// ---------------------------------------------------------------------------
+// SMT context and symbolic values
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct SymVal {
+    width: u32,
+    term: String,
+}
+
+impl SymVal {
+    fn new(width: u32, term: impl Into<String>) -> Self {
+        Self {
+            width,
+            term: term.into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct TraceState {
+    len: String,
+    ops: String,
+    args: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CallMeta {
+    callee_ids: BTreeMap<String, u64>,
+    max_arity: usize,
+    has_calls: bool,
+}
+
+struct SmtCtx {
+    next_id: usize,
+    defs: String,
+    extra_decls: Vec<String>,
+    decl_set: HashSet<String>,
+    bv_cache: HashMap<(u32, String), String>,
+    bool_cache: HashMap<String, String>,
+    arr_cache: HashMap<String, String>,
+    callee_ids: BTreeMap<String, u64>,
+    call_uf_decls: HashMap<String, String>,
+    max_arity: usize,
+    has_calls: bool,
+}
+
+impl SmtCtx {
+    fn new(meta: &CallMeta) -> Self {
+        Self {
+            next_id: 0,
+            defs: String::new(),
+            extra_decls: Vec::new(),
+            decl_set: HashSet::new(),
+            bv_cache: HashMap::new(),
+            bool_cache: HashMap::new(),
+            arr_cache: HashMap::new(),
+            callee_ids: meta.callee_ids.clone(),
+            call_uf_decls: HashMap::new(),
+            max_arity: meta.max_arity,
+            has_calls: meta.has_calls,
+        }
+    }
+
+    fn fresh(&mut self, prefix: &str) -> String {
+        let n = format!("{prefix}{}", self.next_id);
+        self.next_id += 1;
+        n
+    }
+
+    fn declare(&mut self, name: &str, sort: &str) {
+        if self.decl_set.insert(name.to_string()) {
+            self.extra_decls
+                .push(format!("(declare-const {name} {sort})"));
+        }
+    }
+
+    fn declare_bv(&mut self, name: &str, width: u32) -> String {
+        self.declare(name, &format!("(_ BitVec {width})"));
+        name.to_string()
+    }
+
+    fn declare_arr(&mut self, name: &str) -> String {
+        self.declare(name, "(Array (_ BitVec 64) (_ BitVec 64))");
+        name.to_string()
+    }
+
+    fn fresh_bv_const(&mut self, prefix: &str, width: u32) -> String {
+        let name = self.fresh(prefix);
+        self.declare_bv(&name, width);
+        name
+    }
+
+    fn fresh_arr_const(&mut self, prefix: &str) -> String {
+        let name = self.fresh(prefix);
+        self.declare_arr(&name);
+        name
+    }
+
+    fn bind_bv(&mut self, width: u32, expr: String) -> String {
+        let e = expr.trim().to_string();
+        if e == "true" || e == "false" {
+            return self.bv_lit(if e == "true" { 1 } else { 0 }, width);
+        }
+        if is_atomic_term(&e)
+            || e.starts_with("(_ bv")
+            || e.starts_with("#x")
+            || e.starts_with("#b")
+        {
+            return e;
+        }
+        let key = (width, e.clone());
+        if let Some(v) = self.bv_cache.get(&key) {
+            return v.clone();
+        }
+        let name = self.fresh("t");
+        self.defs
+            .push_str(&format!("(define-fun {name} () (_ BitVec {width}) {e})\n"));
+        self.bv_cache.insert(key, name.clone());
+        name
+    }
+
+    fn bind_bool(&mut self, expr: String) -> String {
+        let e = expr.trim().to_string();
+        if e == "true" || e == "false" {
+            return e;
+        }
+        if is_atomic_term(&e) {
+            return e;
+        }
+        if let Some(v) = self.bool_cache.get(&e) {
+            return v.clone();
+        }
+        let name = self.fresh("p");
+        self.defs
+            .push_str(&format!("(define-fun {name} () Bool {e})\n"));
+        self.bool_cache.insert(e, name.clone());
+        name
+    }
+
+    fn bind_arr(&mut self, expr: String) -> String {
+        let e = expr.trim().to_string();
+        if is_atomic_term(&e) || e.starts_with("((as const") {
+            return e;
+        }
+        if let Some(v) = self.arr_cache.get(&e) {
+            return v.clone();
+        }
+        let name = self.fresh("a");
+        self.defs.push_str(&format!(
+            "(define-fun {name} () (Array (_ BitVec 64) (_ BitVec 64)) {e})\n"
+        ));
+        self.arr_cache.insert(e, name.clone());
+        name
+    }
+
+    fn not_bool(&mut self, a: &str) -> String {
+        match a {
+            "true" => "false".into(),
+            "false" => "true".into(),
+            _ => self.bind_bool(format!("(not {a})")),
+        }
+    }
+
+    fn and_bool(&mut self, a: &str, b: &str) -> String {
+        if a == "false" || b == "false" {
+            return "false".into();
+        }
+        if a == "true" {
+            return b.to_string();
+        }
+        if b == "true" || a == b {
+            return a.to_string();
+        }
+        self.bind_bool(format!("(and {a} {b})"))
+    }
+
+    fn or_bool(&mut self, a: &str, b: &str) -> String {
+        if a == "true" || b == "true" {
+            return "true".into();
+        }
+        if a == "false" {
+            return b.to_string();
+        }
+        if b == "false" || a == b {
+            return a.to_string();
+        }
+        self.bind_bool(format!("(or {a} {b})"))
+    }
+
+    fn or_many(&mut self, terms: &[String]) -> String {
+        let mut acc = "false".to_string();
+        for t in terms {
+            acc = self.or_bool(&acc, t);
+        }
+        acc
+    }
+
+    fn and_many(&mut self, terms: &[String]) -> String {
+        let mut acc = "true".to_string();
+        for t in terms {
+            acc = self.and_bool(&acc, t);
+        }
+        acc
+    }
+
+    fn ite_bv(&mut self, width: u32, c: &str, t: &str, e: &str) -> String {
+        if t == e {
+            return t.to_string();
+        }
+        if c == "true" {
+            return t.to_string();
+        }
+        if c == "false" {
+            return e.to_string();
+        }
+        self.bind_bv(width, format!("(ite {c} {t} {e})"))
+    }
+
+    fn ite_arr(&mut self, c: &str, t: &str, e: &str) -> String {
+        if t == e {
+            return t.to_string();
+        }
+        if c == "true" {
+            return t.to_string();
+        }
+        if c == "false" {
+            return e.to_string();
+        }
+        self.bind_arr(format!("(ite {c} {t} {e})"))
+    }
+
+    fn bv_lit(&self, val: u128, width: u32) -> String {
+        format!("(_ bv{} {width})", mask_width(val, width))
+    }
+
+    fn bv_lit_i128(&self, val: i128, width: u32) -> String {
+        self.bv_lit(val as u128, width)
+    }
+
+    fn truthy(&mut self, v: &SymVal) -> String {
+        if v.width == 1 {
+            self.bind_bool(format!("(not (= {} #b0))", v.term))
+        } else {
+            let zero = self.bv_lit(0, v.width);
+            self.bind_bool(format!("(not (= {} {zero}))", v.term))
+        }
+    }
+
+    fn assert_trace_eq_terms(&mut self, a: &TraceState, b: &TraceState, out: &mut Vec<String>) {
+        if a.len != b.len {
+            out.push(self.bind_bool(format!("(not (= {} {}))", a.len, b.len)));
+        }
+        if a.ops != b.ops {
+            out.push(self.bind_bool(format!("(not (= {} {}))", a.ops, b.ops)));
+        }
+        let n = a.args.len().max(b.args.len());
+        for i in 0..n {
+            let sa = a.args.get(i).cloned().unwrap_or_else(|| a.ops.clone());
+            let sb = b.args.get(i).cloned().unwrap_or_else(|| b.ops.clone());
+            if sa != sb {
+                out.push(self.bind_bool(format!("(not (= {sa} {sb}))")));
+            }
+        }
+    }
+
+    fn script(&self, assertions: &[String]) -> String {
+        let logic = if self.has_calls {
+            "QF_AUFBV"
+        } else {
+            "QF_ABV"
+        };
+        let mut s = String::new();
+        s.push_str(&format!("(set-logic {logic})\n"));
+        for d in &self.extra_decls {
+            s.push_str(d);
+            s.push('\n');
+        }
+        s.push_str(&self.defs);
+        for a in assertions {
+            s.push_str(&format!("(assert {a})\n"));
+        }
+        s.push_str("(check-sat)\n");
+        s
+    }
+
+    fn empty_trace(&mut self) -> TraceState {
+        let zero_arr = "((as const (Array (_ BitVec 64) (_ BitVec 64))) (_ bv0 64))".to_string();
+        let ops = self.bind_arr(zero_arr.clone());
+        let mut args = Vec::new();
+        for _ in 0..self.max_arity {
+            args.push(self.bind_arr(zero_arr.clone()));
+        }
+        TraceState {
+            len: self.bv_lit(0, 64),
+            ops,
+            args,
+        }
+    }
+
+    fn fresh_trace_consts(&mut self, prefix: &str) -> TraceState {
+        let len = self.fresh_bv_const(&format!("{prefix}len"), 64);
+        let ops = self.fresh_arr_const(&format!("{prefix}ops"));
+        let mut args = Vec::new();
+        for _ in 0..self.max_arity {
+            args.push(self.fresh_arr_const(&format!("{prefix}arg")));
+        }
+        TraceState { len, ops, args }
+    }
+}
+
+fn is_atomic_term(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == ':' || c == '.')
+        && !s.starts_with("(_ ")
+}
+
+fn sanitize(name: &str) -> String {
+    name.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect()
+}
+
+fn mask_width(v: u128, w: u32) -> u128 {
+    if w >= 128 {
+        v
+    } else {
+        v & ((1u128 << w) - 1)
+    }
+}
+
+fn bv_const_value(term: &str, _w: u32) -> Option<u128> {
+    let t = term.trim();
+    if let Some(rest) = t.strip_prefix("(_ bv") {
+        if let Some(val_str) = rest.split_whitespace().next() {
+            if let Ok(v) = val_str.parse::<u128>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Call metadata pre-scan
+// ---------------------------------------------------------------------------
+
+fn callee_key(func: &ClifFunction, callee: &str) -> String {
+    if let Some(decl) = func.fns.get(callee) {
+        format!("{}:{}", decl.key, decl.sig.clone().unwrap_or_default())
+    } else {
+        callee.to_string()
+    }
+}
+
+fn collect_call_meta(orig: &ClifFunction, cand: &ClifFunction) -> CallMeta {
+    let mut keys = BTreeSet::new();
+    let mut max_arity = 0usize;
+    let mut has_calls = false;
+    for f in [orig, cand] {
+        for b in &f.blocks {
+            for ins in &b.instrs {
+                if ins.op == "call" {
+                    has_calls = true;
+                    if let Some(c) = &ins.callee {
+                        keys.insert(callee_key(f, c));
+                    }
+                    max_arity = max_arity.max(ins.operands.len());
+                }
+            }
+            if let Some(ClifTerm::ReturnCall { callee, args, .. }) = &b.term {
+                has_calls = true;
+                keys.insert(callee_key(f, callee));
+                max_arity = max_arity.max(args.len());
+            }
+        }
+    }
+    let mut callee_ids = BTreeMap::new();
+    for (i, k) in keys.into_iter().enumerate() {
+        callee_ids.insert(k, (i + 1) as u64);
+    }
+    CallMeta {
+        callee_ids,
+        max_arity,
+        has_calls,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Symbolic instruction evaluation
+// ---------------------------------------------------------------------------
+
+fn resolve_val(
+    name: &str,
+    env: &HashMap<String, SymVal>,
+    aliases: &HashMap<String, String>,
+) -> Result<SymVal, SmtError> {
+    let mut cur = name.trim().to_string();
+    let mut seen = HashSet::new();
+    while !env.contains_key(&cur) {
+        if !seen.insert(cur.clone()) {
+            return Err(SmtError::Clif(format!("cyclic value alias '{name}'")));
+        }
+        if let Some(next) = aliases.get(&cur) {
+            cur = next.clone();
+        } else {
+            return Err(SmtError::Clif(format!("unbound SSA value '{name}'")));
+        }
+    }
+    Ok(env.get(&cur).unwrap().clone())
+}
+
+fn parse_addr_expr(raw: &str) -> Result<(String, i128), String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err("empty address expression".into());
+    }
+    let mut split_at = None;
+    for (i, ch) in s.char_indices().skip(1) {
+        if ch == '+' || ch == '-' {
+            split_at = Some(i);
+            break;
+        }
+    }
+    if let Some(i) = split_at {
+        let base = s[..i].trim().to_string();
+        let off = parse_int_literal(&s[i..])?;
+        Ok((base, off))
+    } else {
+        Ok((s.to_string(), 0))
+    }
+}
+
+fn eval_addr(
+    ctx: &mut SmtCtx,
+    raw: &str,
+    env: &HashMap<String, SymVal>,
+    aliases: &HashMap<String, String>,
+) -> Result<String, SmtError> {
+    let (base, off) = parse_addr_expr(raw).map_err(SmtError::Clif)?;
+    let bv = resolve_val(&base, env, aliases)?;
+    if bv.width != 64 {
+        return Err(SmtError::Clif(format!(
+            "memory address must be i64 (got i{})",
+            bv.width
+        )));
+    }
+    if off == 0 {
+        Ok(bv.term)
+    } else {
+        let lit = ctx.bv_lit(off as u128, 64);
+        Ok(ctx.bind_bv(64, format!("(bvadd {} {lit})", bv.term)))
+    }
+}
+
+fn pad_bv_to_64(ctx: &mut SmtCtx, v: &SymVal) -> String {
+    if v.width == 64 {
+        v.term.clone()
+    } else if v.width < 64 {
+        ctx.bind_bv(
+            64,
+            format!("((_ zero_extend {}) {})", 64 - v.width, v.term),
+        )
+    } else {
+        ctx.bind_bv(64, format!("((_ extract 63 0) {})", v.term))
+    }
+}
+
+fn emit_call_with_trace(
+    ctx: &mut SmtCtx,
+    func: &ClifFunction,
+    callee: &str,
+    arg_vals: &[SymVal],
+    ret_types: &[ValType],
+    trace: &mut TraceState,
+) -> Result<Vec<SymVal>, SmtError> {
+    let key = callee_key(func, callee);
+    let callee_id = *ctx
+        .callee_ids
+        .get(&key)
+        .ok_or_else(|| SmtError::Clif(format!("unregistered callee '{key}'")))?;
+
+    // 1. Append ordered trace event.
+    let old_len = trace.len.clone();
+    let id_lit = ctx.bv_lit(callee_id as u128, 64);
+    let new_ops = ctx.bind_arr(format!("(store {} {old_len} {id_lit})", trace.ops));
+    let new_len = ctx.bind_bv(64, format!("(bvadd {old_len} {})", ctx.bv_lit(1, 64)));
+    let mut new_args = Vec::new();
+    for j in 0..ctx.max_arity {
+        let av = if j < arg_vals.len() {
+            pad_bv_to_64(ctx, &arg_vals[j])
+        } else {
+            ctx.bv_lit(0, 64)
+        };
+        let old_arr = trace
+            .args
+            .get(j)
+            .cloned()
+            .unwrap_or_else(|| trace.ops.clone());
+        new_args.push(ctx.bind_arr(format!("(store {old_arr} {old_len} {av})")));
+    }
+    trace.len = new_len;
+    trace.ops = new_ops;
+    trace.args = new_args;
+
+    // 2. Uninterpreted function results for this callee.
+    let mut out = Vec::new();
+    let sort_key: String = arg_vals
+        .iter()
+        .map(|a| a.width.to_string())
+        .collect::<Vec<_>>()
+        .join("x");
+    for (ri, rt) in ret_types.iter().enumerate() {
+        let uf_key = format!("{}:{}:{}:{}", sanitize(&key), ri, sort_key, rt.width);
+        let uf_name = if let Some(n) = ctx.call_uf_decls.get(&uf_key) {
+            n.clone()
+        } else {
+            let name = format!(
+                "uf_call_{}_{}_{}_{}",
+                sanitize(&key),
+                ri,
+                sort_key,
+                rt.width
+            );
+            let arg_sorts: Vec<String> = arg_vals
+                .iter()
+                .map(|a| format!("(_ BitVec {})", a.width))
+                .collect();
+            let decl = format!(
+                "(declare-fun {} ({}) (_ BitVec {}))",
+                name,
+                arg_sorts.join(" "),
+                rt.width
+            );
+            if ctx.decl_set.insert(name.clone()) {
+                ctx.extra_decls.push(decl);
+            }
+            ctx.call_uf_decls.insert(uf_key, name.clone());
+            name
+        };
+        let term = if arg_vals.is_empty() {
+            uf_name
+        } else {
+            let args: Vec<&str> = arg_vals.iter().map(|a| a.term.as_str()).collect();
+            format!("({} {})", uf_name, args.join(" "))
+        };
+        out.push(SymVal::new(rt.width, term));
+    }
+    Ok(out)
+}
+
+fn clz_expr(term: &str, w: u32, lits: &dyn Fn(u128) -> String) -> String {
+    let mut expr = lits(w as u128);
+    for i in 0..w {
+        let bit = format!("((_ extract {i} {i}) {term})");
+        let count = lits((w - 1 - i) as u128);
+        expr = format!("(ite (= {bit} #b1) {count} {expr})");
+    }
+    expr
+}
+
+fn ctz_expr(term: &str, w: u32, lits: &dyn Fn(u128) -> String) -> String {
+    let mut expr = lits(w as u128);
+    for i in (0..w).rev() {
+        let bit = format!("((_ extract {i} {i}) {term})");
+        let count = lits(i as u128);
+        expr = format!("(ite (= {bit} #b1) {count} {expr})");
+    }
+    expr
+}
+
+fn popcnt_expr(ctx: &mut SmtCtx, term: &str, w: u32) -> String {
+    let mut acc: Option<String> = None;
+    let one = ctx.bv_lit(1, w);
+    let zero = ctx.bv_lit(0, w);
+    for i in 0..w {
+        let bit = format!("((_ extract {i} {i}) {term})");
+        let bit_bv = ctx.bind_bv(w, format!("(ite (= {bit} #b1) {one} {zero})"));
+        acc = Some(match acc {
+            None => bit_bv,
+            Some(prev) => ctx.bind_bv(w, format!("(bvadd {prev} {bit_bv})")),
+        });
+    }
+    acc.unwrap_or(zero)
+}
+
+fn signed_div_trap(ctx: &mut SmtCtx, a: &SymVal, b: &SymVal, _is_rem: bool) -> Option<String> {
+    let w = b.width;
+    if let Some(bc) = bv_const_value(&b.term, w) {
+        if bc == 0 {
+            return Some("true".into());
+        }
+        if bc != mask_width(u128::MAX, w) {
+            return Some("false".into());
+        }
+        let min_val = ctx.bv_lit(1u128 << (w - 1), w);
+        let cond = ctx.bind_bool(format!("(= {} {min_val})", a.term));
+        return Some(cond);
+    }
+    let zero = ctx.bv_lit(0, w);
+    let minus_one = ctx.bv_lit(u128::MAX, w);
+    let min_val = ctx.bv_lit(1u128 << (w - 1), w);
+    let b_zero = ctx.bind_bool(format!("(= {} {zero})", b.term));
+    let b_neg1 = ctx.bind_bool(format!("(= {} {minus_one})", b.term));
+    let a_min = ctx.bind_bool(format!("(= {} {min_val})", a.term));
+    let ovf = ctx.and_bool(&a_min, &b_neg1);
+    Some(ctx.or_bool(&b_zero, &ovf))
+}
+
+fn eval_instr(
+    ctx: &mut SmtCtx,
+    func: &ClifFunction,
+    env: &mut HashMap<String, SymVal>,
+    aliases: &HashMap<String, String>,
+    mem: &mut String,
+    trace: &mut TraceState,
+    instr: &ClifInstr,
+) -> Result<Option<String>, SmtError> {
+    let op = instr.op.as_str();
+    let get = |name: &str, env: &HashMap<String, SymVal>| -> Result<SymVal, SmtError> {
+        resolve_val(name, env, aliases)
+    };
+    match op {
+        "iconst" | "bconst" => {
+            let width = instr.ty.map(|t| t.width).unwrap_or(64);
+            let imm = instr.imm.as_deref().unwrap_or("0").trim();
+            let val: i128 = if op == "bconst" {
+                match imm {
+                    "true" | "1" => 1,
+                    "false" | "0" => 0,
+                    _ => parse_int_literal(imm).map_err(SmtError::Clif)?,
+                }
+            } else {
+                parse_int_literal(imm).map_err(SmtError::Clif)?
+            };
+            let v = ctx.bv_lit_i128(val, width);
+            if let Some(d) = instr.dests.first() {
+                env.insert(d.clone(), SymVal::new(width, v));
+            }
+            Ok(None)
+        }
+        "iadd" | "isub" | "imul" | "band" | "bor" | "bxor" | "sdiv" | "udiv" | "srem"
+        | "urem" | "ishl" | "ushr" | "sshr" => {
+            if instr.operands.len() < 2 {
+                return Err(SmtError::Clif(format!(
+                    "operator {op} expects 2 operands: {}",
+                    instr.raw
+                )));
+            }
+            let a = get(&instr.operands[0], env)?;
+            let b = get(&instr.operands[1], env)?;
+            let w = instr.ty.map(|t| t.width).unwrap_or(a.width);
+            if a.width != w || b.width != w {
+                return Err(SmtError::Clif(format!(
+                    "width mismatch in {op}: {}/{}/{} ({})",
+                    a.width, b.width, w, instr.raw
+                )));
+            }
+            let dest = instr.dests.first().cloned();
+            let term = match op {
+                "iadd" => ctx.bind_bv(w, format!("(bvadd {} {})", a.term, b.term)),
+                "isub" => ctx.bind_bv(w, format!("(bvsub {} {})", a.term, b.term)),
+                "imul" => ctx.bind_bv(w, format!("(bvmul {} {})", a.term, b.term)),
+                "band" => ctx.bind_bv(w, format!("(bvand {} {})", a.term, b.term)),
+                "bor" => ctx.bind_bv(w, format!("(bvor {} {})", a.term, b.term)),
+                "bxor" => ctx.bind_bv(w, format!("(bvxor {} {})", a.term, b.term)),
+                "ishl" | "ushr" | "sshr" => {
+                    let mask = ctx.bv_lit((w - 1) as u128, w);
+                    let sh = ctx.bind_bv(w, format!("(bvand {} {mask})", b.term));
+                    match op {
+                        "ishl" => ctx.bind_bv(w, format!("(bvshl {} {sh})", a.term)),
+                        "ushr" => ctx.bind_bv(w, format!("(bvlshr {} {sh})", a.term)),
+                        _ => ctx.bind_bv(w, format!("(bvashr {} {sh})", a.term)),
+                    }
+                }
+                "sdiv" => {
+                    let res = ctx.bind_bv(w, format!("(bvsdiv {} {})", a.term, b.term));
+                    if let Some(d) = dest {
+                        env.insert(d, SymVal::new(w, res));
+                    }
+                    return Ok(signed_div_trap(ctx, &a, &b, false));
+                }
+                "srem" => {
+                    let res = ctx.bind_bv(w, format!("(bvsrem {} {})", a.term, b.term));
+                    if let Some(d) = dest {
+                        env.insert(d, SymVal::new(w, res));
+                    }
+                    return Ok(signed_div_trap(ctx, &a, &b, true));
+                }
+                "udiv" | "urem" => {
+                    let expr = if op == "udiv" {
+                        format!("(bvudiv {} {})", a.term, b.term)
+                    } else {
+                        format!("(bvurem {} {})", a.term, b.term)
+                    };
+                    let res = ctx.bind_bv(w, expr);
+                    if let Some(d) = dest {
+                        env.insert(d, SymVal::new(w, res));
+                    }
+                    let zero = ctx.bv_lit(0, w);
+                    let tc = if bv_const_value(&b.term, w) == Some(0) {
+                        "true".to_string()
+                    } else if bv_const_value(&b.term, w).is_some() {
+                        "false".to_string()
+                    } else {
+                        ctx.bind_bool(format!("(= {} {zero})", b.term))
+                    };
+                    return Ok(Some(tc));
+                }
+                _ => unreachable!(),
+            };
+            if let Some(d) = dest {
+                env.insert(d, SymVal::new(w, term));
+            }
+            Ok(None)
+        }
+        "ineg" | "bnot" | "clz" | "ctz" | "popcnt" => {
+            let a = get(
+                instr.operands.first().ok_or_else(|| {
+                    SmtError::Clif(format!("{op} missing operand: {}", instr.raw))
+                })?,
+                env,
+            )?;
+            let w = instr.ty.map(|t| t.width).unwrap_or(a.width);
+            if a.width != w {
+                return Err(SmtError::Clif(format!(
+                    "width mismatch in {op}: {} vs {} ({})",
+                    a.width, w, instr.raw
+                )));
+            }
+            let term = match op {
+                "ineg" => ctx.bind_bv(w, format!("(bvneg {})", a.term)),
+                "bnot" => ctx.bind_bv(w, format!("(bvnot {})", a.term)),
+                "clz" => {
+                    let lits = |v: u128| ctx.bv_lit(v, w);
+                    let expr = clz_expr(&a.term, w, &lits);
+                    ctx.bind_bv(w, expr)
+                }
+                "ctz" => {
+                    let lits = |v: u128| ctx.bv_lit(v, w);
+                    let expr = ctz_expr(&a.term, w, &lits);
+                    ctx.bind_bv(w, expr)
+                }
+                "popcnt" => popcnt_expr(ctx, &a.term, w),
+                _ => unreachable!(),
+            };
+            if let Some(d) = instr.dests.first() {
+                env.insert(d.clone(), SymVal::new(w, term));
+            }
+            Ok(None)
+        }
+        "ireduce" | "uextend" | "sextend" | "bitcast" => {
+            let a = get(
+                instr.operands.first().ok_or_else(|| {
+                    SmtError::Clif(format!("{op} missing operand: {}", instr.raw))
+                })?,
+                env,
+            )?;
+            let w = instr.ty.map(|t| t.width).unwrap_or(a.width);
+            let term = match op {
+                "ireduce" => {
+                    if a.width <= w {
+                        a.term.clone()
+                    } else {
+                        ctx.bind_bv(w, format!("((_ extract {} 0) {})", w - 1, a.term))
+                    }
+                }
+                "uextend" => {
+                    if a.width < w {
+                        ctx.bind_bv(
+                            w,
+                            format!("((_ zero_extend {}) {})", w - a.width, a.term),
+                        )
+                    } else if a.width == w {
+                        a.term.clone()
+                    } else {
+                        ctx.bind_bv(w, format!("((_ extract {} 0) {})", w - 1, a.term))
+                    }
+                }
+                "sextend" => {
+                    if a.width < w {
+                        ctx.bind_bv(
+                            w,
+                            format!("((_ sign_extend {}) {})", w - a.width, a.term),
+                        )
+                    } else if a.width == w {
+                        a.term.clone()
+                    } else {
+                        ctx.bind_bv(w, format!("((_ extract {} 0) {})", w - 1, a.term))
+                    }
+                }
+                "bitcast" => {
+                    if a.width != w {
+                        return Err(SmtError::Clif(format!(
+                            "bitcast width mismatch {} -> {} ({})",
+                            a.width, w, instr.raw
+                        )));
+                    }
+                    a.term.clone()
+                }
+                _ => unreachable!(),
+            };
+            if let Some(d) = instr.dests.first() {
+                env.insert(d.clone(), SymVal::new(w, term));
+            }
+            Ok(None)
+        }
+        "icmp" => {
+            if instr.operands.len() != 2 {
+                return Err(SmtError::Clif(format!(
+                    "icmp expects 2 operands: {}",
+                    instr.raw
+                )));
+            }
+            let a = get(&instr.operands[0], env)?;
+            let b = get(&instr.operands[1], env)?;
+            let w = instr.ty.map(|t| t.width).unwrap_or(a.width);
+            if a.width != w || b.width != w {
+                return Err(SmtError::Clif(format!(
+                    "icmp width mismatch {}/{}/{} ({})",
+                    a.width, b.width, w, instr.raw
+                )));
+            }
+            let cc = instr.cc.as_deref().unwrap_or("eq");
+            let cond_expr = match cc {
+                "eq" => format!("(= {} {})", a.term, b.term),
+                "ne" => format!("(not (= {} {}))", a.term, b.term),
+                "slt" => format!("(bvslt {} {})", a.term, b.term),
+                "sle" => format!("(bvsle {} {})", a.term, b.term),
+                "sgt" => format!("(bvsgt {} {})", a.term, b.term),
+                "sge" => format!("(bvsge {} {})", a.term, b.term),
+                "ult" => format!("(bvult {} {})", a.term, b.term),
+                "ule" => format!("(bvule {} {})", a.term, b.term),
+                "ugt" => format!("(bvugt {} {})", a.term, b.term),
+                "uge" => format!("(bvuge {} {})", a.term, b.term),
+                _ => {
+                    return Err(SmtError::Clif(format!(
+                        "unsupported icmp condition '{cc}' in {}",
+                        instr.raw
+                    )))
+                }
+            };
+            let cond = ctx.bind_bool(cond_expr);
+            let one = ctx.bv_lit(1, 8);
+            let zero = ctx.bv_lit(0, 8);
+            let res = ctx.bind_bv(8, format!("(ite {cond} {one} {zero})"));
+            if let Some(d) = instr.dests.first() {
+                env.insert(d.clone(), SymVal::new(8, res));
+            }
+            Ok(None)
+        }
+        "select" | "select_spectre_guard" => {
+            if instr.operands.len() < 3 {
+                return Err(SmtError::Clif(format!(
+                    "select expects 3 operands: {}",
+                    instr.raw
+                )));
+            }
+            let c = get(&instr.operands[0], env)?;
+            let t = get(&instr.operands[1], env)?;
+            let e = get(&instr.operands[2], env)?;
+            if t.width != e.width {
+                return Err(SmtError::Clif(format!(
+                    "select branch type mismatch {}/{} ({})",
+                    t.width, e.width, instr.raw
+                )));
+            }
+            let cbool = ctx.truthy(&c);
+            let res = ctx.ite_bv(t.width, &cbool, &t.term, &e.term);
+            if let Some(d) = instr.dests.first() {
+                env.insert(d.clone(), SymVal::new(t.width, res));
+            }
+            Ok(None)
+        }
+        "sadd_overflow" | "ssub_overflow" | "smul_overflow" | "uadd_overflow"
+        | "usub_overflow" | "umul_overflow" => {
+            if instr.operands.len() != 2 {
+                return Err(SmtError::Clif(format!(
+                    "{op} expects 2 operands: {}",
+                    instr.raw
+                )));
+            }
+            let a = get(&instr.operands[0], env)?;
+            let b = get(&instr.operands[1], env)?;
+            let w = instr.ty.map(|t| t.width).unwrap_or(a.width);
+            if a.width != w || b.width != w {
+                return Err(SmtError::Clif(format!(
+                    "{op} width mismatch {}/{}/{} ({})",
+                    a.width, b.width, w, instr.raw
+                )));
+            }
+            let (res_expr, ovf_expr) = match op {
+                "sadd_overflow" => {
+                    let r = ctx.bind_bv(w, format!("(bvadd {} {})", a.term, b.term));
+                    let zero = ctx.bv_lit(0, w);
+                    let ovf = format!(
+                        "(or (and (bvslt {} {zero}) (bvslt {} {zero}) (bvsge {r} {zero})) \
+                              (and (bvsge {} {zero}) (bvsge {} {zero}) (bvslt {r} {zero})))",
+                        a.term, b.term, a.term, b.term
+                    );
+                    (r, ovf)
+                }
+                "ssub_overflow" => {
+                    let r = ctx.bind_bv(w, format!("(bvsub {} {})", a.term, b.term));
+                    let zero = ctx.bv_lit(0, w);
+                    let ovf = format!(
+                        "(or (and (bvslt {} {zero}) (bvsge {} {zero}) (bvsge {r} {zero})) \
+                              (and (bvsge {} {zero}) (bvslt {} {zero}) (bvslt {r} {zero})))",
+                        a.term, b.term, a.term, b.term
+                    );
+                    (r, ovf)
+                }
+                "smul_overflow" => {
+                    let r = ctx.bind_bv(w, format!("(bvmul {} {})", a.term, b.term));
+                    let wide = format!(
+                        "(bvmul ((_ sign_extend {w}) {}) ((_ sign_extend {w}) {}))",
+                        a.term, b.term
+                    );
+                    let wide = ctx.bind_bv(2 * w, wide);
+                    let back = ctx.bind_bv(2 * w, format!("((_ sign_extend {w}) {r})"));
+                    let ovf = format!("(not (= {wide} {back}))");
+                    (r, ovf)
+                }
+                "uadd_overflow" => {
+                    let r = ctx.bind_bv(w, format!("(bvadd {} {})", a.term, b.term));
+                    let wide = ctx.bind_bv(
+                        2 * w,
+                        format!(
+                            "(bvadd ((_ zero_extend {w}) {}) ((_ zero_extend {w}) {}))",
+                            a.term, b.term
+                        ),
+                    );
+                    let back = ctx.bind_bv(2 * w, format!("((_ zero_extend {w}) {r})"));
+                    let ovf = format!("(not (= {wide} {back}))");
+                    (r, ovf)
+                }
+                "usub_overflow" => {
+                    let r = ctx.bind_bv(w, format!("(bvsub {} {})", a.term, b.term));
+                    let ovf = format!("(bvult {} {})", a.term, b.term);
+                    (r, ovf)
+                }
+                "umul_overflow" => {
+                    let r = ctx.bind_bv(w, format!("(bvmul {} {})", a.term, b.term));
+                    let wide = ctx.bind_bv(
+                        2 * w,
+                        format!(
+                            "(bvmul ((_ zero_extend {w}) {}) ((_ zero_extend {w}) {}))",
+                            a.term, b.term
+                        ),
+                    );
+                    let back = ctx.bind_bv(2 * w, format!("((_ zero_extend {w}) {r})"));
+                    let ovf = format!("(not (= {wide} {back}))");
+                    (r, ovf)
+                }
+                _ => unreachable!(),
+            };
+            let ovf_bool = ctx.bind_bool(ovf_expr);
+            let one = ctx.bv_lit(1, 8);
+            let zero = ctx.bv_lit(0, 8);
+            let ovf_bv = ctx.bind_bv(8, format!("(ite {ovf_bool} {one} {zero})"));
+            if let Some(d) = instr.dests.first() {
+                env.insert(d.clone(), SymVal::new(w, res_expr));
+            }
+            if let Some(d) = instr.dests.get(1) {
+                env.insert(d.clone(), SymVal::new(8, ovf_bv));
+            }
+            Ok(None)
+        }
+        "load" | "uload8" | "uload16" | "uload32" | "sload8" | "sload16" | "sload32" => {
+            let w = instr
+                .ty
+                .map(|t| t.width)
+                .ok_or_else(|| SmtError::Clif(format!("load missing width: {}", instr.raw)))?;
+            let raw_addr = instr
+                .mem_addr
+                .as_deref()
+                .ok_or_else(|| SmtError::Clif(format!("load missing address: {}", instr.raw)))?;
+            let addr = eval_addr(ctx, raw_addr, env, aliases)?;
+            let mem_cur = mem.clone();
+            let raw_val = ctx.bind_bv(64, format!("(select {mem_cur} {addr})"));
+            let val = if w == 64 {
+                raw_val
+            } else if w < 64 {
+                ctx.bind_bv(w, format!("((_ extract {} 0) {raw_val})", w - 1))
+            } else {
+                ctx.bind_bv(w, format!("((_ zero_extend {}) {raw_val})", w - 64))
+            };
+            if let Some(d) = instr.dests.first() {
+                env.insert(d.clone(), SymVal::new(w, val));
+            }
+            Ok(None)
+        }
+        "store" => {
+            let val_name = instr
+                .store_val
+                .as_deref()
+                .ok_or_else(|| SmtError::Clif(format!("store missing value: {}", instr.raw)))?;
+            let raw_addr = instr
+                .mem_addr
+                .as_deref()
+                .ok_or_else(|| SmtError::Clif(format!("store missing address: {}", instr.raw)))?;
+            let v = get(val_name, env)?;
+            let addr = eval_addr(ctx, raw_addr, env, aliases)?;
+            let pad = pad_bv_to_64(ctx, &v);
+            let mem_cur = mem.clone();
+            *mem = ctx.bind_arr(format!("(store {mem_cur} {addr} {pad})"));
+            Ok(None)
+        }
+        "call" => {
+            let callee = instr
+                .callee
+                .as_deref()
+                .ok_or_else(|| SmtError::Clif(format!("call missing callee: {}", instr.raw)))?;
+            let mut arg_vals = Vec::new();
+            for a in &instr.operands {
+                arg_vals.push(get(a, env)?);
+            }
+            let ret_types = call_return_types(func, callee, instr.dests.len())?;
+            if ret_types.len() != instr.dests.len() {
+                return Err(SmtError::Clif(format!(
+                    "call return count mismatch in {} (sig has {}, dests {})",
+                    instr.raw,
+                    ret_types.len(),
+                    instr.dests.len()
+                )));
+            }
+            let results = emit_call_with_trace(ctx, func, callee, &arg_vals, &ret_types, trace)?;
+            for (i, rv) in results.into_iter().enumerate() {
+                if let Some(d) = instr.dests.get(i) {
+                    env.insert(d.clone(), rv);
+                }
+            }
+            Ok(None)
+        }
+        "symbol_value" => {
+            let gv = instr
+                .operands
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "gv0".to_string());
+            let sym = func
+                .globals
+                .get(&gv)
+                .cloned()
+                .unwrap_or_else(|| gv.clone());
+            let width = instr.ty.map(|t| t.width).unwrap_or(64);
+            let name = format!("clif_glob_{}", sanitize(&sym));
+            ctx.declare_bv(&name, width);
+            if let Some(d) = instr.dests.first() {
+                env.insert(d.clone(), SymVal::new(width, name));
+            }
+            Ok(None)
+        }
+        "get_stack_pointer" => {
+            let width = instr.ty.map(|t| t.width).unwrap_or(64);
+            let name = format!("clif_stack_ptr_{width}");
+            ctx.declare_bv(&name, width);
+            if let Some(d) = instr.dests.first() {
+                env.insert(d.clone(), SymVal::new(width, name));
+            }
+            Ok(None)
+        }
+        "stack_addr" => {
+            let raw = instr
+                .operands
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "ss0".to_string());
+            let (base, off) = parse_addr_expr(&raw).map_err(SmtError::Clif)?;
+            let width = instr.ty.map(|t| t.width).unwrap_or(64);
+            let base_name = format!("clif_stack_slot_{}", sanitize(&base));
+            ctx.declare_bv(&base_name, width);
+            let term = if off == 0 {
+                base_name
+            } else {
+                let lit = ctx.bv_lit(off as u128, width);
+                ctx.bind_bv(width, format!("(bvadd {base_name} {lit})"))
+            };
+            if let Some(d) = instr.dests.first() {
+                env.insert(d.clone(), SymVal::new(width, term));
+            }
+            Ok(None)
+        }
+        _ => Err(SmtError::Clif(format!(
+            "unsupported CLIF instruction '{op}': {}",
+            instr.raw
+        ))),
+    }
+}
+
+fn call_return_types(
+    func: &ClifFunction,
+    callee: &str,
+    dest_count: usize,
+) -> Result<Vec<ValType>, SmtError> {
+    if let Some(decl) = func.fns.get(callee) {
+        if let Some(sig_name) = &decl.sig {
+            if let Some(sig) = func.sigs.get(sig_name) {
+                return Ok(sig.returns.clone());
+            }
+        }
+    }
+    if dest_count == 0 {
+        Ok(Vec::new())
+    } else {
+        Ok(vec![ValType::i64(); dest_count])
+    }
+}
+
+fn function_call_return_types(
+    func: &ClifFunction,
+    callee: &str,
+) -> Result<Vec<ValType>, SmtError> {
+    if let Some(decl) = func.fns.get(callee) {
+        if let Some(sig_name) = &decl.sig {
+            if let Some(sig) = func.sigs.get(sig_name) {
+                if sig.returns.len() == func.returns.len() {
+                    return Ok(sig.returns.clone());
+                }
+            }
+        }
+    }
+    Ok(func.returns.clone())
+}
+
+// ---------------------------------------------------------------------------
+// CFG analysis and path-merged symbolic execution
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct CfgAnalysis {
+    reachable: HashSet<u32>,
+    headers: HashSet<u32>,
+    has_cycle: bool,
+}
+
+fn terminator_targets(t: &ClifTerm) -> Vec<u32> {
+    match t {
+        ClifTerm::Jump { target } => vec![target.block],
+        ClifTerm::Brif { then_t, else_t, .. } => vec![then_t.block, else_t.block],
+        _ => Vec::new(),
+    }
+}
+
+fn analyze_cfg(func: &ClifFunction) -> CfgAnalysis {
+    let mut headers = HashSet::new();
+    let mut reachable = HashSet::new();
+    let mut state: HashMap<u32, u8> = HashMap::new();
+    fn dfs(
+        func: &ClifFunction,
+        u: u32,
+        state: &mut HashMap<u32, u8>,
+        headers: &mut HashSet<u32>,
+        reachable: &mut HashSet<u32>,
+    ) {
+        state.insert(u, 1);
+        reachable.insert(u);
+        if let Some(&pos) = func.block_by_id.get(&u) {
+            if let Some(t) = &func.blocks[pos].term {
+                for v in terminator_targets(t) {
+                    if !func.block_by_id.contains_key(&v) {
+                        continue;
+                    }
+                    match state.get(&v).copied().unwrap_or(0) {
+                        0 => dfs(func, v, state, headers, reachable),
+                        1 => {
+                            headers.insert(v);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        state.insert(u, 2);
+    }
+    dfs(
+        func,
+        func.entry_block,
+        &mut state,
+        &mut headers,
+        &mut reachable,
+    );
+    let has_cycle = !headers.is_empty();
+    CfgAnalysis {
+        reachable,
+        headers,
+        has_cycle,
+    }
+}
+
+#[derive(Clone, Debug)]
+struct EdgeOutcome {
+    target: u32,
+    cond: String,
+    params: Vec<SymVal>,
+    mem: String,
+    trace: TraceState,
+}
+
+#[derive(Clone, Debug)]
+struct TermPath {
+    cond: String,
+    trapped: bool,
+    ret_vals: Vec<SymVal>,
+    mem: String,
+    trace: TraceState,
+}
+
+#[derive(Clone, Debug, Default)]
+struct RunOutcome {
+    edges: Vec<EdgeOutcome>,
+    terms: Vec<TermPath>,
+}
+
+#[derive(Clone)]
+struct IncomingEdge {
+    cond: String,
+    params: Vec<SymVal>,
+    mem: String,
+    trace: TraceState,
+}
+
+fn zero_ret_vals(ctx: &SmtCtx, rets: &[ValType]) -> Vec<SymVal> {
+    rets.iter()
+        .map(|t| SymVal::new(t.width, ctx.bv_lit(0, t.width)))
+        .collect()
+}
+
+fn merge_bv_pairs(
+    ctx: &mut SmtCtx,
+    width: u32,
+    pairs: &[(String, SymVal)],
+) -> Result<SymVal, SmtError> {
+    let active: Vec<(String, SymVal)> = pairs
+        .iter()
+        .filter(|(c, _)| c != "false")
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        return Ok(SymVal::new(width, ctx.bv_lit(0, width)));
+    }
+    let mut res = active.last().unwrap().1.clone();
+    for (c, v) in active[..active.len() - 1].iter().rev() {
+        if v.width != width || res.width != width {
+            return Err(SmtError::Clif(format!(
+                "merge width mismatch: {} / {} / expected {}",
+                v.width, res.width, width
+            )));
+        }
+        let term = ctx.ite_bv(width, c, &v.term, &res.term);
+        res = SymVal::new(width, term);
+    }
+    if res.width != width {
+        return Err(SmtError::Clif(format!(
+            "merge width mismatch: {} / expected {}",
+            res.width, width
+        )));
+    }
+    Ok(res)
+}
+
+fn merge_arr_pairs(ctx: &mut SmtCtx, pairs: &[(String, String)]) -> String {
+    let active: Vec<(String, String)> = pairs
+        .iter()
+        .filter(|(c, _)| c != "false")
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        let zero_arr = "((as const (Array (_ BitVec 64) (_ BitVec 64))) (_ bv0 64))".to_string();
+        return ctx.bind_arr(zero_arr);
+    }
+    let mut res = active.last().unwrap().1.clone();
+    for (c, v) in active[..active.len() - 1].iter().rev() {
+        res = ctx.ite_arr(c, v, &res);
+    }
+    res
+}
+
+fn merge_traces(ctx: &mut SmtCtx, pairs: &[(String, TraceState)]) -> TraceState {
+    let active: Vec<(String, TraceState)> = pairs
+        .iter()
+        .filter(|(c, _)| c != "false")
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        return ctx.empty_trace();
+    }
+    let len_pairs: Vec<(String, SymVal)> = active
+        .iter()
+        .map(|(c, t)| (c.clone(), SymVal::new(64, t.len.clone())))
+        .collect();
+    let len = merge_bv_pairs(ctx, 64, &len_pairs)
+        .map(|v| v.term)
+        .unwrap_or_else(|_| ctx.bv_lit(0, 64));
+    let ops_pairs: Vec<(String, String)> = active
+        .iter()
+        .map(|(c, t)| (c.clone(), t.ops.clone()))
+        .collect();
+    let ops = merge_arr_pairs(ctx, &ops_pairs);
+    let nargs = active.last().unwrap().1.args.len();
+    let mut args = Vec::new();
+    for j in 0..nargs {
+        let ap: Vec<(String, String)> = active
+            .iter()
+            .map(|(c, t)| {
+                (
+                    c.clone(),
+                    t.args.get(j).cloned().unwrap_or_else(|| t.ops.clone()),
+                )
+            })
+            .collect();
+        args.push(merge_arr_pairs(ctx, &ap));
+    }
+    TraceState { len, ops, args }
+}
+
+fn topo_order_with_cutpoints(
+    func: &ClifFunction,
+    start: u32,
+    cutpoints: &HashSet<u32>,
+) -> Result<Vec<u32>, SmtError> {
+    let mut state: HashMap<u32, u8> = HashMap::new();
+    let mut order = Vec::new();
+    fn visit(
+        func: &ClifFunction,
+        u: u32,
+        cutpoints: &HashSet<u32>,
+        state: &mut HashMap<u32, u8>,
+        order: &mut Vec<u32>,
+    ) -> Result<(), SmtError> {
+        match state.get(&u).copied().unwrap_or(0) {
+            1 => {
+                return Err(SmtError::Clif(
+                    "cycle remains after cutpoint removal (unsupported nested/complex loop)".into(),
+                ))
+            }
+            2 => return Ok(()),
+            _ => {}
+        }
+        state.insert(u, 1);
+        let pos = func
+            .block_by_id
+            .get(&u)
+            .ok_or_else(|| SmtError::Clif(format!("edge to unknown block{u}")))?;
+        if let Some(t) = &func.blocks[*pos].term {
+            for v in terminator_targets(t) {
+                if !func.block_by_id.contains_key(&v) {
+                    continue;
+                }
+                if cutpoints.contains(&v) {
+                    continue;
+                }
+                visit(func, v, cutpoints, state, order)?;
+            }
+        }
+        state.insert(u, 2);
+        order.push(u);
+        Ok(())
+    }
+    visit(func, start, cutpoints, &mut state, &mut order)?;
+    order.reverse();
+    Ok(order)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_cfg(
+    ctx: &mut SmtCtx,
+    func: &ClifFunction,
+    start_block: u32,
+    initial_params: Vec<SymVal>,
+    initial_cond: String,
+    initial_mem: String,
+    initial_trace: TraceState,
+    cutpoints: &HashSet<u32>,
+    extra_seed: &HashMap<String, SymVal>,
+    stop_at_start_cutpoint: bool,
+) -> Result<RunOutcome, SmtError> {
+    let mut outcome = RunOutcome::default();
+    let mut topo = topo_order_with_cutpoints(func, start_block, cutpoints)?;
+    if stop_at_start_cutpoint && cutpoints.contains(&start_block) {
+        outcome.edges.push(EdgeOutcome {
+            target: start_block,
+            cond: initial_cond,
+            params: initial_params,
+            mem: initial_mem,
+            trace: initial_trace,
+        });
+        return Ok(outcome);
+    }
+    if let Some(pos) = topo.iter().position(|&b| b == start_block) {
+        if pos != 0 {
+            topo.remove(pos);
+            topo.insert(0, start_block);
+        }
+    }
+    let mut incoming: HashMap<u32, Vec<IncomingEdge>> = HashMap::new();
+    incoming.insert(
+        start_block,
+        vec![IncomingEdge {
+            cond: if initial_cond.is_empty() {
+                "true".into()
+            } else {
+                initial_cond
+            },
+            params: initial_params,
+            mem: initial_mem,
+            trace: initial_trace,
+        }],
+    );
+
+    let mut env: HashMap<String, SymVal> = HashMap::new();
+    for (k, v) in extra_seed {
+        env.insert(k.clone(), v.clone());
+    }
+
+    for block_id in topo {
+        let pos = *func
+            .block_by_id
+            .get(&block_id)
+            .ok_or_else(|| SmtError::Clif(format!("unknown block{block_id}")))?;
+        let block = &func.blocks[pos];
+        let Some(edges_in) = incoming.remove(&block_id) else {
+            continue;
+        };
+        if edges_in.is_empty() {
+            continue;
+        }
+        let conds: Vec<String> = edges_in.iter().map(|e| e.cond.clone()).collect();
+        let live0 = ctx.or_many(&conds);
+        if live0 == "false" {
+            continue;
+        }
+        for (pi, (pname, pty)) in block.params.iter().enumerate() {
+            let mut pairs = Vec::new();
+            for e in &edges_in {
+                if e.cond == "false" {
+                    continue;
+                }
+                let v = e.params.get(pi).cloned().ok_or_else(|| {
+                    SmtError::Clif(format!(
+                        "block{} edge passed {} params, expected {}",
+                        block_id,
+                        e.params.len(),
+                        block.params.len()
+                    ))
+                })?;
+                pairs.push((e.cond.clone(), v));
+            }
+            let merged = merge_bv_pairs(ctx, pty.width, &pairs)?;
+            env.insert(pname.clone(), merged);
+        }
+        let mem_pairs: Vec<(String, String)> = edges_in
+            .iter()
+            .filter(|e| e.cond != "false")
+            .map(|e| (e.cond.clone(), e.mem.clone()))
+            .collect();
+        let mut mem = merge_arr_pairs(ctx, &mem_pairs);
+        let trace_pairs: Vec<(String, TraceState)> = edges_in
+            .iter()
+            .filter(|e| e.cond != "false")
+            .map(|e| (e.cond.clone(), e.trace.clone()))
+            .collect();
+        let mut trace = merge_traces(ctx, &trace_pairs);
+        let mut live = live0;
+
+        for instr in &block.instrs {
+            if live == "false" {
+                break;
+            }
+            let trap = eval_instr(
+                ctx,
+                func,
+                &mut env,
+                &func.aliases,
+                &mut mem,
+                &mut trace,
+                instr,
+            )?;
+            if let Some(tc) = trap {
+                if tc != "false" {
+                    let trap_cond = ctx.and_bool(&live, &tc);
+                    if trap_cond != "false" {
+                        outcome.terms.push(TermPath {
+                            cond: trap_cond,
+                            trapped: true,
+                            ret_vals: zero_ret_vals(ctx, &func.returns),
+                            mem: mem.clone(),
+                            trace: trace.clone(),
+                        });
+                    }
+                    let ntc = ctx.not_bool(&tc);
+                    live = ctx.and_bool(&live, &ntc);
+                }
+            }
+        }
+        if live == "false" {
+            continue;
+        }
+        let term = block
+            .term
+            .as_ref()
+            .ok_or_else(|| SmtError::Clif(format!("block{block_id} has no terminator")))?;
+        match term {
+            ClifTerm::Jump { target } => {
+                let params = eval_target_args(ctx, func, &env, &func.aliases, target)?;
+                if cutpoints.contains(&target.block) {
+                    outcome.edges.push(EdgeOutcome {
+                        target: target.block,
+                        cond: live,
+                        params,
+                        mem,
+                        trace,
+                    });
+                } else {
+                    incoming.entry(target.block).or_default().push(IncomingEdge {
+                        cond: live,
+                        params,
+                        mem,
+                        trace,
+                    });
+                }
+            }
+            ClifTerm::Brif {
+                cond,
+                then_t,
+                else_t,
+            } => {
+                let cv = resolve_val(cond, &env, &func.aliases)?;
+                let truthy = ctx.truthy(&cv);
+                let not_truthy = ctx.not_bool(&truthy);
+                let then_cond = ctx.and_bool(&live, &truthy);
+                let else_cond = ctx.and_bool(&live, &not_truthy);
+                if then_cond != "false" {
+                    let params = eval_target_args(ctx, func, &env, &func.aliases, then_t)?;
+                    if cutpoints.contains(&then_t.block) {
+                        outcome.edges.push(EdgeOutcome {
+                            target: then_t.block,
+                            cond: then_cond,
+                            params,
+                            mem: mem.clone(),
+                            trace: trace.clone(),
+                        });
+                    } else {
+                        incoming.entry(then_t.block).or_default().push(IncomingEdge {
+                            cond: then_cond,
+                            params,
+                            mem: mem.clone(),
+                            trace: trace.clone(),
+                        });
+                    }
+                }
+                if else_cond != "false" {
+                    let params = eval_target_args(ctx, func, &env, &func.aliases, else_t)?;
+                    if cutpoints.contains(&else_t.block) {
+                        outcome.edges.push(EdgeOutcome {
+                            target: else_t.block,
+                            cond: else_cond,
+                            params,
+                            mem,
+                            trace,
+                        });
+                    } else {
+                        incoming.entry(else_t.block).or_default().push(IncomingEdge {
+                            cond: else_cond,
+                            params,
+                            mem,
+                            trace,
+                        });
+                    }
+                }
+            }
+            ClifTerm::Return { vals } => {
+                if vals.len() != func.returns.len() {
+                    return Err(SmtError::Clif(format!(
+                        "block{block_id} returns {} values, signature has {}",
+                        vals.len(),
+                        func.returns.len()
+                    )));
+                }
+                let mut ret_vals = Vec::new();
+                for (i, vn) in vals.iter().enumerate() {
+                    let v = resolve_val(vn, &env, &func.aliases)?;
+                    let expected = func.returns[i].width;
+                    if v.width != expected {
+                        return Err(SmtError::Clif(format!(
+                            "return value {vn} width {} != expected {}",
+                            v.width, expected
+                        )));
+                    }
+                    ret_vals.push(v);
+                }
+                outcome.terms.push(TermPath {
+                    cond: live,
+                    trapped: false,
+                    ret_vals,
+                    mem,
+                    trace,
+                });
+            }
+            ClifTerm::Trap { .. } => {
+                outcome.terms.push(TermPath {
+                    cond: live,
+                    trapped: true,
+                    ret_vals: zero_ret_vals(ctx, &func.returns),
+                    mem,
+                    trace,
+                });
+            }
+            ClifTerm::ReturnCall { callee, args, .. } => {
+                let mut arg_vals = Vec::new();
+                for a in args {
+                    arg_vals.push(resolve_val(a, &env, &func.aliases)?);
+                }
+                let ret_types = function_call_return_types(func, callee)?;
+                let results =
+                    emit_call_with_trace(ctx, func, callee, &arg_vals, &ret_types, &mut trace)?;
+                if results.len() != func.returns.len() {
+                    return Err(SmtError::Clif(format!(
+                        "return_call results count {} != function returns {}",
+                        results.len(),
+                        func.returns.len()
+                    )));
+                }
+                let mut ret_vals = Vec::new();
+                for (i, rv) in results.into_iter().enumerate() {
+                    let expected = func.returns[i].width;
+                    if rv.width != expected {
+                        return Err(SmtError::Clif(format!(
+                            "return_call result width {} != expected {}",
+                            rv.width, expected
+                        )));
+                    }
+                    ret_vals.push(rv);
+                }
+                outcome.terms.push(TermPath {
+                    cond: live,
+                    trapped: false,
+                    ret_vals,
+                    mem,
+                    trace,
+                });
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+fn eval_target_args(
+    _ctx: &mut SmtCtx,
+    func: &ClifFunction,
+    env: &HashMap<String, SymVal>,
+    aliases: &HashMap<String, String>,
+    target: &ClifTarget,
+) -> Result<Vec<SymVal>, SmtError> {
+    let pos = func
+        .block_by_id
+        .get(&target.block)
+        .ok_or_else(|| SmtError::Clif(format!("unknown target block{}", target.block)))?;
+    let expected = func.blocks[*pos].params.len();
+    if target.args.len() != expected {
+        return Err(SmtError::Clif(format!(
+            "block{} expects {} params, edge passes {}",
+            target.block,
+            expected,
+            target.args.len()
+        )));
+    }
+    let mut out = Vec::new();
+    for (i, a) in target.args.iter().enumerate() {
+        let v = resolve_val(a, env, aliases)?;
+        let w = func.blocks[*pos].params[i].1.width;
+        if v.width != w {
+            return Err(SmtError::Clif(format!(
+                "edge to block{} arg {i} width {} != expected {}",
+                target.block, v.width, w
+            )));
+        }
+        out.push(v);
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug)]
+struct Summary {
+    trap_cond: String,
+    normal_cond: String,
+    ret_vals: Vec<SymVal>,
+    mem: String,
+    trace: TraceState,
+}
+
+fn summarize_terms(
+    ctx: &mut SmtCtx,
+    func: &ClifFunction,
+    terms: &[TermPath],
+) -> Result<Summary, SmtError> {
+    let active: Vec<&TermPath> = terms.iter().filter(|t| t.cond != "false").collect();
+    if active.is_empty() {
+        return Err(SmtError::Clif(
+            "symbolic execution produced no terminal paths".into(),
+        ));
+    }
+    let trap_conds: Vec<String> = active
+        .iter()
+        .filter(|t| t.trapped)
+        .map(|t| t.cond.clone())
+        .collect();
+    let normal_conds: Vec<String> = active
+        .iter()
+        .filter(|t| !t.trapped)
+        .map(|t| t.cond.clone())
+        .collect();
+    let trap_cond = ctx.or_many(&trap_conds);
+    let normal_cond = ctx.or_many(&normal_conds);
+
+    let mut ret_vals = Vec::new();
+    for j in 0..func.returns.len() {
+        let w = func.returns[j].width;
+        let pairs: Vec<(String, SymVal)> = active
+            .iter()
+            .map(|t| (t.cond.clone(), t.ret_vals[j].clone()))
+            .collect();
+        ret_vals.push(merge_bv_pairs(ctx, w, &pairs)?);
+    }
+    let mem_pairs: Vec<(String, String)> = active
+        .iter()
+        .map(|t| (t.cond.clone(), t.mem.clone()))
+        .collect();
+    let mem = merge_arr_pairs(ctx, &mem_pairs);
+    let trace_pairs: Vec<(String, TraceState)> = active
+        .iter()
+        .map(|t| (t.cond.clone(), t.trace.clone()))
+        .collect();
+    let trace = merge_traces(ctx, &trace_pairs);
+    Ok(Summary {
+        trap_cond,
+        normal_cond,
+        ret_vals,
+        mem,
+        trace,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Z3 runner
+// ---------------------------------------------------------------------------
+
+fn run_z3_raw(smt2: &str, z3_bin: &str, timeout_ms: u32) -> Result<(String, String), SmtError> {
+    let timeout_arg = format!("-T:{}", (timeout_ms.div_ceil(1000)).max(1));
+    let mut child = Command::new(z3_bin)
+        .args(["-in", "-smt2", &timeout_arg])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| SmtError::SolverIo(format!("failed to spawn '{z3_bin}': {e}")))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(smt2.as_bytes())
+            .map_err(|e| SmtError::SolverIo(e.to_string()))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| SmtError::SolverIo(e.to_string()))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let status = stdout.lines().next().unwrap_or("").trim().to_string();
+    Ok((
+        status,
+        if stderr.is_empty() {
+            stdout
+        } else {
+            format!("{stdout}\n{stderr}")
+        },
+    ))
+}
+
+fn outcome_from_z3(status: &str, detail: String) -> SmtOutcome {
+    if status.starts_with("unsat") {
+        SmtOutcome::ProvenEquivalent
+    } else if status.starts_with("sat") {
+        SmtOutcome::Disproven { model: detail }
+    } else {
+        SmtOutcome::Unknown { detail }
+    }
+}
+
+fn check_script(
+    ctx: &SmtCtx,
+    assertions: &[String],
+    z3_bin: &str,
+    timeout_ms: u32,
+) -> Result<SmtOutcome, SmtError> {
+    let script = ctx.script(assertions);
+    let (status, detail) = run_z3_raw(&script, z3_bin, timeout_ms)?;
+    Ok(outcome_from_z3(&status, detail))
+}
+
+fn check_raw_sat(
+    ctx: &SmtCtx,
+    assertions: &[String],
+    z3_bin: &str,
+    timeout_ms: u32,
+) -> Result<bool, SmtError> {
+    let script = ctx.script(assertions);
+    let (status, _detail) = run_z3_raw(&script, z3_bin, timeout_ms)?;
+    Ok(status.starts_with("sat"))
+}
+
+// ---------------------------------------------------------------------------
+// Guards, shared setup, validation
+// ---------------------------------------------------------------------------
+
+fn validate_signatures(orig: &ClifFunction, cand: &ClifFunction) -> Result<(), SmtError> {
+    if orig.params.len() != cand.params.len() {
+        return Err(SmtError::Clif(format!(
+            "parameter count mismatch: orig has {}, cand has {}",
+            orig.params.len(),
+            cand.params.len()
+        )));
+    }
+    for (i, (a, b)) in orig.params.iter().zip(cand.params.iter()).enumerate() {
+        if a.width != b.width {
+            return Err(SmtError::Clif(format!(
+                "parameter {i} type mismatch: orig {} bits, cand {} bits",
+                a.width, b.width
+            )));
+        }
+    }
+    if orig.returns.len() != cand.returns.len() {
+        return Err(SmtError::Clif(format!(
+            "return count mismatch: orig has {}, cand has {}",
+            orig.returns.len(),
+            cand.returns.len()
+        )));
+    }
+    for (i, (a, b)) in orig.returns.iter().zip(cand.returns.iter()).enumerate() {
+        if a.width != b.width {
+            return Err(SmtError::Clif(format!(
+                "return {i} type mismatch: orig {} bits, cand {} bits",
+                a.width, b.width
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn declare_shared_inputs(
+    ctx: &mut SmtCtx,
+    orig: &ClifFunction,
+) -> (Vec<SymVal>, String, TraceState) {
+    let mut args = Vec::new();
+    for (i, t) in orig.params.iter().enumerate() {
+        let name = format!("clif_arg_{i}");
+        ctx.declare_bv(&name, t.width);
+        args.push(SymVal::new(t.width, name));
+    }
+    ctx.declare_arr("clif_mem0");
+    let mem0 = "clif_mem0".to_string();
+    let trace0 = ctx.empty_trace();
+    (args, mem0, trace0)
+}
+
+fn build_guards_terms(
+    ctx: &mut SmtCtx,
+    _func: &ClifFunction,
+    args: &[SymVal],
+    guards: &[ClifParamGuard],
+) -> Result<String, SmtError> {
+    let mut terms = Vec::new();
+    for g in guards {
+        if g.param >= args.len() {
+            return Err(SmtError::Clif(format!(
+                "param guard refers to param {} but function has {} params",
+                g.param,
+                args.len()
+            )));
+        }
+        let a = &args[g.param];
+        let w = a.width;
+        let lit = ctx.bv_lit_i128(g.val as i128, w);
+        let op = g.op.to_ascii_lowercase();
+        let cond = match op.as_str() {
+            "eq" => format!("(= {} {lit})", a.term),
+            "ne" => format!("(not (= {} {lit}))", a.term),
+            "lt" | "slt" => format!("(bvslt {} {lit})", a.term),
+            "le" | "sle" => format!("(bvsle {} {lit})", a.term),
+            "gt" | "sgt" => format!("(bvsgt {} {lit})", a.term),
+            "ge" | "sge" => format!("(bvsge {} {lit})", a.term),
+            "ult" => format!("(bvult {} {lit})", a.term),
+            "ule" => format!("(bvule {} {lit})", a.term),
+            "ugt" => format!("(bvugt {} {lit})", a.term),
+            "uge" => format!("(bvuge {} {lit})", a.term),
+            _ => {
+                return Err(SmtError::Clif(format!(
+                    "unsupported param guard op '{}'",
+                    g.op
+                )))
+            }
+        };
+        terms.push(ctx.bind_bool(cond));
+    }
+    Ok(ctx.and_many(&terms))
+}
+
+fn entry_block_seed(
+    _ctx: &mut SmtCtx,
+    func: &ClifFunction,
+    args: &[SymVal],
+) -> Result<Vec<SymVal>, SmtError> {
+    let pos = *func
+        .block_by_id
+        .get(&func.entry_block)
+        .ok_or_else(|| SmtError::Clif("missing entry block".into()))?;
+    let block = &func.blocks[pos];
+    if block.params.len() == args.len() {
+        for (i, (_, ty)) in block.params.iter().enumerate() {
+            if ty.width != args[i].width {
+                return Err(SmtError::Clif(format!(
+                    "entry block param {i} width {} != function param {}",
+                    ty.width, args[i].width
+                )));
+            }
+        }
+        Ok(args.to_vec())
+    } else if block.params.is_empty() && args.is_empty() {
+        Ok(Vec::new())
+    } else {
+        Err(SmtError::Clif(format!(
+            "entry block{} has {} params but function has {} params",
+            block.id,
+            block.params.len(),
+            args.len()
+        )))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Acyclic exact verification
+// ---------------------------------------------------------------------------
+
+fn verify_acyclic(
+    orig: &ClifFunction,
+    cand: &ClifFunction,
+    meta: &CallMeta,
+    guards: &[ClifParamGuard],
+    z3_bin: &str,
+    timeout_ms: u32,
+) -> Result<SmtOutcome, SmtError> {
+    let mut ctx = SmtCtx::new(meta);
+    let (args, mem0, trace0) = declare_shared_inputs(&mut ctx, orig);
+    let guard_term = build_guards_terms(&mut ctx, orig, &args, guards)?;
+    let no_cut: HashSet<u32> = HashSet::new();
+    let empty_seed = HashMap::new();
+
+    let orig_entry_params = entry_block_seed(&mut ctx, orig, &args)?;
+    let cand_entry_params = entry_block_seed(&mut ctx, cand, &args)?;
+    let orig_out = run_cfg(
+        &mut ctx,
+        orig,
+        orig.entry_block,
+        orig_entry_params,
+        "true".into(),
+        mem0.clone(),
+        trace0.clone(),
+        &no_cut,
+        &empty_seed,
+        false,
+    )?;
+    let cand_out = run_cfg(
+        &mut ctx,
+        cand,
+        cand.entry_block,
+        cand_entry_params,
+        "true".into(),
+        mem0,
+        trace0,
+        &no_cut,
+        &empty_seed,
+        false,
+    )?;
+    if !orig_out.edges.is_empty() || !cand_out.edges.is_empty() {
+        return Err(SmtError::Clif(
+            "internal: unexpected cutpoint edge in acyclic execution".into(),
+        ));
+    }
+    let osum = summarize_terms(&mut ctx, orig, &orig_out.terms)?;
+    let csum = summarize_terms(&mut ctx, cand, &cand_out.terms)?;
+
+    let mut violations = Vec::new();
+    violations.push(ctx.bind_bool(format!(
+        "(not (= {} {}))",
+        osum.trap_cond, csum.trap_cond
+    )));
+    if osum.ret_vals.len() != csum.ret_vals.len() {
+        return Err(SmtError::Clif("return arity mismatch".into()));
+    }
+    for (a, b) in osum.ret_vals.iter().zip(csum.ret_vals.iter()) {
+        if a.width != b.width {
+            return Err(SmtError::Clif("return width mismatch".into()));
+        }
+        violations.push(ctx.bind_bool(format!("(not (= {} {}))", a.term, b.term)));
+    }
+    if osum.mem != csum.mem {
+        violations.push(ctx.bind_bool(format!("(not (= {} {}))", osum.mem, csum.mem)));
+    }
+    ctx.assert_trace_eq_terms(&osum.trace, &csum.trace, &mut violations);
+    let violation = ctx.or_many(&violations);
+    let mut asserts = Vec::new();
+    if guard_term != "true" {
+        asserts.push(guard_term);
+    }
+    asserts.push(violation);
+    check_script(&ctx, &asserts, z3_bin, timeout_ms)
+}
+
+// ---------------------------------------------------------------------------
+// Loop verification (inductive lockstep + bounded disproof)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum InvariantDesc {
+    True,
+    BlockCond { block_id: u32, negate: bool },
+}
+
+fn eval_block_term_cond(
+    ctx: &mut SmtCtx,
+    func: &ClifFunction,
+    block_id: u32,
+    param_values: &HashMap<String, SymVal>,
+    extra_env: &HashMap<String, SymVal>,
+    mem: &str,
+    trace: &TraceState,
+) -> Result<String, SmtError> {
+    let pos = *func
+        .block_by_id
+        .get(&block_id)
+        .ok_or_else(|| SmtError::Clif(format!("unknown block{block_id}")))?;
+    let block = &func.blocks[pos];
+    let mut env: HashMap<String, SymVal> = extra_env.clone();
+    for (pname, _pty) in &block.params {
+        if let Some(v) = param_values.get(pname) {
+            env.insert(pname.clone(), v.clone());
+        } else {
+            return Err(SmtError::Clif(format!(
+                "missing seed for block{block_id} param {pname}"
+            )));
+        }
+    }
+    let mut mem2 = mem.to_string();
+    let mut trace2 = trace.clone();
+    for instr in &block.instrs {
+        let _ = eval_instr(
+            ctx,
+            func,
+            &mut env,
+            &func.aliases,
+            &mut mem2,
+            &mut trace2,
+            instr,
+        )?;
+    }
+    match &block.term {
+        Some(ClifTerm::Brif { cond, .. }) => {
+            let cv = resolve_val(cond, &env, &func.aliases)?;
+            Ok(ctx.truthy(&cv))
+        }
+        _ => Err(SmtError::Clif(format!(
+            "invariant source block{block_id} has no brif terminator"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_invariant(
+    ctx: &mut SmtCtx,
+    desc: &InvariantDesc,
+    orig: &ClifFunction,
+    cand: &ClifFunction,
+    _orig_header_id: u32,
+    _cand_header_id: u32,
+    orig_header_params: &HashMap<String, SymVal>,
+    cand_header_params: &HashMap<String, SymVal>,
+    extra_env: &HashMap<String, SymVal>,
+    mem: &str,
+    trace: &TraceState,
+) -> Result<String, SmtError> {
+    match desc {
+        InvariantDesc::True => Ok("true".into()),
+        InvariantDesc::BlockCond { block_id, negate } => {
+            let _ = (cand, cand_header_params);
+            let mut term = eval_block_term_cond(
+                ctx,
+                orig,
+                *block_id,
+                orig_header_params,
+                extra_env,
+                mem,
+                trace,
+            )?;
+            if *negate {
+                term = ctx.not_bool(&term);
+            }
+            Ok(term)
+        }
+    }
+}
+
+fn invariant_pool(
+    orig: &ClifFunction,
+    analysis: &CfgAnalysis,
+    orig_header: u32,
+) -> Vec<InvariantDesc> {
+    let mut pool = vec![InvariantDesc::True];
+    let mut block_ids: Vec<u32> = vec![orig_header];
+    let mut others: Vec<u32> = analysis
+        .reachable
+        .iter()
+        .copied()
+        .filter(|b| *b != orig_header)
+        .collect();
+    others.sort_unstable();
+    block_ids.extend(others);
+    let mut count = 0usize;
+    for bid in block_ids {
+        if let Some(&pos) = orig.block_by_id.get(&bid) {
+            if matches!(orig.blocks[pos].term, Some(ClifTerm::Brif { .. })) {
+                pool.push(InvariantDesc::BlockCond {
+                    block_id: bid,
+                    negate: false,
+                });
+                pool.push(InvariantDesc::BlockCond {
+                    block_id: bid,
+                    negate: true,
+                });
+                count += 1;
+                if count >= 8 {
+                    break;
+                }
+            }
+        }
+    }
+    pool
+}
+
+fn map_header_params(
+    func: &ClifFunction,
+    header_id: u32,
+    values: &[SymVal],
+) -> Result<HashMap<String, SymVal>, SmtError> {
+    let pos = *func
+        .block_by_id
+        .get(&header_id)
+        .ok_or_else(|| SmtError::Clif(format!("unknown header block{header_id}")))?;
+    let block = &func.blocks[pos];
+    if block.params.len() != values.len() {
+        return Err(SmtError::Clif(format!(
+            "header block{header_id} has {} params, got {} values",
+            block.params.len(),
+            values.len()
+        )));
+    }
+    let mut map = HashMap::new();
+    for (i, (name, ty)) in block.params.iter().enumerate() {
+        if ty.width != values[i].width {
+            return Err(SmtError::Clif(format!(
+                "header block{header_id} param {i} width {} != value width {}",
+                ty.width, values[i].width
+            )));
+        }
+        map.insert(name.clone(), values[i].clone());
+    }
+    Ok(map)
+}
+
+fn function_entry_seed_map(
+    func: &ClifFunction,
+    shared: &[SymVal],
+) -> Result<HashMap<String, SymVal>, SmtError> {
+    let pos = *func
+        .block_by_id
+        .get(&func.entry_block)
+        .ok_or_else(|| SmtError::Clif("missing entry block".into()))?;
+    let block = &func.blocks[pos];
+    let mut map = HashMap::new();
+    if block.params.len() == shared.len() {
+        for (i, (name, ty)) in block.params.iter().enumerate() {
+            if ty.width != shared[i].width {
+                return Err(SmtError::Clif(format!(
+                    "entry param {i} width mismatch for seed"
+                )));
+            }
+            map.insert(name.clone(), shared[i].clone());
+        }
+    }
+    Ok(map)
+}
+
+fn merge_edges_next(
+    ctx: &mut SmtCtx,
+    func: &ClifFunction,
+    edges: &[EdgeOutcome],
+    header_id: u32,
+    fallback_mem: &str,
+    fallback_trace: &TraceState,
+) -> Result<(String, Vec<SymVal>, String, TraceState), SmtError> {
+    let active: Vec<&EdgeOutcome> = edges.iter().filter(|e| e.cond != "false").collect();
+    if active.is_empty() {
+        let pos = *func
+            .block_by_id
+            .get(&header_id)
+            .ok_or_else(|| SmtError::Clif(format!("unknown header block{header_id}")))?;
+        let zeros = func.blocks[pos]
+            .params
+            .iter()
+            .map(|(_, ty)| SymVal::new(ty.width, ctx.bv_lit(0, ty.width)))
+            .collect();
+        return Ok((
+            "false".into(),
+            zeros,
+            fallback_mem.to_string(),
+            fallback_trace.clone(),
+        ));
+    }
+    let conds: Vec<String> = active.iter().map(|e| e.cond.clone()).collect();
+    let back_cond = ctx.or_many(&conds);
+    let pos = *func
+        .block_by_id
+        .get(&header_id)
+        .ok_or_else(|| SmtError::Clif(format!("unknown header block{header_id}")))?;
+    let nparams = func.blocks[pos].params.len();
+    let mut params = Vec::new();
+    for j in 0..nparams {
+        let w = func.blocks[pos].params[j].1.width;
+        let pairs: Vec<(String, SymVal)> = active
+            .iter()
+            .map(|e| {
+                (
+                    e.cond.clone(),
+                    e.params
+                        .get(j)
+                        .cloned()
+                        .unwrap_or_else(|| SymVal::new(w, ctx.bv_lit(0, w))),
+                )
+            })
+            .collect();
+        params.push(merge_bv_pairs(ctx, w, &pairs)?);
+    }
+    let mem_pairs: Vec<(String, String)> = active
+        .iter()
+        .map(|e| (e.cond.clone(), e.mem.clone()))
+        .collect();
+    let mem = merge_arr_pairs(ctx, &mem_pairs);
+    let trace_pairs: Vec<(String, TraceState)> = active
+        .iter()
+        .map(|e| (e.cond.clone(), e.trace.clone()))
+        .collect();
+    let trace = merge_traces(ctx, &trace_pairs);
+    Ok((back_cond, params, mem, trace))
+}
+
+#[derive(Clone, Debug)]
+struct StepProofResult {
+    proven: bool,
+    detail: String,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prove_step_for_invariant(
+    orig: &ClifFunction,
+    cand: &ClifFunction,
+    meta: &CallMeta,
+    orig_headers: &HashSet<u32>,
+    cand_headers: &HashSet<u32>,
+    orig_header: u32,
+    cand_header: u32,
+    desc: &InvariantDesc,
+    z3_bin: &str,
+    timeout_ms: u32,
+) -> Result<StepProofResult, SmtError> {
+    let mut ctx = SmtCtx::new(meta);
+    let orig_hpos = *orig
+        .block_by_id
+        .get(&orig_header)
+        .ok_or_else(|| SmtError::Clif(format!("unknown orig header block{orig_header}")))?;
+    let cand_hpos = *cand
+        .block_by_id
+        .get(&cand_header)
+        .ok_or_else(|| SmtError::Clif(format!("unknown cand header block{cand_header}")))?;
+    let oparams_decl = &orig.blocks[orig_hpos].params;
+    let cparams_decl = &cand.blocks[cand_hpos].params;
+    if oparams_decl.len() != cparams_decl.len() {
+        return Ok(StepProofResult {
+            proven: false,
+            detail: format!(
+                "loop header param count mismatch: orig block{orig_header} has {}, cand block{cand_header} has {}",
+                oparams_decl.len(),
+                cparams_decl.len()
+            ),
+        });
+    }
+    for (i, ((_, ot), (_, ct))) in oparams_decl
+        .iter()
+        .zip(cparams_decl.iter())
+        .enumerate()
+    {
+        if ot.width != ct.width {
+            return Ok(StepProofResult {
+                proven: false,
+                detail: format!(
+                    "loop header param {i} type mismatch: {} vs {} bits",
+                    ot.width, ct.width
+                ),
+            });
+        }
+    }
+    let mut shared_header_vals = Vec::new();
+    for (i, (_, ty)) in oparams_decl.iter().enumerate() {
+        let name = ctx.fresh_bv_const(&format!("hs{i}_"), ty.width);
+        shared_header_vals.push(SymVal::new(ty.width, name));
+    }
+    let mut shared_entry_vals = Vec::new();
+    for (i, ty) in orig.params.iter().enumerate() {
+        let name = ctx.fresh_bv_const(&format!("fs{i}_"), ty.width);
+        shared_entry_vals.push(SymVal::new(ty.width, name));
+    }
+    let shared_mem = ctx.fresh_arr_const("smem_");
+    let shared_trace = ctx.fresh_trace_consts("strace_");
+
+    let orig_header_map = map_header_params(orig, orig_header, &shared_header_vals)?;
+    let cand_header_map = map_header_params(cand, cand_header, &shared_header_vals)?;
+    let orig_seed = function_entry_seed_map(orig, &shared_entry_vals)?;
+    let cand_seed = function_entry_seed_map(cand, &shared_entry_vals)?;
+
+    let orig_iter = run_cfg(
+        &mut ctx,
+        orig,
+        orig_header,
+        shared_header_vals.clone(),
+        "true".into(),
+        shared_mem.clone(),
+        shared_trace.clone(),
+        orig_headers,
+        &orig_seed,
+        false,
+    )?;
+    let cand_iter = run_cfg(
+        &mut ctx,
+        cand,
+        cand_header,
+        shared_header_vals.clone(),
+        "true".into(),
+        shared_mem.clone(),
+        shared_trace.clone(),
+        cand_headers,
+        &cand_seed,
+        false,
+    )?;
+
+    for e in &orig_iter.edges {
+        if e.cond != "false" && e.target != orig_header {
+            return Ok(StepProofResult {
+                proven: false,
+                detail: format!(
+                    "orig loop iteration jumps to different header block{} (unsupported nested/multi-loop)",
+                    e.target
+                ),
+            });
+        }
+    }
+    for e in &cand_iter.edges {
+        if e.cond != "false" && e.target != cand_header {
+            return Ok(StepProofResult {
+                proven: false,
+                detail: format!(
+                    "cand loop iteration jumps to different header block{} (unsupported nested/multi-loop)",
+                    e.target
+                ),
+            });
+        }
+    }
+
+    let inv_cur = eval_invariant(
+        &mut ctx,
+        desc,
+        orig,
+        cand,
+        orig_header,
+        cand_header,
+        &orig_header_map,
+        &cand_header_map,
+        &orig_seed,
+        &shared_mem,
+        &shared_trace,
+    )?;
+
+    let (o_back, o_next_params, o_next_mem, o_next_trace) = merge_edges_next(
+        &mut ctx,
+        orig,
+        &orig_iter.edges,
+        orig_header,
+        &shared_mem,
+        &shared_trace,
+    )?;
+    let (c_back, c_next_params, c_next_mem, c_next_trace) = merge_edges_next(
+        &mut ctx,
+        cand,
+        &cand_iter.edges,
+        cand_header,
+        &shared_mem,
+        &shared_trace,
+    )?;
+    let o_sum = summarize_terms(&mut ctx, orig, &orig_iter.terms)?;
+    let c_sum = summarize_terms(&mut ctx, cand, &cand_iter.terms)?;
+
+    let inv_next = if o_back != "false" {
+        let next_orig_map = map_header_params(orig, orig_header, &o_next_params)?;
+        let next_cand_map = map_header_params(cand, cand_header, &c_next_params)?;
+        eval_invariant(
+            &mut ctx,
+            desc,
+            orig,
+            cand,
+            orig_header,
+            cand_header,
+            &next_orig_map,
+            &next_cand_map,
+            &orig_seed,
+            &o_next_mem,
+            &o_next_trace,
+        )?
+    } else {
+        "true".into()
+    };
+
+    let mut violations = Vec::new();
+    violations.push(ctx.bind_bool(format!(
+        "(not (= {} {}))",
+        o_sum.trap_cond, c_sum.trap_cond
+    )));
+    violations.push(ctx.bind_bool(format!(
+        "(not (= {} {}))",
+        o_sum.normal_cond, c_sum.normal_cond
+    )));
+    violations.push(ctx.bind_bool(format!("(not (= {o_back} {c_back}))")));
+    let o_cov = ctx.or_many(&[
+        o_back.clone(),
+        o_sum.trap_cond.clone(),
+        o_sum.normal_cond.clone(),
+    ]);
+    let c_cov = ctx.or_many(&[
+        c_back.clone(),
+        c_sum.trap_cond.clone(),
+        c_sum.normal_cond.clone(),
+    ]);
+    violations.push(ctx.not_bool(&o_cov));
+    violations.push(ctx.not_bool(&c_cov));
+
+    if o_sum.normal_cond != "false" && c_sum.normal_cond != "false" {
+        let both_norm = ctx.and_bool(&o_sum.normal_cond, &c_sum.normal_cond);
+        if o_sum.ret_vals.len() != c_sum.ret_vals.len() {
+            return Ok(StepProofResult {
+                proven: false,
+                detail: "return arity mismatch in loop step".into(),
+            });
+        }
+        let mut diffs = Vec::new();
+        for (a, b) in o_sum.ret_vals.iter().zip(c_sum.ret_vals.iter()) {
+            if a.width != b.width {
+                return Ok(StepProofResult {
+                    proven: false,
+                    detail: "return width mismatch in loop step".into(),
+                });
+            }
+            diffs.push(ctx.bind_bool(format!("(not (= {} {}))", a.term, b.term)));
+        }
+        if o_sum.mem != c_sum.mem {
+            diffs.push(ctx.bind_bool(format!("(not (= {} {}))", o_sum.mem, c_sum.mem)));
+        }
+        ctx.assert_trace_eq_terms(&o_sum.trace, &c_sum.trace, &mut diffs);
+        let diff = ctx.or_many(&diffs);
+        violations.push(ctx.and_bool(&both_norm, &diff));
+    } else if o_sum.normal_cond != c_sum.normal_cond {
+        violations.push(ctx.bind_bool(format!(
+            "(not (= {} {}))",
+            o_sum.normal_cond, c_sum.normal_cond
+        )));
+    }
+
+    if o_sum.trap_cond != "false" && c_sum.trap_cond != "false" {
+        let both_trap = ctx.and_bool(&o_sum.trap_cond, &c_sum.trap_cond);
+        let mut diffs = Vec::new();
+        if o_sum.mem != c_sum.mem {
+            diffs.push(ctx.bind_bool(format!("(not (= {} {}))", o_sum.mem, c_sum.mem)));
+        }
+        ctx.assert_trace_eq_terms(&o_sum.trace, &c_sum.trace, &mut diffs);
+        let diff = ctx.or_many(&diffs);
+        violations.push(ctx.and_bool(&both_trap, &diff));
+    }
+
+    if o_back != "false" && c_back != "false" {
+        let both_back = ctx.and_bool(&o_back, &c_back);
+        let mut diffs = Vec::new();
+        for (a, b) in o_next_params.iter().zip(c_next_params.iter()) {
+            if a.width != b.width {
+                return Ok(StepProofResult {
+                    proven: false,
+                    detail: "next header param width mismatch in loop step".into(),
+                });
+            }
+            diffs.push(ctx.bind_bool(format!("(not (= {} {}))", a.term, b.term)));
+        }
+        if o_next_mem != c_next_mem {
+            diffs.push(ctx.bind_bool(format!(
+                "(not (= {} {}))",
+                o_next_mem, c_next_mem
+            )));
+        }
+        ctx.assert_trace_eq_terms(&o_next_trace, &c_next_trace, &mut diffs);
+        let inv_bad = ctx.not_bool(&inv_next);
+        diffs.push(inv_bad);
+        let diff = ctx.or_many(&diffs);
+        violations.push(ctx.and_bool(&both_back, &diff));
+    }
+
+    let violation = ctx.or_many(&violations);
+    let asserts = vec![inv_cur, violation];
+    let outcome = check_script(&ctx, &asserts, z3_bin, timeout_ms)?;
+    match outcome {
+        SmtOutcome::ProvenEquivalent => Ok(StepProofResult {
+            proven: true,
+            detail: "unsat".into(),
+        }),
+        SmtOutcome::Disproven { model } => Ok(StepProofResult {
+            proven: false,
+            detail: format!("step counterexample/model: {model}"),
+        }),
+        SmtOutcome::Unknown { detail } => Ok(StepProofResult {
+            proven: false,
+            detail: format!("step solver unknown: {detail}"),
+        }),
+    }
+}
+
+struct BoundedOutcome {
+    cond: String,
+    trapped: bool,
+    ret_vals: Vec<SymVal>,
+    mem: String,
+    trace: TraceState,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn enumerate_bounded_paths(
+    ctx: &mut SmtCtx,
+    func: &ClifFunction,
+    start_params: Vec<SymVal>,
+    mem0: String,
+    trace0: TraceState,
+    headers: &HashSet<u32>,
+    max_iters: usize,
+    path_budget: usize,
+) -> Result<Vec<BoundedOutcome>, SmtError> {
+    struct Frame {
+        block_id: u32,
+        env: HashMap<String, SymVal>,
+        mem: String,
+        trace: TraceState,
+        live: String,
+        visits: HashMap<u32, usize>,
+    }
+    let mut out = Vec::new();
+    let mut stack = Vec::new();
+    let entry_pos = *func
+        .block_by_id
+        .get(&func.entry_block)
+        .ok_or_else(|| SmtError::Clif("missing entry block".into()))?;
+    let entry_block = &func.blocks[entry_pos];
+    if entry_block.params.len() != start_params.len() {
+        return Err(SmtError::Clif(
+            "bounded unroll: entry param count mismatch".into(),
+        ));
+    }
+    let mut env = HashMap::new();
+    for (i, (name, _ty)) in entry_block.params.iter().enumerate() {
+        env.insert(name.clone(), start_params[i].clone());
+    }
+    stack.push(Frame {
+        block_id: func.entry_block,
+        env,
+        mem: mem0,
+        trace: trace0,
+        live: "true".into(),
+        visits: HashMap::new(),
+    });
+    let mut steps = 0usize;
+    while let Some(mut frame) = stack.pop() {
+        steps += 1;
+        if steps > path_budget * 20 {
+            return Err(SmtError::Clif("bounded unroll path budget exceeded".into()));
+        }
+        let pos = *func
+            .block_by_id
+            .get(&frame.block_id)
+            .ok_or_else(|| SmtError::Clif("bounded unroll: unknown block".into()))?;
+        let block = &func.blocks[pos];
+        if headers.contains(&frame.block_id) {
+            let c = frame.visits.entry(frame.block_id).or_insert(0);
+            *c += 1;
+            if *c > max_iters {
+                continue;
+            }
+        }
+        let mut forked_traps = Vec::new();
+        let mut instr_error: Option<SmtError> = None;
+        for instr in &block.instrs {
+            if frame.live == "false" {
+                break;
+            }
+            match eval_instr(
+                ctx,
+                func,
+                &mut frame.env,
+                &func.aliases,
+                &mut frame.mem,
+                &mut frame.trace,
+                instr,
+            ) {
+                Ok(Some(tc)) if tc != "false" => {
+                    let trap_cond = ctx.and_bool(&frame.live, &tc);
+                    if trap_cond != "false" {
+                        forked_traps.push(BoundedOutcome {
+                            cond: trap_cond,
+                            trapped: true,
+                            ret_vals: zero_ret_vals(ctx, &func.returns),
+                            mem: frame.mem.clone(),
+                            trace: frame.trace.clone(),
+                        });
+                    }
+                    let ntc = ctx.not_bool(&tc);
+                    frame.live = ctx.and_bool(&frame.live, &ntc);
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    instr_error = Some(e);
+                    break;
+                }
+            }
+        }
+        if let Some(e) = instr_error {
+            return Err(e);
+        }
+        out.extend(forked_traps);
+        if frame.live == "false" {
+            continue;
+        }
+        if out.len() > path_budget {
+            return Err(SmtError::Clif("bounded unroll outcome budget exceeded".into()));
+        }
+        let term = block
+            .term
+            .as_ref()
+            .ok_or_else(|| SmtError::Clif("bounded unroll: block without term".into()))?;
+        match term {
+            ClifTerm::Jump { target } => {
+                let params =
+                    eval_target_args(ctx, func, &frame.env, &func.aliases, target)?;
+                let tpos = *func
+                    .block_by_id
+                    .get(&target.block)
+                    .ok_or_else(|| SmtError::Clif("bounded unroll: bad target".into()))?;
+                let mut env2 = frame.env.clone();
+                for (i, (pname, _ty)) in func.blocks[tpos].params.iter().enumerate() {
+                    env2.insert(pname.clone(), params[i].clone());
+                }
+                stack.push(Frame {
+                    block_id: target.block,
+                    env: env2,
+                    mem: frame.mem,
+                    trace: frame.trace,
+                    live: frame.live,
+                    visits: frame.visits,
+                });
+            }
+            ClifTerm::Brif {
+                cond,
+                then_t,
+                else_t,
+            } => {
+                let cv = resolve_val(cond, &frame.env, &func.aliases)?;
+                let truthy = ctx.truthy(&cv);
+                let not_truthy = ctx.not_bool(&truthy);
+                let then_cond = ctx.and_bool(&frame.live, &truthy);
+                let else_cond = ctx.and_bool(&frame.live, &not_truthy);
+                for (target, cond_t) in [(then_t, then_cond), (else_t, else_cond)] {
+                    if cond_t == "false" {
+                        continue;
+                    }
+                    let params =
+                        eval_target_args(ctx, func, &frame.env, &func.aliases, target)?;
+                    let tpos = *func
+                        .block_by_id
+                        .get(&target.block)
+                        .ok_or_else(|| SmtError::Clif("bounded unroll: bad target".into()))?;
+                    let mut env2 = frame.env.clone();
+                    for (i, (pname, _ty)) in func.blocks[tpos].params.iter().enumerate() {
+                        env2.insert(pname.clone(), params[i].clone());
+                    }
+                    stack.push(Frame {
+                        block_id: target.block,
+                        env: env2,
+                        mem: frame.mem.clone(),
+                        trace: frame.trace.clone(),
+                        live: cond_t,
+                        visits: frame.visits.clone(),
+                    });
+                }
+            }
+            ClifTerm::Return { vals } => {
+                if vals.len() != func.returns.len() {
+                    return Err(SmtError::Clif(
+                        "bounded unroll: return arity mismatch".into(),
+                    ));
+                }
+                let mut ret = Vec::new();
+                for (i, vn) in vals.iter().enumerate() {
+                    let v = resolve_val(vn, &frame.env, &func.aliases)?;
+                    if v.width != func.returns[i].width {
+                        return Err(SmtError::Clif(
+                            "bounded unroll: return width mismatch".into(),
+                        ));
+                    }
+                    ret.push(v);
+                }
+                out.push(BoundedOutcome {
+                    cond: frame.live,
+                    trapped: false,
+                    ret_vals: ret,
+                    mem: frame.mem,
+                    trace: frame.trace,
+                });
+            }
+            ClifTerm::Trap { .. } => {
+                out.push(BoundedOutcome {
+                    cond: frame.live,
+                    trapped: true,
+                    ret_vals: zero_ret_vals(ctx, &func.returns),
+                    mem: frame.mem,
+                    trace: frame.trace,
+                });
+            }
+            ClifTerm::ReturnCall { callee, args, .. } => {
+                let mut arg_vals = Vec::new();
+                for a in args {
+                    arg_vals.push(resolve_val(a, &frame.env, &func.aliases)?);
+                }
+                let ret_types = function_call_return_types(func, callee)?;
+                let results = emit_call_with_trace(
+                    ctx,
+                    func,
+                    callee,
+                    &arg_vals,
+                    &ret_types,
+                    &mut frame.trace,
+                )?;
+                let mut ret = Vec::new();
+                for (i, rv) in results.into_iter().enumerate() {
+                    let expected = func.returns.get(i).map(|t| t.width).unwrap_or(rv.width);
+                    if rv.width != expected {
+                        return Err(SmtError::Clif(
+                            "bounded unroll: return_call width mismatch".into(),
+                        ));
+                    }
+                    ret.push(rv);
+                }
+                out.push(BoundedOutcome {
+                    cond: frame.live,
+                    trapped: false,
+                    ret_vals: ret,
+                    mem: frame.mem,
+                    trace: frame.trace,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn bounded_disproof(
+    orig: &ClifFunction,
+    cand: &ClifFunction,
+    meta: &CallMeta,
+    guards: &[ClifParamGuard],
+    z3_bin: &str,
+    timeout_ms: u32,
+    max_iters: usize,
+) -> Result<Option<String>, SmtError> {
+    let mut ctx = SmtCtx::new(meta);
+    let (args, mem0, trace0) = declare_shared_inputs(&mut ctx, orig);
+    let guard_term = build_guards_terms(&mut ctx, orig, &args, guards)?;
+    let orig_an = analyze_cfg(orig);
+    let cand_an = analyze_cfg(cand);
+    let orig_params = entry_block_seed(&mut ctx, orig, &args)?;
+    let cand_params = entry_block_seed(&mut ctx, cand, &args)?;
+    let opaths = match enumerate_bounded_paths(
+        &mut ctx,
+        orig,
+        orig_params,
+        mem0.clone(),
+        trace0.clone(),
+        &orig_an.headers,
+        max_iters,
+        4000,
+    ) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let cpaths = match enumerate_bounded_paths(
+        &mut ctx,
+        cand,
+        cand_params,
+        mem0,
+        trace0,
+        &cand_an.headers,
+        max_iters,
+        4000,
+    ) {
+        Ok(v) => v,
+        Err(_) => return Ok(None),
+    };
+    let mut violations = Vec::new();
+    for op in &opaths {
+        if op.cond == "false" {
+            continue;
+        }
+        for cp in &cpaths {
+            if cp.cond == "false" {
+                continue;
+            }
+            let overlap = ctx.and_bool(&op.cond, &cp.cond);
+            if overlap == "false" {
+                continue;
+            }
+            let mut diffs = Vec::new();
+            let mut force_diff = false;
+            if op.trapped != cp.trapped {
+                force_diff = true;
+            } else {
+                if !op.trapped {
+                    if op.ret_vals.len() != cp.ret_vals.len() {
+                        force_diff = true;
+                    } else {
+                        for (a, b) in op.ret_vals.iter().zip(cp.ret_vals.iter()) {
+                            if a.width != b.width {
+                                force_diff = true;
+                            } else {
+                                diffs.push(ctx.bind_bool(format!(
+                                    "(not (= {} {}))",
+                                    a.term, b.term
+                                )));
+                            }
+                        }
+                    }
+                }
+                if op.mem != cp.mem {
+                    diffs.push(ctx.bind_bool(format!("(not (= {} {}))", op.mem, cp.mem)));
+                }
+                ctx.assert_trace_eq_terms(&op.trace, &cp.trace, &mut diffs);
+            }
+            if force_diff {
+                violations.push(overlap);
+                continue;
+            }
+            if diffs.is_empty() {
+                continue;
+            }
+            let diff = ctx.or_many(&diffs);
+            violations.push(ctx.and_bool(&overlap, &diff));
+        }
+    }
+    if violations.is_empty() {
+        return Ok(None);
+    }
+    let violation = ctx.or_many(&violations);
+    let mut asserts = Vec::new();
+    if guard_term != "true" {
+        asserts.push(guard_term);
+    }
+    asserts.push(violation);
+    let script = ctx.script(&asserts);
+    let (status, detail) = run_z3_raw(&script, z3_bin, timeout_ms)?;
+    if status.starts_with("sat") {
+        Ok(Some(detail))
+    } else {
+        Ok(None)
+    }
+}
+
+fn pre_edge_violation_params(
+    ctx: &mut SmtCtx,
+    o: &EdgeOutcome,
+    c: &EdgeOutcome,
+) -> Result<Vec<String>, SmtError> {
+    let mut diffs = Vec::new();
+    let mut force_true = false;
+    if o.params.len() != c.params.len() {
+        force_true = true;
+    } else {
+        for (a, b) in o.params.iter().zip(c.params.iter()) {
+            if a.width != b.width {
+                force_true = true;
+            } else {
+                diffs.push(ctx.bind_bool(format!("(not (= {} {}))", a.term, b.term)));
+            }
+        }
+    }
+    if o.mem != c.mem {
+        diffs.push(ctx.bind_bool(format!("(not (= {} {}))", o.mem, c.mem)));
+    }
+    ctx.assert_trace_eq_terms(&o.trace, &c.trace, &mut diffs);
+    if force_true {
+        return Ok(vec!["true".to_string()]);
+    }
+    Ok(diffs)
+}
+
+fn verify_loops(
+    orig: &ClifFunction,
+    cand: &ClifFunction,
+    meta: &CallMeta,
+    guards: &[ClifParamGuard],
+    z3_bin: &str,
+    timeout_ms: u32,
+) -> Result<SmtOutcome, SmtError> {
+    let orig_an = analyze_cfg(orig);
+    let cand_an = analyze_cfg(cand);
+
+    // --- 1. Pre-entry execution up to loop headers -------------------------
+    let mut entry_ctx = SmtCtx::new(meta);
+    let (args, mem0, trace0) = declare_shared_inputs(&mut entry_ctx, orig);
+    let guard_term = build_guards_terms(&mut entry_ctx, orig, &args, guards)?;
+    let orig_entry_params = entry_block_seed(&mut entry_ctx, orig, &args)?;
+    let cand_entry_params = entry_block_seed(&mut entry_ctx, cand, &args)?;
+    let empty_seed = HashMap::new();
+
+    let orig_pre = run_cfg(
+        &mut entry_ctx,
+        orig,
+        orig.entry_block,
+        orig_entry_params,
+        "true".into(),
+        mem0.clone(),
+        trace0.clone(),
+        &orig_an.headers,
+        &empty_seed,
+        true,
+    )?;
+    let cand_pre = run_cfg(
+        &mut entry_ctx,
+        cand,
+        cand.entry_block,
+        cand_entry_params,
+        "true".into(),
+        mem0,
+        trace0,
+        &cand_an.headers,
+        &empty_seed,
+        true,
+    )?;
+
+    let guard_assert = if guard_term != "true" {
+        Some(guard_term.clone())
+    } else {
+        None
+    };
+
+    enum PreOut<'a> {
+        Edge(&'a EdgeOutcome),
+        Term(&'a TermPath),
+    }
+    let mut orig_outcomes: Vec<PreOut> = Vec::new();
+    for e in &orig_pre.edges {
+        if e.cond != "false" {
+            orig_outcomes.push(PreOut::Edge(e));
+        }
+    }
+    for t in &orig_pre.terms {
+        if t.cond != "false" {
+            orig_outcomes.push(PreOut::Term(t));
+        }
+    }
+    let mut cand_outcomes: Vec<PreOut> = Vec::new();
+    for e in &cand_pre.edges {
+        if e.cond != "false" {
+            cand_outcomes.push(PreOut::Edge(e));
+        }
+    }
+    for t in &cand_pre.terms {
+        if t.cond != "false" {
+            cand_outcomes.push(PreOut::Term(t));
+        }
+    }
+    if orig_outcomes.is_empty() || cand_outcomes.is_empty() {
+        return Err(SmtError::Clif(
+            "loop pre-entry produced no outcomes".into(),
+        ));
+    }
+
+    let mut header_pairs: Vec<(u32, u32)> = Vec::new();
+    for oo in &orig_outcomes {
+        if let PreOut::Edge(oe) = oo {
+            for co in &cand_outcomes {
+                if let PreOut::Edge(ce) = co {
+                    let overlap = entry_ctx.and_bool(&oe.cond, &ce.cond);
+                    if overlap == "false" {
+                        continue;
+                    }
+                    let mut q = Vec::new();
+                    if let Some(g) = &guard_assert {
+                        q.push(g.clone());
+                    }
+                    q.push(overlap);
+                    let sat = check_raw_sat(&entry_ctx, &q, z3_bin, timeout_ms).unwrap_or(false);
+                    if sat && !header_pairs.contains(&(oe.target, ce.target)) {
+                        header_pairs.push((oe.target, ce.target));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut chosen_invariants: HashMap<(u32, u32), InvariantDesc> = HashMap::new();
+    let mut proof_failure_detail = String::new();
+
+    for &(oh, ch) in &header_pairs {
+        let pool = invariant_pool(orig, &orig_an, oh);
+        let mut found = None;
+        let mut last_detail = String::new();
+        for desc in &pool {
+            match prove_step_for_invariant(
+                orig,
+                cand,
+                meta,
+                &orig_an.headers,
+                &cand_an.headers,
+                oh,
+                ch,
+                desc,
+                z3_bin,
+                timeout_ms,
+            ) {
+                Ok(res) if res.proven => {
+                    let mut entry_viols = Vec::new();
+                    let mut eval_failed = false;
+                    for oo in &orig_outcomes {
+                        if let PreOut::Edge(oe) = oo {
+                            if oe.target != oh {
+                                continue;
+                            }
+                            for co in &cand_outcomes {
+                                if let PreOut::Edge(ce) = co {
+                                    if ce.target != ch {
+                                        continue;
+                                    }
+                                    let overlap = entry_ctx.and_bool(&oe.cond, &ce.cond);
+                                    if overlap == "false" {
+                                        continue;
+                                    }
+                                    let o_params = map_header_params(orig, oh, &oe.params)?;
+                                    let c_params = map_header_params(cand, ch, &ce.params)?;
+                                    let orig_seed = function_entry_seed_map(orig, &args)?;
+                                    let inv_term = match eval_invariant(
+                                        &mut entry_ctx,
+                                        desc,
+                                        orig,
+                                        cand,
+                                        oh,
+                                        ch,
+                                        &o_params,
+                                        &c_params,
+                                        &orig_seed,
+                                        &oe.mem,
+                                        &oe.trace,
+                                    ) {
+                                        Ok(t) => t,
+                                        Err(e) => {
+                                            last_detail = format!("invariant eval failed: {e}");
+                                            eval_failed = true;
+                                            break;
+                                        }
+                                    };
+                                    let nope = entry_ctx.not_bool(&inv_term);
+                                    let viol = entry_ctx.and_bool(&overlap, &nope);
+                                    entry_viols.push(viol);
+                                }
+                            }
+                        }
+                        if eval_failed {
+                            break;
+                        }
+                    }
+                    if eval_failed {
+                        continue;
+                    }
+                    if entry_viols.is_empty() {
+                        found = Some(desc.clone());
+                        break;
+                    }
+                    let viol = entry_ctx.or_many(&entry_viols);
+                    let mut q = Vec::new();
+                    if let Some(g) = &guard_assert {
+                        q.push(g.clone());
+                    }
+                    q.push(viol);
+                    let bad =
+                        check_raw_sat(&entry_ctx, &q, z3_bin, timeout_ms).unwrap_or(true);
+                    if !bad {
+                        found = Some(desc.clone());
+                        break;
+                    }
+                    last_detail = "entry invariant establishment failed".into();
+                }
+                Ok(res) => {
+                    last_detail = res.detail;
+                }
+                Err(e) => {
+                    last_detail = e.to_string();
+                }
+            }
+        }
+        match found {
+            Some(desc) => {
+                chosen_invariants.insert((oh, ch), desc);
+            }
+            None => {
+                proof_failure_detail = if last_detail.is_empty() {
+                    format!("no inductive invariant found for loop pair block{oh} <-> block{ch}")
+                } else {
+                    format!(
+                        "no inductive invariant found for loop pair block{oh} <-> block{ch}: {last_detail}"
+                    )
+                };
+                break;
+            }
+        }
+    }
+
+    if proof_failure_detail.is_empty() {
+        let mut entry_violations: Vec<String> = Vec::new();
+        'outer: for oo in &orig_outcomes {
+            for co in &cand_outcomes {
+                match (oo, co) {
+                    (PreOut::Edge(oe), PreOut::Edge(ce)) => {
+                        let overlap = entry_ctx.and_bool(&oe.cond, &ce.cond);
+                        if overlap == "false" {
+                            continue;
+                        }
+                        let mut q = Vec::new();
+                        if let Some(g) = &guard_assert {
+                            q.push(g.clone());
+                        }
+                        q.push(overlap.clone());
+                        let sat =
+                            check_raw_sat(&entry_ctx, &q, z3_bin, timeout_ms).unwrap_or(false);
+                        if !sat {
+                            continue;
+                        }
+                        let mut diffs = pre_edge_violation_params(&mut entry_ctx, oe, ce)?;
+                        if let Some(desc) = chosen_invariants.get(&(oe.target, ce.target)) {
+                            let o_params = match map_header_params(orig, oe.target, &oe.params) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    proof_failure_detail = e.to_string();
+                                    break 'outer;
+                                }
+                            };
+                            let c_params = match map_header_params(cand, ce.target, &ce.params) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    proof_failure_detail = e.to_string();
+                                    break 'outer;
+                                }
+                            };
+                            let orig_seed = function_entry_seed_map(orig, &args)?;
+                            let inv_term = match eval_invariant(
+                                &mut entry_ctx,
+                                desc,
+                                orig,
+                                cand,
+                                oe.target,
+                                ce.target,
+                                &o_params,
+                                &c_params,
+                                &orig_seed,
+                                &oe.mem,
+                                &oe.trace,
+                            ) {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    proof_failure_detail =
+                                        format!("entry invariant eval failed: {e}");
+                                    break 'outer;
+                                }
+                            };
+                            let inv_bad = entry_ctx.not_bool(&inv_term);
+                            diffs.push(inv_bad);
+                        }
+                        let diff = if diffs.iter().any(|d| d == "true") {
+                            "true".to_string()
+                        } else if diffs.is_empty() {
+                            "false".to_string()
+                        } else {
+                            entry_ctx.or_many(&diffs)
+                        };
+                        let viol = entry_ctx.and_bool(&overlap, &diff);
+                        entry_violations.push(viol);
+                    }
+                    (PreOut::Term(ot), PreOut::Term(ct)) => {
+                        let overlap = entry_ctx.and_bool(&ot.cond, &ct.cond);
+                        if overlap == "false" {
+                            continue;
+                        }
+                        let mut q = Vec::new();
+                        if let Some(g) = &guard_assert {
+                            q.push(g.clone());
+                        }
+                        q.push(overlap.clone());
+                        let sat =
+                            check_raw_sat(&entry_ctx, &q, z3_bin, timeout_ms).unwrap_or(false);
+                        if !sat {
+                            continue;
+                        }
+                        let mut diffs = Vec::new();
+                        if ot.trapped != ct.trapped {
+                            diffs.push("true".to_string());
+                        } else if !ot.trapped {
+                            for (a, b) in ot.ret_vals.iter().zip(ct.ret_vals.iter()) {
+                                if a.width != b.width {
+                                    diffs.push("true".to_string());
+                                } else {
+                                    diffs.push(entry_ctx.bind_bool(format!(
+                                        "(not (= {} {}))",
+                                        a.term, b.term
+                                    )));
+                                }
+                            }
+                        }
+                        if ot.mem != ct.mem {
+                            diffs.push(entry_ctx.bind_bool(format!(
+                                "(not (= {} {}))",
+                                ot.mem, ct.mem
+                            )));
+                        }
+                        entry_ctx.assert_trace_eq_terms(&ot.trace, &ct.trace, &mut diffs);
+                        let diff = if diffs.iter().any(|d| d == "true") {
+                            "true".to_string()
+                        } else if diffs.is_empty() {
+                            "false".to_string()
+                        } else {
+                            entry_ctx.or_many(&diffs)
+                        };
+                        let viol = entry_ctx.and_bool(&overlap, &diff);
+                        entry_violations.push(viol);
+                    }
+                    (PreOut::Edge(oe), PreOut::Term(ct)) => {
+                        let overlap = entry_ctx.and_bool(&oe.cond, &ct.cond);
+                        if overlap == "false" {
+                            continue;
+                        }
+                        let mut q = Vec::new();
+                        if let Some(g) = &guard_assert {
+                            q.push(g.clone());
+                        }
+                        q.push(overlap.clone());
+                        let sat =
+                            check_raw_sat(&entry_ctx, &q, z3_bin, timeout_ms).unwrap_or(false);
+                        if !sat {
+                            continue;
+                        }
+                        let o_seed = function_entry_seed_map(orig, &args)?;
+                        let iter = match run_cfg(
+                            &mut entry_ctx,
+                            orig,
+                            oe.target,
+                            oe.params.clone(),
+                            overlap.clone(),
+                            oe.mem.clone(),
+                            oe.trace.clone(),
+                            &orig_an.headers,
+                            &o_seed,
+                            false,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                proof_failure_detail = e.to_string();
+                                break 'outer;
+                            }
+                        };
+                        for e in &iter.edges {
+                            if e.cond != "false" {
+                                entry_violations.push(e.cond.clone());
+                            }
+                        }
+                        if !iter.terms.is_empty() {
+                            let sum = match summarize_terms(&mut entry_ctx, orig, &iter.terms) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    proof_failure_detail = e.to_string();
+                                    break 'outer;
+                                }
+                            };
+                            let mut diffs = Vec::new();
+                            let trap_const = if ct.trapped { "true" } else { "false" };
+                            diffs.push(entry_ctx.bind_bool(format!(
+                                "(not (= {} {trap_const}))",
+                                sum.trap_cond
+                            )));
+                            if !ct.trapped {
+                                for (a, b) in sum.ret_vals.iter().zip(ct.ret_vals.iter()) {
+                                    if a.width != b.width {
+                                        diffs.push("true".to_string());
+                                    } else {
+                                        diffs.push(entry_ctx.bind_bool(format!(
+                                            "(not (= {} {}))",
+                                            a.term, b.term
+                                        )));
+                                    }
+                                }
+                            }
+                            if sum.mem != ct.mem {
+                                diffs.push(entry_ctx.bind_bool(format!(
+                                    "(not (= {} {}))",
+                                    sum.mem, ct.mem
+                                )));
+                            }
+                            entry_ctx.assert_trace_eq_terms(
+                                &sum.trace,
+                                &ct.trace,
+                                &mut diffs,
+                            );
+                            let diff = if diffs.iter().any(|d| d == "true") {
+                                "true".to_string()
+                            } else if diffs.is_empty() {
+                                "false".to_string()
+                            } else {
+                                entry_ctx.or_many(&diffs)
+                            };
+                            let viol = entry_ctx.and_bool(&overlap, &diff);
+                            entry_violations.push(viol);
+                        }
+                    }
+                    (PreOut::Term(ot), PreOut::Edge(ce)) => {
+                        let overlap = entry_ctx.and_bool(&ot.cond, &ce.cond);
+                        if overlap == "false" {
+                            continue;
+                        }
+                        let mut q = Vec::new();
+                        if let Some(g) = &guard_assert {
+                            q.push(g.clone());
+                        }
+                        q.push(overlap.clone());
+                        let sat =
+                            check_raw_sat(&entry_ctx, &q, z3_bin, timeout_ms).unwrap_or(false);
+                        if !sat {
+                            continue;
+                        }
+                        let c_seed = function_entry_seed_map(cand, &args)?;
+                        let iter = match run_cfg(
+                            &mut entry_ctx,
+                            cand,
+                            ce.target,
+                            ce.params.clone(),
+                            overlap.clone(),
+                            ce.mem.clone(),
+                            ce.trace.clone(),
+                            &cand_an.headers,
+                            &c_seed,
+                            false,
+                        ) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                proof_failure_detail = e.to_string();
+                                break 'outer;
+                            }
+                        };
+                        for e in &iter.edges {
+                            if e.cond != "false" {
+                                entry_violations.push(e.cond.clone());
+                            }
+                        }
+                        if !iter.terms.is_empty() {
+                            let sum = match summarize_terms(&mut entry_ctx, cand, &iter.terms) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    proof_failure_detail = e.to_string();
+                                    break 'outer;
+                                }
+                            };
+                            let mut diffs = Vec::new();
+                            let trap_const = if ot.trapped { "true" } else { "false" };
+                            diffs.push(entry_ctx.bind_bool(format!(
+                                "(not (= {} {trap_const}))",
+                                sum.trap_cond
+                            )));
+                            if !ot.trapped {
+                                for (a, b) in ot.ret_vals.iter().zip(sum.ret_vals.iter()) {
+                                    if a.width != b.width {
+                                        diffs.push("true".to_string());
+                                    } else {
+                                        diffs.push(entry_ctx.bind_bool(format!(
+                                            "(not (= {} {}))",
+                                            a.term, b.term
+                                        )));
+                                    }
+                                }
+                            }
+                            if ot.mem != sum.mem {
+                                diffs.push(entry_ctx.bind_bool(format!(
+                                    "(not (= {} {}))",
+                                    ot.mem, sum.mem
+                                )));
+                            }
+                            entry_ctx.assert_trace_eq_terms(
+                                &ot.trace,
+                                &sum.trace,
+                                &mut diffs,
+                            );
+                            let diff = if diffs.iter().any(|d| d == "true") {
+                                "true".to_string()
+                            } else if diffs.is_empty() {
+                                "false".to_string()
+                            } else {
+                                entry_ctx.or_many(&diffs)
+                            };
+                            let viol = entry_ctx.and_bool(&overlap, &diff);
+                            entry_violations.push(viol);
+                        }
+                    }
+                }
+            }
+        }
+
+        if proof_failure_detail.is_empty() {
+            let mut asserts = Vec::new();
+            if let Some(g) = &guard_assert {
+                asserts.push(g.clone());
+            }
+            if !entry_violations.is_empty() {
+                let viol = entry_ctx.or_many(&entry_violations);
+                asserts.push(viol);
+            } else {
+                asserts.push("false".into());
+            }
+            let entry_res = check_script(&entry_ctx, &asserts, z3_bin, timeout_ms)?;
+            match entry_res {
+                SmtOutcome::ProvenEquivalent => return Ok(SmtOutcome::ProvenEquivalent),
+                SmtOutcome::Unknown { detail } => {
+                    proof_failure_detail = format!("entry proof unknown: {detail}");
+                }
+                SmtOutcome::Disproven { model } => {
+                    proof_failure_detail = format!("entry proof failed: {model}");
+                }
+            }
+        }
+    }
+
+    if let Ok(Some(model)) = bounded_disproof(orig, cand, meta, guards, z3_bin, timeout_ms, 8) {
+        return Ok(SmtOutcome::Disproven { model });
+    }
+    Ok(SmtOutcome::Unknown {
+        detail: if proof_failure_detail.is_empty() {
+            "unsupported loop structure".into()
+        } else {
+            proof_failure_detail
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+/// Prove two Cranelift CLIF functions behaviorally equivalent (including traps, final
+/// 64-bit memory array, and ordered opaque call trace) using Z3 `QF_ABV` (and
+/// `QF_AUFBV` when opaque calls are present).
+pub fn verify_clif_equiv(
+    orig_clif: &str,
+    cand_clif: &str,
+    z3_bin: &str,
+    timeout_ms: u32,
+    param_guards: &[ClifParamGuard],
+) -> Result<SmtOutcome, SmtError> {
+    let orig = parse_clif_function(orig_clif).map_err(SmtError::Clif)?;
+    let cand = parse_clif_function(cand_clif).map_err(SmtError::Clif)?;
+    validate_signatures(&orig, &cand)?;
+    let meta = collect_call_meta(&orig, &cand);
+    let orig_an = analyze_cfg(&orig);
+    let cand_an = analyze_cfg(&cand);
+    if !orig_an.has_cycle && !cand_an.has_cycle {
+        verify_acyclic(&orig, &cand, &meta, param_guards, z3_bin, timeout_ms)
+    } else {
+        verify_loops(&orig, &cand, &meta, param_guards, z3_bin, timeout_ms)
+    }
+}

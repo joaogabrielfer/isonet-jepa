@@ -1,0 +1,81 @@
+; memory.unit
+function u0:6(i64, i64, i64, i64) -> i64, i64 tail {
+    gv0 = symbol userextname0
+    sig0 = (i64, i64, i64, i64, i64, i64) -> i64, i64 system_v
+    fn0 = u1:1 sig0
+
+block0(v0: i64, v1: i64, v2: i64, v3: i64):
+    v5 -> v3
+    jump block1
+
+block1:
+    v4 = iconst.i64 1
+    v6 = iconst.i64 4
+    v7 = iconst.i64 1
+    v10 = srem.i64 v5, v6  ; v6 = 4
+    v11 = iconst.i64 1
+    jump block8(v11, v10)  ; v11 = 1
+
+block9 cold:
+    v12 = symbol_value.i64 gv0
+    v13 = iconst.i64 37
+    v14, v15 = call fn0(v12, v13, v4, v5, v7, v6)  ; v13 = 37, v4 = 1, v7 = 1, v6 = 4
+    v16 = ireduce.i32 v14
+    v17 = iconst.i32 255
+    v18 = icmp eq v16, v17  ; v17 = 255
+    brif v18, block10, block11
+
+block11:
+    jump block8(v14, v15)
+
+block8(v8: i64, v9: i64):
+    v27 -> v9
+    v36 -> v9
+    v19 = iconst.i64 1
+    v20 = iconst.i64 0
+    v21 = iconst.i64 0
+    v22 = iconst.i64 1
+    v23 = iconst.i64 2
+    v24 = iconst.i64 1
+    v25 = icmp slt v9, v23  ; v23 = 2
+    brif v25, block2, block5
+
+block2:
+    v26 = iconst.i64 1
+    v28 = iconst.i64 0
+    v29 = iconst.i64 1
+    v30 = icmp.i64 eq v27, v28  ; v28 = 0
+    brif v30, block3, block4
+
+block3:
+    v31 = iconst.i64 1
+    v32 = iconst.i64 1
+    return v32, v31  ; v32 = 1, v31 = 1
+
+block4:
+    v33 = iconst.i64 256
+    v34 = iconst.i64 1
+    return v34, v33  ; v34 = 1, v33 = 256
+
+block5:
+    v35 = iconst.i64 1
+    v37 = iconst.i64 2
+    v38 = iconst.i64 1
+    v39 = icmp.i64 eq v36, v37  ; v37 = 2
+    brif v39, block6, block7
+
+block6:
+    v40 = iconst.i64 0x0001_0000
+    v41 = iconst.i64 1
+    return v41, v40  ; v41 = 1, v40 = 0x0001_0000
+
+block7:
+    v42 = iconst.i64 0x0100_0000
+    v43 = iconst.i64 1
+    return v43, v42  ; v43 = 1, v42 = 0x0100_0000
+
+block10 cold:
+    v44 = iconst.i64 255
+    v45 = iconst.i64 0
+    return v44, v45  ; v44 = 255, v45 = 0
+}

@@ -20,6 +20,8 @@ pub enum SmtError {
     SymEvalBudgetExceeded,
     #[error("internal symbolic evaluation error: {0}")]
     SymEvalInternal(&'static str),
+    #[error("CLIF error: {0}")]
+    Clif(String),
     #[error("Z3 invocation error: {0}")]
     SolverIo(String),
 }

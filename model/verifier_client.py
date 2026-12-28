@@ -262,6 +262,38 @@ class VerifierClient:
             }
         return resp
 
+    def verify_clif_equiv(
+        self,
+        orig_clif: str,
+        cand_clif: str,
+        guards: Optional[List[Dict[str, Any]]] = None,
+        timeout_ms: int = 2000,
+        z3_bin: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Prove two Cranelift CLIF functions equivalent via Rust Z3 `QF_ABV` verifier.
+
+        Returns ``{"ok": bool, "smt_proven": bool, "status": "unsat"|"sat"|"unknown"}``.
+        """
+        payload: Dict[str, Any] = {
+            "cmd": "verify_clif_equiv",
+            "orig_clif": orig_clif,
+            "cand_clif": cand_clif,
+            "timeout_ms": int(timeout_ms),
+        }
+        if guards is not None:
+            payload["guards"] = guards
+        if z3_bin is not None:
+            payload["z3_bin"] = z3_bin
+        resp = self._rpc(payload)
+        if "ok" not in resp:
+            return {
+                "ok": False,
+                "smt_proven": False,
+                "status": "unknown",
+                "error": resp.get("message", "unknown error"),
+            }
+        return resp
+
     def verify_loop_bisim(
         self,
         spec: Optional[Dict[str, Any]] = None,
