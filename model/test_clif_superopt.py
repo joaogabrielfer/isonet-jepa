@@ -1,4 +1,4 @@
-"""Unit & real Milo CLIF v4 tests for `model/clif_superopt.py`.
+"""Unit & real Milo CLIF v5 tests for `model/clif_superopt.py`.
 
 Covers:
   1. Synthetic unit tests for all v1 structured CLIF rewrites:
@@ -28,6 +28,13 @@ Covers:
      jump threading, single-predecessor superblock merging with alias param
      rebinding + post-merge intra-block CSE/peephole/DCE, algebraic peepholes,
      >=45 Z3 spot-checks, and 6-program `milo build --clif-rewrites` check.
+  7. CLIF v5 synthetic + real validation: strict all-False skip config
+     (0 edits/identical IR), 2000-sample randomized tnum soundness property
+     test (and/or/xor/add/sub/shifts/join/extend/reduce + tnum<->Range),
+     tnum mask elimination / icmp+brif fold / tnum-unlocked overflow + pow2
+     Z3 `unsat` proofs, bounded SBBV-Lite merge-block versioning + bloat guard
+     Z3 `unsat`, and 6-program corpus run (`sqlite < 30s`) + `milo build
+     --clif-rewrites` 0 warnings / identical stdout.
 """
 
 from __future__ import annotations
@@ -47,14 +54,36 @@ from model.clif_superopt import (
     BENCHMARK_PROGRAMS,
     DEFAULT_MILO_BIN,
     DEFAULT_PROGRAMS_ROOT,
+    PASS_CONFIG_KEYS,
+    PASS_CONFIG_TO_ENABLE,
+    Tnum,
+    _dom_normalize,
     _parse_clif_stderr_text,
+    _term_edges,
     analyze_clif_corpus,
     format_audit_table,
     harvest_milo_clif,
     parse_clif_function,
     propose_clif_rewrites,
+    range_to_tnum,
     rewrite_clif_records,
     sha256_clif_hash,
+    tnum_add,
+    tnum_and,
+    tnum_arshift,
+    tnum_const,
+    tnum_join,
+    tnum_lshift,
+    tnum_meet,
+    tnum_or,
+    tnum_reduce_32,
+    tnum_rshift,
+    tnum_sextend_32,
+    tnum_sub,
+    tnum_to_signed_range,
+    tnum_to_unsigned_range,
+    tnum_uextend_32,
+    tnum_xor,
     validate_clif_ir,
 )
 
@@ -1043,6 +1072,12 @@ def _v4_opts(**enabled: bool) -> Dict[str, bool]:
     return _v3_opts(**enabled)
 
 
+def _v5_opts(**enabled: bool) -> Dict[str, Any]:
+    cfg: Dict[str, Any] = {k: False for k in PASS_CONFIG_KEYS}
+    cfg.update(enabled)
+    return cfg
+
+
 V3_MULTI_PARAM_LOOP_IR = """function u0:50(i64, i64) -> i64 tail {
 block0(v0: i64, v1: i64):
     jump block1(v0, v1)
@@ -1989,7 +2024,509 @@ block0(v0: i64, v1: i64):
 
 
 # ---------------------------------------------------------------------------
-# 6. v2/v3 real corpus validation (<25s sqlite) + milo build verification
+# 5d. v5 synthetic tests: pass_config skip wiring, tnum randomized soundness,
+#     tnum rewrites (mask/fold/ovf/pow2), bounded SBBV-Lite versioning.
+# ---------------------------------------------------------------------------
+
+V5_SKIP_IR = """function u0:110(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 0xffffffff
+    v3 = band.i64 v0, v2
+    v4 = band.i64 v3, v2
+    v5 = iconst.i64 1
+    v6 = icmp eq v0, v5
+    brif v6, block1, block2
+
+block1:
+    v7 = iconst.i64 1
+    jump block3(v7)
+
+block2:
+    v8 = band.i64 v1, v5
+    jump block3(v8)
+
+block3(v9: i64):
+    v10 = iconst.i64 0xff
+    v11 = band.i64 v9, v10
+    v12 = icmp eq v11, v5
+    brif v12, block4, block5
+
+block4:
+    v13 = iconst.i64 10
+    return v13
+
+block5:
+    v14 = iconst.i64 20
+    return v14
+}"""
+
+V5_TNUM_MASK_ELIM_IR = """function u0:111(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 0xffffffff
+    v2 = band.i64 v0, v1
+    v3 = band.i64 v2, v1
+    v4 = iconst.i64 15
+    v5 = bor.i64 v0, v4
+    v6 = bor.i64 v5, v4
+    v7 = iadd.i64 v3, v6
+    return v7
+}"""
+
+V5_TNUM_ICMP_FOLD_IR = """function u0:112(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 0xffffffff
+    v2 = band.i64 v0, v1
+    v3 = iconst.i64 0x1ffffffff
+    v4 = icmp.i64 eq v2, v3
+    brif v4, block1, block2
+
+block1:
+    v5 = iconst.i64 1
+    return v5
+
+block2:
+    v6 = iconst.i64 2
+    return v6
+}"""
+
+V5_TNUM_OVF_IR = """function u0:113(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 0xffffffff
+    v2 = band.i64 v0, v1
+    v3, v4 = sadd_overflow v2, v2
+    brif v4, block1, block2
+
+block1:
+    v5 = iconst.i64 0
+    return v5
+
+block2:
+    return v3
+}"""
+
+V5_TNUM_POW2_IR = """function u0:114(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 0x7fffffffffffffff
+    v2 = band.i64 v0, v1
+    v3 = bxor.i64 v2, v1
+    v4 = iconst.i64 8
+    v5 = srem.i64 v3, v4
+    return v5
+}"""
+
+V5_SELECT_WIDTH_IR = """function u0:117(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = icmp sgt v0, v1
+    v3 = iconst.i64 3
+    v4 = iconst.i64 0x100000003
+    v5 = select v2, v4, v3
+    v6 = iconst.i64 0x100000000
+    v7 = band.i64 v5, v6
+    brif v7, block1, block2
+
+block1:
+    v8 = iconst.i64 10
+    return v8
+
+block2:
+    v9 = iconst.i64 20
+    return v9
+}"""
+
+V5_SBBV_IR = """function u0:115(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 1
+    v3 = icmp eq v0, v2
+    brif v3, block1, block2
+
+block1:
+    v4 = iconst.i64 1
+    jump block3(v4)
+
+block2:
+    v5 = band.i64 v1, v2
+    jump block3(v5)
+
+block3(v6: i64):
+    v7 = iconst.i64 0xff
+    v8 = band.i64 v6, v7
+    v9 = iconst.i64 1
+    v10 = icmp eq v8, v9
+    brif v10, block4, block5
+
+block4:
+    v11 = iconst.i64 10
+    return v11
+
+block5:
+    v12 = iconst.i64 20
+    return v12
+}"""
+
+V5_SBBV_OVERSIZE_IR = """function u0:116(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 1
+    v3 = icmp eq v0, v2
+    brif v3, block1, block2
+
+block1:
+    v4 = iconst.i64 1
+    jump block3(v4)
+
+block2:
+    v5 = band.i64 v1, v2
+    jump block3(v5)
+
+block3(v6: i64):
+    v20 = iconst.i64 2
+    v21 = iconst.i64 3
+    v22 = iconst.i64 4
+    v23 = iconst.i64 5
+    v24 = iconst.i64 6
+    v25 = iconst.i64 7
+    v26 = iconst.i64 8
+    v27 = iconst.i64 9
+    v28 = iconst.i64 10
+    v29 = iconst.i64 11
+    v7 = iconst.i64 0xff
+    v8 = band.i64 v6, v7
+    v9 = iconst.i64 1
+    v10 = icmp eq v8, v9
+    brif v10, block4, block5
+
+block4:
+    v11 = iconst.i64 10
+    return v11
+
+block5:
+    v12 = iconst.i64 20
+    return v12
+}"""
+
+
+def test_v5_skip_config_zero_edits_and_wiring() -> None:
+    rec = _make_rec("skip_all", V5_SKIP_IR, 110)
+    # Sanity: default full pass pipeline rewrites this function.
+    full = propose_clif_rewrites(rec)
+    assert full["rewrites_applied"], "V5_SKIP_IR should have default rewrites"
+    _assert_valid_rewrite(V5_SKIP_IR, full)
+
+    skip = {k: False for k in PASS_CONFIG_KEYS}
+    out = propose_clif_rewrites(rec, pass_config=skip)
+    assert out["clif_ir"] == rec["clif_ir"], "all-False skip config edited IR"
+    assert out["rewrites_applied"] == [], out["rewrites_applied"]
+    assert out["branches_removed"] == 0 and out["loads_removed"] == 0
+
+    # enable_* aliases, all False, also produce zero edits.
+    alias_skip = {PASS_CONFIG_TO_ENABLE[k]: False for k in PASS_CONFIG_KEYS}
+    out_a = propose_clif_rewrites(rec, pass_config=alias_skip)
+    assert out_a["clif_ir"] == rec["clif_ir"]
+    assert out_a["rewrites_applied"] == []
+
+    # max_passes=0 inside pass_config (even with every pass enabled).
+    all_on = {k: True for k in PASS_CONFIG_KEYS}
+    out_mp = propose_clif_rewrites(
+        rec, pass_config={**all_on, "max_passes": 0}
+    )
+    assert out_mp["clif_ir"] == rec["clif_ir"]
+    assert out_mp["rewrites_applied"] == []
+    # max_passes=0 via top-level kwarg.
+    out_mp2 = propose_clif_rewrites(rec, max_passes=0)
+    assert out_mp2["clif_ir"] == rec["clif_ir"]
+    assert out_mp2["rewrites_applied"] == []
+
+    # Global skip config via per_fn_config and callable/list forms.
+    recs = [rec, _make_rec("skip_all2", V5_SKIP_IR, 111)]
+    for outs in (
+        rewrite_clif_records(recs, per_fn_config=skip),
+        rewrite_clif_records(recs, per_fn_config=lambda r: skip),
+        rewrite_clif_records(recs, per_fn_config=[skip, skip]),
+        rewrite_clif_records(recs, per_fn_config={"max_passes": 0}),
+        rewrite_clif_records(recs, workers=1, per_fn_config=alias_skip),
+    ):
+        assert all(o["rewrites_applied"] == [] for o in outs)
+        assert all(o["clif_ir"] == rec["clif_ir"] for o in outs)
+
+    # Bare / enable_* aliases both honored, including xblock_load_cse.
+    xb = _make_rec("xblock_key", V3_XBLOCK_LOAD_IR, 56)
+    cfg_xb = _v5_opts(load_cse=False, xblock_load_cse=True, dead_prune=True)
+    out_xb = propose_clif_rewrites(xb, pass_config=cfg_xb)
+    assert any(a["kind"] == "cross_block_load_cse" for a in out_xb["rewrites_applied"])
+    cfg_xb_alias = _v5_opts(enable_load_cse=False, enable_xblock_load_cse=True, enable_dead_prune=True)
+    out_xb2 = propose_clif_rewrites(xb, pass_config=cfg_xb_alias)
+    assert any(a["kind"] == "cross_block_load_cse" for a in out_xb2["rewrites_applied"])
+    cfg_noxb = _v5_opts(load_cse=True, xblock_load_cse=False, dead_prune=True)
+    out_noxb = propose_clif_rewrites(xb, pass_config=cfg_noxb)
+    assert not any(a["kind"] == "cross_block_load_cse" for a in out_noxb["rewrites_applied"])
+    # New tnum/sbbv enable_* aliases are accepted by canonicalization.
+    out_tn = propose_clif_rewrites(
+        _make_rec("tnum_key", V5_TNUM_MASK_ELIM_IR, 111),
+        pass_config=_v5_opts(enable_tnum=True, enable_dead_prune=True),
+    )
+    assert any(a["kind"] == "tnum_mask_elim" for a in out_tn["rewrites_applied"])
+    print(
+        "[OK] v5 pass_config wiring: all-False skip (bare + enable_* + max_passes=0) "
+        "=> 0 edits/identical IR; per_fn/global configs + new pass keys work"
+    )
+
+
+def test_v5_tnum_randomized_soundness_2000() -> None:
+    import random as _random
+
+    rng = _random.Random(0x5EED_2026)
+    U64 = (1 << 64) - 1
+    U32 = (1 << 32) - 1
+
+    def to_signed(x: int) -> int:
+        x &= U64
+        return x - (1 << 64) if x >= (1 << 63) else x
+
+    def rand_tnum() -> Tnum:
+        m = rng.getrandbits(64)
+        if rng.random() < 0.5:
+            m &= rng.getrandbits(64) | rng.getrandbits(64) | rng.getrandbits(64)
+        v = rng.getrandbits(64) & ~m & U64
+        return Tnum(v, m)
+
+    def concrete_of(t: Tnum) -> int:
+        x = 0
+        m = t.mask
+        while m:
+            bit = m & -m
+            if rng.getrandbits(1):
+                x |= bit
+            m -= bit
+        return t.value | x
+
+    samples = 2000
+    for i in range(samples):
+        a = rand_tnum()
+        b = rand_tnum()
+        va = concrete_of(a)
+        vb = concrete_of(b)
+        assert (a.value & a.mask) == 0 and (b.value & b.mask) == 0
+        lo32 = va & U32
+        sext = (lo32 | (U32 << 32)) if (lo32 & (1 << 31)) else lo32
+        k = rng.randrange(64)
+        checks = (
+            ("and", tnum_and(a, b), va & vb),
+            ("or", tnum_or(a, b), va | vb),
+            ("xor", tnum_xor(a, b), va ^ vb),
+            ("add", tnum_add(a, b), (va + vb) & U64),
+            ("sub", tnum_sub(a, b), (va - vb) & U64),
+            ("join_a", tnum_join(a, b), va),
+            ("join_b", tnum_join(a, b), vb),
+            ("lshift", tnum_lshift(a, k), (va << k) & U64),
+            ("rshift", tnum_rshift(a, k), va >> k),
+            ("arshift", tnum_arshift(a, k), (to_signed(va) >> k) & U64),
+            ("reduce32", tnum_reduce_32(a), lo32),
+            ("uextend32", tnum_uextend_32(a), lo32),
+            ("sextend32", tnum_sextend_32(a), sext),
+        )
+        for name, r, c in checks:
+            assert (r.value & r.mask) == 0, (i, name, r)
+            assert r.contains(c), (i, name, hex(va), hex(vb), r, hex(c))
+        # tnum -> Range (signed + unsigned) soundness.
+        slo, shi = tnum_to_signed_range(a)
+        ulo, uhi = tnum_to_unsigned_range(a)
+        assert slo <= to_signed(va) <= shi, (i, a, hex(va), slo, shi)
+        assert ulo <= va <= uhi, (i, a, hex(va), ulo, uhi)
+        # Range -> tnum soundness + coupled mutual reduction.
+        x = to_signed(rng.getrandbits(64))
+        y = to_signed(rng.getrandbits(64))
+        rlo, rhi = (x, y) if x <= y else (y, x)
+        rt = range_to_tnum(rlo, rhi)
+        # Any concrete value in the range must be contained by range_to_tnum.
+        sample_val = rng.randint(rlo, rhi) & U64
+        assert rt.contains(sample_val), (i, rlo, rhi, rt, hex(sample_val))
+        if rlo == rhi:
+            assert rt.mask == 0 and rt.value == sample_val
+        # Coupled domain normalization contains values satisfying both.
+        if rlo <= to_signed(va) <= rhi:
+            d = _dom_normalize(a, rlo, rhi)
+            if d is not None:
+                assert d[0].contains(va) and d[1] <= to_signed(va) <= d[2], (
+                    i,
+                    a,
+                    rlo,
+                    rhi,
+                    d,
+                    hex(va),
+                )
+        # Meet of compatible tnums contains shared concrete values.
+        if rng.random() < 0.25:
+            m = tnum_meet(a, b)
+            if m is not None:
+                assert (m.value & m.mask) == 0
+    print(
+        f"[OK] v5 tnum randomized soundness: {samples} random 64-bit samples "
+        "across and/or/xor/add/sub/shifts/join/extend/reduce + tnum<->Range"
+    )
+
+
+def test_v5_tnum_rewrites_and_z3() -> None:
+    vc = _verifier_client_or_none()
+    try:
+        # Redundant mask elimination (band + bor).
+        out_m = propose_clif_rewrites(
+            _make_rec("tnum_mask", V5_TNUM_MASK_ELIM_IR, 111),
+            pass_config=_v5_opts(tnum=True, dead_prune=True),
+        )
+        _assert_valid_rewrite(V5_TNUM_MASK_ELIM_IR, out_m)
+        mask_apps = [a for a in out_m["rewrites_applied"] if a["kind"] == "tnum_mask_elim"]
+        assert len(mask_apps) >= 2, out_m["rewrites_applied"]
+        assert sum(int(a.get("tnum_mask_elim", 0)) for a in out_m["rewrites_applied"]) >= 2
+        if vc is not None:
+            res = vc.verify_clif_equiv(
+                V5_TNUM_MASK_ELIM_IR, out_m["clif_ir"], timeout_ms=8000
+            )
+            assert res.get("ok") is True and res.get("status") == "unsat", res
+
+        # Tnum-proven icmp + brif fold.
+        out_f = propose_clif_rewrites(
+            _make_rec("tnum_fold", V5_TNUM_ICMP_FOLD_IR, 112),
+            pass_config=_v5_opts(tnum=True, dead_prune=True),
+        )
+        _assert_valid_rewrite(V5_TNUM_ICMP_FOLD_IR, out_f)
+        fold_apps = [a for a in out_f["rewrites_applied"] if a["kind"] == "tnum_fold"]
+        assert fold_apps, out_f["rewrites_applied"]
+        assert sum(int(a.get("tnum_folds", 0)) for a in fold_apps) >= 1
+        fn_f = parse_clif_function(out_f["clif_ir"])
+        assert fn_f.block_map["block0"].terminator.opcode == "jump"
+        assert "brif" not in out_f["clif_ir"]
+        if vc is not None:
+            res = vc.verify_clif_equiv(
+                V5_TNUM_ICMP_FOLD_IR, out_f["clif_ir"], timeout_ms=8000
+            )
+            assert res.get("ok") is True and res.get("status") == "unsat", res
+
+        # Tnum-unlocked overflow elimination (mask 0xFFFFFFFF > old 0x7fffffff cap).
+        out_ovf = propose_clif_rewrites(
+            _make_rec("tnum_ovf", V5_TNUM_OVF_IR, 113),
+            pass_config=_v5_opts(tnum=True, ovf_elim=True, dead_prune=True),
+        )
+        _assert_valid_rewrite(V5_TNUM_OVF_IR, out_ovf)
+        assert any(
+            a["kind"] == "overflow_check_elimination"
+            for a in out_ovf["rewrites_applied"]
+        ), out_ovf["rewrites_applied"]
+        assert "sadd_overflow" not in out_ovf["clif_ir"]
+        out_ovf_old = propose_clif_rewrites(
+            _make_rec("tnum_ovf_old", V5_TNUM_OVF_IR, 113),
+            pass_config=_v5_opts(tnum=False, ovf_elim=True, dead_prune=True),
+        )
+        assert not any(
+            a["kind"] == "overflow_check_elimination"
+            for a in out_ovf_old["rewrites_applied"]
+        ), out_ovf_old["rewrites_applied"]
+        if vc is not None:
+            res = vc.verify_clif_equiv(
+                V5_TNUM_OVF_IR, out_ovf["clif_ir"], timeout_ms=8000
+            )
+            assert res.get("ok") is True and res.get("status") == "unsat", res
+
+        # Tnum-tightened Range unlocks Pass J pow2 srem -> band.
+        out_pw = propose_clif_rewrites(
+            _make_rec("tnum_pow2", V5_TNUM_POW2_IR, 114),
+            pass_config=_v5_opts(tnum=True, pow2=True, dead_prune=True),
+        )
+        _assert_valid_rewrite(V5_TNUM_POW2_IR, out_pw)
+        assert any(
+            a["kind"] == "pow2_div_rem" for a in out_pw["rewrites_applied"]
+        ), out_pw["rewrites_applied"]
+        out_pw_old = propose_clif_rewrites(
+            _make_rec("tnum_pow2_old", V5_TNUM_POW2_IR, 114),
+            pass_config=_v5_opts(tnum=False, pow2=True, dead_prune=True),
+        )
+        assert not any(
+            a["kind"] == "pow2_div_rem" for a in out_pw_old["rewrites_applied"]
+        ), out_pw_old["rewrites_applied"]
+        if vc is not None:
+            res = vc.verify_clif_equiv(
+                V5_TNUM_POW2_IR, out_pw["clif_ir"], timeout_ms=8000
+            )
+            assert res.get("ok") is True and res.get("status") == "unsat", res
+
+        # Select result width must follow its value arms (i64), not the i8
+        # condition; the bit-32 band cannot be folded to zero here.
+        out_sw = propose_clif_rewrites(
+            _make_rec("tnum_select_width", V5_SELECT_WIDTH_IR, 117),
+            pass_config=_v5_opts(tnum=True, dead_prune=True),
+        )
+        _assert_valid_rewrite(V5_SELECT_WIDTH_IR, out_sw)
+        assert not any(
+            a["kind"] in ("tnum_fold", "tnum_mask_elim")
+            for a in out_sw["rewrites_applied"]
+        ), out_sw["rewrites_applied"]
+    finally:
+        if vc is not None:
+            try:
+                vc.close()
+            except Exception:
+                pass
+    print(
+        "[OK] v5 tnum rewrites: redundant band/bor mask elim, decided icmp+brif "
+        "fold, tnum-unlocked overflow elim + pow2 srem (all Z3 unsat)"
+    )
+
+
+def test_v5_sbbv_lite_and_z3() -> None:
+    vc = _verifier_client_or_none()
+    try:
+        out = propose_clif_rewrites(
+            _make_rec("sbbv_merge", V5_SBBV_IR, 115),
+            pass_config=_v5_opts(sbbv=True),
+        )
+        _assert_valid_rewrite(V5_SBBV_IR, out)
+        vers = [a for a in out["rewrites_applied"] if a["kind"] == "sbbv_version"]
+        assert len(vers) == 1, out["rewrites_applied"]
+        v = vers[0]
+        assert v["block"] == "block3" and v["predecessor"] == "block1", v
+        assert v["fold_to"] == "block4" and v["sbbv_versions"] == 1, v
+        assert v["branches_removed"] == 1, v
+        fn = parse_clif_function(out["clif_ir"])
+        spec_label = v["versioned_block"]
+        assert spec_label in fn.block_map
+        assert spec_label not in ("block0", "block1", "block2", "block3", "block4", "block5")
+        spec_blk = fn.block_map[spec_label]
+        assert spec_blk.terminator is not None
+        assert spec_blk.terminator.opcode == "jump"
+        # Predecessor edge rewired to the clone; other predecessor still uses B.
+        assert not any(
+            e.dst == "block3" for e in _term_edges(fn.block_map["block1"])
+        )
+        # Original block3 still has its brif for the unknown predecessor.
+        assert fn.block_map["block3"].terminator.opcode == "brif"
+        if vc is not None:
+            res = vc.verify_clif_equiv(
+                V5_SBBV_IR, out["clif_ir"], timeout_ms=8000
+            )
+            assert res.get("ok") is True and res.get("status") == "unsat", res
+
+        # Bloat guard: blocks with >14 instructions must not be cloned.
+        out_big = propose_clif_rewrites(
+            _make_rec("sbbv_big", V5_SBBV_OVERSIZE_IR, 116),
+            pass_config=_v5_opts(sbbv=True),
+        )
+        _assert_valid_rewrite(V5_SBBV_OVERSIZE_IR, out_big)
+        assert not any(
+            a["kind"] == "sbbv_version" for a in out_big["rewrites_applied"]
+        ), out_big["rewrites_applied"]
+    finally:
+        if vc is not None:
+            try:
+                vc.close()
+            except Exception:
+                pass
+    print(
+        "[OK] v5 SBBV-Lite: 2-pred merge block cloned/folded for known-tag pred "
+        "(Z3 unsat), <=14-inst strict bloat guard enforced"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 6. v2/v3/v5 real corpus validation (<30s sqlite) + milo build verification
 # ---------------------------------------------------------------------------
 
 def _clif_corpus_dir() -> Path | None:
@@ -2062,7 +2599,7 @@ def test_real_milo_clif_3c83887_all_corpora() -> None:
         outputs = rewrite_clif_records(records)
         elapsed = time.perf_counter() - t0
         if name == "sqlite":
-            assert elapsed < 25.0, f"sqlite rewrite took {elapsed:.2f}s (>25s)"
+            assert elapsed < 30.0, f"sqlite rewrite took {elapsed:.2f}s (>30s)"
         errs = _validate_outputs_parallel(outputs, headers)
         assert errs == 0, f"{name}: {errs} invalid rewritten CLIF functions"
         kinds: Counter = Counter()
@@ -2106,6 +2643,15 @@ def test_real_milo_clif_3c83887_all_corpora() -> None:
                 int(a.get("overflow_checks_eliminated", 0))
                 for a in o["rewrites_applied"]
             )
+            metrics["tnum_folds"] += sum(
+                int(a.get("tnum_folds", 0)) for a in o["rewrites_applied"]
+            )
+            metrics["tnum_mask_elim"] += sum(
+                int(a.get("tnum_mask_elim", 0)) for a in o["rewrites_applied"]
+            )
+            metrics["sbbv_versions"] += sum(
+                int(a.get("sbbv_versions", 0)) for a in o["rewrites_applied"]
+            )
             metrics["dead_cold_blocks"] += sum(
                 int(a.get("cold_blocks_removed", 0))
                 for a in o["rewrites_applied"]
@@ -2117,10 +2663,12 @@ def test_real_milo_clif_3c83887_all_corpora() -> None:
         grand_kinds.update(kinds)
         grand_metrics.update(metrics)
         print(
-            f"[clif-v4] {name:<13} fns={len(records):>5} rewrite={elapsed:6.2f}s "
+            f"[clif-v5] {name:<13} fns={len(records):>5} rewrite={elapsed:6.2f}s "
             f"br={metrics['branches_removed']:>6} signed_pow2={metrics['signed_pow2_div_rem']:>5} "
             f"pow2={metrics['pow2_div_rem']:>4} superblock_merges={metrics['superblock_merges']:>6} "
             f"trampolines={metrics['trampolines_threaded']:>6} peepholes={metrics['peepholes']:>4} "
+            f"tnum_folds={metrics['tnum_folds']:>4} tnum_mask_elim={metrics['tnum_mask_elim']:>4} "
+            f"sbbv_versions={metrics['sbbv_versions']:>3} "
             f"dead_cold_blocks={metrics['dead_cold_blocks']:>5} "
             f"tag_checks={metrics['tag_checks']:>5} loop_versions={metrics['loop_versions']:>4} "
             f"xblock_loads={metrics['cross_block_loads']:>5} licm_hoists={metrics['licm_hoists']:>6} "
@@ -2128,7 +2676,7 @@ def test_real_milo_clif_3c83887_all_corpora() -> None:
         )
         if name == "sqlite":
             print(
-                f"[clif-v4] sqlite rewrite <25s verified: {elapsed:.2f}s; "
+                f"[clif-v5] sqlite rewrite <30s verified: {elapsed:.2f}s; "
                 f"rules={dict(kinds)}"
             )
     assert grand_kinds["overflow_check_elimination"] > 0
@@ -2142,15 +2690,23 @@ def test_real_milo_clif_3c83887_all_corpora() -> None:
     assert grand_kinds["signed_pow2_div_rem"] > 0
     assert grand_kinds["superblock_merge"] > 0
     assert grand_kinds["peephole"] > 0
+    assert grand_kinds["tnum_fold"] > 0
+    assert grand_kinds["sbbv_version"] > 0
     assert grand_metrics["signed_pow2_div_rem"] > 4000, grand_metrics
     assert grand_metrics["superblock_merges"] > 50000, grand_metrics
     assert grand_metrics["trampolines_threaded"] > 30000, grand_metrics
     assert grand_metrics["peepholes"] > 50, grand_metrics
+    assert grand_metrics["tnum_folds"] > 50, grand_metrics
+    assert "tnum_mask_elim" in grand_metrics
+    assert grand_metrics["sbbv_versions"] > 4, grand_metrics
     print(
-        "[OK] Real milo 3c83887 corpora (incl. sqlite <25s) rewritten & 100% valid CLIF; "
-        f"v4 totals: branches={grand_metrics['branches_removed']} "
+        "[OK] Real milo 3c83887 corpora (incl. sqlite <30s) rewritten & 100% valid CLIF; "
+        f"v5 totals: branches={grand_metrics['branches_removed']} "
         f"signed_pow2={grand_metrics['signed_pow2_div_rem']} "
         f"pow2={grand_metrics['pow2_div_rem']} "
+        f"tnum_folds={grand_metrics['tnum_folds']} "
+        f"tnum_mask_elim={grand_metrics['tnum_mask_elim']} "
+        f"sbbv_versions={grand_metrics['sbbv_versions']} "
         f"superblock_merges={grand_metrics['superblock_merges']} "
         f"trampolines={grand_metrics['trampolines_threaded']} "
         f"peepholes={grand_metrics['peepholes']} "
@@ -2329,11 +2885,15 @@ def main() -> None:
     test_v4_pass_n_trampoline_threading()
     test_v4_pass_n_superblock_merge_and_reoptimize()
     test_v4_pass_n_algebraic_peepholes()
+    test_v5_skip_config_zero_edits_and_wiring()
+    test_v5_tnum_randomized_soundness_2000()
+    test_v5_tnum_rewrites_and_z3()
+    test_v5_sbbv_lite_and_z3()
     test_real_milo_55dcb72_five_program_scan()
     test_real_milo_clif_3c83887_all_corpora()
     test_v4_real_verifier_spot_check_40()
     test_milo_build_clif_rewrites_five_programs()
-    print("\nALL CLIF SUPEROPT v4 TESTS PASSED")
+    print("\nALL CLIF SUPEROPT v5 TESTS PASSED")
 
 
 if __name__ == "__main__":

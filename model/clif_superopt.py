@@ -35,7 +35,13 @@ This module works directly on REAL Cranelift CLIF emitted by Milo (55dcb72):
       (N) empty-trampoline jump threading, single-predecessor superblock
           merging (params rebound via SSA aliases + post-merge intra-block
           CSE/peephole/DCE), and algebraic CLIF peepholes,
-      (L) per-function pass-mask gating (`pass_config` / `per_fn_config`).
+      (L) per-function pass-mask gating (`pass_config` / `per_fn_config`),
+      (O) Linux eBPF `tnum` (tristate known bits) + coupled signed/unsigned
+          interval domain reduction, constant branch folding and redundant
+          mask elimination (also feeds tightened ranges to F/J),
+      (P) bounded SBBV-Lite static basic block versioning (merge-block
+          specialization for distinct predecessor tag/tnum facts, <=4 blocks
+          per function, <=14-instruction clones, 100% SSA-safe).
   * CFG/dominator engine uses Cooper-Harvey-Kennedy iterative dominators on
     reverse postorder with Euler interval dominance queries (O(N) per function).
 """
@@ -78,19 +84,22 @@ BENCHMARK_PROGRAMS: Tuple[Tuple[str, str], ...] = (
     ("bzip2", "6-bzip2/main.milo"),
 )
 
-# Per-function pass-mask keys (CLIF v4, for neural CLIF-JEPA pass selection).
+# Per-function pass-mask keys (CLIF v5, for neural CLIF-JEPA pass selection).
 PASS_CONFIG_KEYS: Tuple[str, ...] = (
     "select",
     "tag_prop",
     "loop_hoist",
     "pow2",
     "load_cse",
+    "xblock_load_cse",
     "licm",
     "ovf_elim",
     "dead_prune",
     "signed_pow2",
     "superblock",
     "peephole",
+    "tnum",
+    "sbbv",
 )
 PASS_CONFIG_TO_ENABLE: Dict[str, str] = {
     "select": "enable_select",
@@ -98,13 +107,89 @@ PASS_CONFIG_TO_ENABLE: Dict[str, str] = {
     "loop_hoist": "enable_loop_hoist",
     "pow2": "enable_pow2",
     "load_cse": "enable_load_cse",
+    "xblock_load_cse": "enable_xblock_load_cse",
     "licm": "enable_licm",
     "ovf_elim": "enable_overflow_elim",
     "dead_prune": "enable_dead_prune",
     "signed_pow2": "enable_signed_pow2",
     "superblock": "enable_superblock",
     "peephole": "enable_peephole",
+    "tnum": "enable_tnum",
+    "sbbv": "enable_sbbv",
 }
+# Additional accepted keys/aliases for legacy configs.
+_PASS_CONFIG_ALIAS_TO_CANON: Dict[str, str] = {
+    "select": "select",
+    "enable_select": "select",
+    "tag_prop": "tag_prop",
+    "enable_tag_propagation": "tag_prop",
+    "dominated": "dominated",
+    "enable_dominated": "dominated",
+    "loop_hoist": "loop_hoist",
+    "enable_loop_hoist": "loop_hoist",
+    "pow2": "pow2",
+    "enable_pow2": "pow2",
+    "load_cse": "load_cse",
+    "enable_load_cse": "load_cse",
+    "xblock_load_cse": "xblock_load_cse",
+    "enable_xblock_load_cse": "xblock_load_cse",
+    "licm": "licm",
+    "enable_licm": "licm",
+    "ovf_elim": "ovf_elim",
+    "enable_overflow_elim": "ovf_elim",
+    "dead_prune": "dead_prune",
+    "enable_dead_prune": "dead_prune",
+    "signed_pow2": "signed_pow2",
+    "enable_signed_pow2": "signed_pow2",
+    "superblock": "superblock",
+    "enable_superblock": "superblock",
+    "peephole": "peephole",
+    "enable_peephole": "peephole",
+    "tnum": "tnum",
+    "enable_tnum": "tnum",
+    "sbbv": "sbbv",
+    "enable_sbbv": "sbbv",
+    "max_passes": "max_passes",
+}
+_PASS_CONFIG_RECOGNIZED_KEYS = frozenset(_PASS_CONFIG_ALIAS_TO_CANON.keys()) | frozenset(
+    PASS_CONFIG_KEYS
+)
+
+
+def _canonicalize_pass_config(cfg: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Normalize bare/`enable_*` pass keys to canonical keys, preserving order.
+
+    Iterating items in insertion order means that when a merged config has a
+    later explicit key (bare or alias) it wins over an earlier one, fixing the
+    cross-alias precedence bug between `pass_config` and `per_fn_config`.
+    """
+    if not cfg:
+        return {}
+    out: Dict[str, Any] = {}
+    for k, v in cfg.items():
+        canon = _PASS_CONFIG_ALIAS_TO_CANON.get(str(k))
+        if canon is None:
+            continue
+        if canon == "max_passes":
+            try:
+                out[canon] = int(v)
+            except Exception:
+                pass
+        else:
+            out[canon] = bool(v)
+    return out
+
+
+def _merge_pass_configs(
+    base: Optional[Dict[str, Any]], override: Optional[Dict[str, Any]]
+) -> Optional[Dict[str, Any]]:
+    b = _canonicalize_pass_config(base)
+    c = _canonicalize_pass_config(override)
+    if not b and not c:
+        return None
+    out = dict(b)
+    out.update(c)
+    return out
 
 # ---------------------------------------------------------------------------
 # Basic CLIF text parser / data model
@@ -3578,6 +3663,8 @@ def _rewrite_overflow_checks(
     facts: ValueFacts,
     cfg: Optional[Dict[str, Any]],
     applied: List[Dict[str, Any]],
+    *,
+    use_tnum: bool = True,
 ) -> bool:
     """Pass F: eliminate sadd/ssub/smul_overflow when operand intervals prove no overflow."""
     resolve = facts.resolve
@@ -3910,6 +3997,13 @@ def _rewrite_overflow_checks(
                 del work[:wi]
                 wi = 0
 
+    tprov_ovf: Optional[_TnumProver] = None
+    if use_tnum:
+        try:
+            tprov_ovf = _TnumProver(fn, facts, cfg, ovf_values)
+        except Exception:
+            tprov_ovf = None
+
     # Rewrite proven-safe overflow ops.
     changed = False
     known_zero: Set[str] = set()
@@ -3934,6 +4028,14 @@ def _rewrite_overflow_checks(
             inst, a, b, opb = ent
             ia = interval_of(a, bi, local)
             ib = interval_of(b, bi, local)
+            if tprov_ovf is not None:
+                try:
+                    ta_d = tprov_ovf.domain_of(a, bi)
+                    tb_d = tprov_ovf.domain_of(b, bi)
+                    ia = _iv_meet(ia, (ta_d[1], ta_d[2]))
+                    ib = _iv_meet(ib, (tb_d[1], tb_d[2]))
+                except Exception:
+                    pass
             if opb == "sadd_overflow":
                 lo, hi = ia[0] + ib[0], ia[1] + ib[1]
                 repl = "iadd.i64" if "." in inst.opcode else "iadd"
@@ -5205,6 +5307,8 @@ def _rewrite_pow2_div_rem(
     facts: ValueFacts,
     cfg: Optional[Dict[str, Any]],
     applied: List[Dict[str, Any]],
+    *,
+    use_tnum: bool = True,
 ) -> bool:
     """Pass J: srem/sdiv by 2^k -> band/ushr when lo >= 0 is statically proven."""
     if cfg is None:
@@ -5256,6 +5360,12 @@ def _rewrite_pow2_div_rem(
         return False
 
     prov = _IntervalProver(fn, facts, cfg, seeds)
+    tprov: Optional[_TnumProver] = None
+    if use_tnum:
+        try:
+            tprov = _TnumProver(fn, facts, cfg, seeds)
+        except Exception:
+            tprov = None
     fresh = _FreshIds(facts.max_v)
     by_block: Dict[str, List[Tuple[ClifInst, str, int, int]]] = {}
     for blk_label, inst, a_tok, C, k in candidates:
@@ -5280,6 +5390,12 @@ def _rewrite_pow2_div_rem(
                 continue
             inst, a_tok, C, k = ent
             iv = prov.interval_of(a_tok, bi, local)
+            if tprov is not None:
+                try:
+                    td = tprov.domain_of(a_tok, bi)
+                    iv = _iv_meet(iv, (td[1], td[2]))
+                except Exception:
+                    pass
             if iv[0] < 0:
                 new_insts.append(inst)
                 continue
@@ -7360,6 +7476,2305 @@ def _rewrite_loop_tag_versioning(
     return False
 
 
+# ---------------------------------------------------------------------------
+# Pass O: Linux eBPF tnum (tristate known bits) + coupled interval domain
+# ---------------------------------------------------------------------------
+
+_TNUM_U64 = (1 << 64) - 1
+_TNUM_U32 = (1 << 32) - 1
+_TNUM_SIGN64 = 1 << 63
+_TNUM_MIN_S64 = -(1 << 63)
+_TNUM_MAX_S64 = (1 << 63) - 1
+
+
+class Tnum:
+    """Tristate known-bits domain: bit i known-0 (val 0,mask 0), known-1
+    (val 1,mask 0), or unknown (val 0,mask 1) with invariant `(value & mask)==0`.
+    """
+
+    __slots__ = ("value", "mask")
+
+    def __init__(self, value: int, mask: int) -> None:
+        m = mask & _TNUM_U64
+        self.mask = m
+        self.value = value & _TNUM_U64 & ~m & _TNUM_U64
+
+    @staticmethod
+    def const(c: int) -> "Tnum":
+        return Tnum(c & _TNUM_U64, 0)
+
+    @staticmethod
+    def full() -> "Tnum":
+        return Tnum(0, _TNUM_U64)
+
+    @property
+    def is_const(self) -> bool:
+        return self.mask == 0
+
+    def contains(self, concrete: int) -> bool:
+        c = concrete & _TNUM_U64
+        return (c & (~self.mask & _TNUM_U64)) == self.value
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, Tnum):
+            return NotImplemented
+        return self.value == other.value and self.mask == other.mask
+
+    def __hash__(self) -> int:
+        return hash((self.value, self.mask))
+
+    def __repr__(self) -> str:
+        return f"Tnum(value=0x{self.value:x}, mask=0x{self.mask:x})"
+
+
+def tnum_const(c: int) -> Tnum:
+    return Tnum(c & _TNUM_U64, 0)
+
+
+def tnum_and(a: Tnum, b: Tnum) -> Tnum:
+    alpha = (a.value | a.mask) & _TNUM_U64
+    beta = (b.value | b.mask) & _TNUM_U64
+    v = a.value & b.value
+    return Tnum(v, alpha & beta & ~v & _TNUM_U64)
+
+
+def tnum_or(a: Tnum, b: Tnum) -> Tnum:
+    # Dual of tnum_and: known-1 if either known-1; unknown iff not known-1
+    # and at least one operand bit is unknown.
+    v = (a.value | b.value) & _TNUM_U64
+    return Tnum(v, (a.mask | b.mask) & ~v & _TNUM_U64)
+
+
+def tnum_xor(a: Tnum, b: Tnum) -> Tnum:
+    mu = (a.mask | b.mask) & _TNUM_U64
+    v = (a.value ^ b.value) & _TNUM_U64
+    return Tnum(v & ~mu, mu)
+
+
+def tnum_add(a: Tnum, b: Tnum) -> Tnum:
+    """Exact eBPF carry-propagating tnum addition (64-bit wrapping)."""
+    sm = (a.mask + b.mask) & _TNUM_U64
+    sv = (a.value + b.value) & _TNUM_U64
+    sigma = (sm + sv) & _TNUM_U64
+    chi = (sigma ^ sv) & _TNUM_U64
+    mu = (chi | a.mask | b.mask) & _TNUM_U64
+    return Tnum(sv & ~mu, mu)
+
+
+def tnum_sub(a: Tnum, b: Tnum) -> Tnum:
+    """Exact eBPF borrow-propagating tnum subtraction (64-bit wrapping)."""
+    dv = (a.value - b.value) & _TNUM_U64
+    alpha = (dv + a.mask) & _TNUM_U64
+    beta = (dv - b.mask) & _TNUM_U64
+    chi = (alpha ^ beta) & _TNUM_U64
+    mu = (chi | a.mask | b.mask) & _TNUM_U64
+    return Tnum(dv & ~mu, mu)
+
+
+def tnum_lshift(a: Tnum, k: int) -> Tnum:
+    if k < 0 or k > 63:
+        return Tnum(0, _TNUM_U64)
+    if k == 0:
+        return Tnum(a.value, a.mask)
+    return Tnum((a.value << k) & _TNUM_U64, (a.mask << k) & _TNUM_U64)
+
+
+def tnum_rshift(a: Tnum, k: int) -> Tnum:
+    if k < 0 or k > 63:
+        return Tnum(0, _TNUM_U64)
+    if k == 0:
+        return Tnum(a.value, a.mask)
+    return Tnum(a.value >> k, a.mask >> k)
+
+
+def tnum_arshift(a: Tnum, k: int) -> Tnum:
+    if k < 0 or k > 63:
+        return Tnum(0, _TNUM_U64)
+    if k == 0:
+        return Tnum(a.value, a.mask)
+    if (a.mask & _TNUM_SIGN64) == 0:
+        # Sign bit known: shift in copies of the known sign bit.
+        if a.value & _TNUM_SIGN64:
+            sign_fill = (_TNUM_U64 << (64 - k)) & _TNUM_U64
+            val = (a.value >> k) | sign_fill
+        else:
+            val = a.value >> k
+        return Tnum(val, a.mask >> k)
+    # Sign unknown: top k bits become unknown copies of the sign bit.
+    top = ((_TNUM_U64 >> (64 - k)) << (64 - k)) & _TNUM_U64
+    return Tnum(a.value >> k, (a.mask >> k) | top)
+
+
+def tnum_reduce_32(a: Tnum) -> Tnum:
+    return Tnum(a.value & _TNUM_U32, a.mask & _TNUM_U32)
+
+
+def tnum_uextend_32(a: Tnum) -> Tnum:
+    return Tnum(a.value & _TNUM_U32, a.mask & _TNUM_U32)
+
+
+def tnum_sextend_32(a: Tnum) -> Tnum:
+    lo_v = a.value & _TNUM_U32
+    lo_m = a.mask & _TNUM_U32
+    sign_bit = 1 << 31
+    if lo_m & sign_bit:
+        return Tnum(lo_v, lo_m | (_TNUM_U32 << 32))
+    if lo_v & sign_bit:
+        return Tnum(lo_v | (_TNUM_U32 << 32), lo_m)
+    return Tnum(lo_v, lo_m)
+
+
+def tnum_join(a: Tnum, b: Tnum) -> Tnum:
+    mu = (a.mask | b.mask | (a.value ^ b.value)) & _TNUM_U64
+    val = (a.value & b.value & ~mu) & _TNUM_U64
+    return Tnum(val, mu)
+
+
+def tnum_meet(a: Tnum, b: Tnum) -> Optional[Tnum]:
+    conflict = ((a.value ^ b.value) & ~(a.mask | b.mask)) & _TNUM_U64
+    if conflict:
+        return None
+    mask = (a.mask & b.mask) & _TNUM_U64
+    val = ((a.value | b.value) & ~mask) & _TNUM_U64
+    return Tnum(val, mask)
+
+
+def tnum_to_unsigned_range(t: Tnum) -> Tuple[int, int]:
+    umin = t.value & _TNUM_U64
+    umax = (t.value | t.mask) & _TNUM_U64
+    return umin, umax
+
+
+def tnum_to_signed_range(t: Tnum) -> Tuple[int, int]:
+    umin, umax = tnum_to_unsigned_range(t)
+    if t.mask & _TNUM_SIGN64:
+        return (_TNUM_MIN_S64, _TNUM_MAX_S64)
+    if t.value & _TNUM_SIGN64:
+        return (umin - (1 << 64), umax - (1 << 64))
+    return (umin, umax)
+
+
+def unsigned_range_to_signed_hull(ulo: int, uhi: int) -> Tuple[int, int]:
+    """Sound signed-64 interval hull of unsigned [ulo, uhi] subset [0, 2^64-1]."""
+    ulo &= _TNUM_U64
+    uhi &= _TNUM_U64
+    if ulo > uhi:
+        return _FULL64
+    if ulo == 0 and uhi == _TNUM_U64:
+        return _FULL64
+    if uhi <= _TNUM_MAX_S64:
+        return (ulo, uhi)
+    if ulo >= _TNUM_SIGN64:
+        return (ulo - (1 << 64), uhi - (1 << 64))
+    return _FULL64
+
+
+def range_to_tnum(lo: int, hi: Optional[int] = None) -> Tnum:
+    """Sound Range -> tnum reduction (signed 64 interval)."""
+    if hi is None:
+        if isinstance(lo, tuple):
+            lo, hi = lo
+        else:
+            raise TypeError("range_to_tnum expects (lo, hi)")
+    if lo > hi:
+        return Tnum(0, _TNUM_U64)
+    if lo == hi:
+        return Tnum.const(lo & _TNUM_U64)
+    if 0 <= lo and hi <= _TNUM_MAX_S64:
+        bits = hi.bit_length()
+        mask = ((1 << bits) - 1) if bits < 64 else _TNUM_U64
+        return Tnum(0, mask)
+    if hi < 0 and lo >= _TNUM_MIN_S64:
+        # All values negative => sign bit known 1, lower 63 bits unknown.
+        return Tnum(_TNUM_SIGN64, (1 << 63) - 1)
+    return Tnum(0, _TNUM_U64)
+
+
+def unsigned_range_to_tnum(ulo: int, uhi: int) -> Tnum:
+    ulo &= _TNUM_U64
+    uhi &= _TNUM_U64
+    if ulo > uhi:
+        return Tnum(0, _TNUM_U64)
+    if ulo == uhi:
+        return Tnum.const(ulo)
+    bits = uhi.bit_length()
+    mask = ((1 << bits) - 1) if bits < 64 else _TNUM_U64
+    return Tnum(0, mask)
+
+
+# Internal coupled domain = (Tnum, signed_lo, signed_hi) quantized to 64-bit.
+TnumDom = Tuple[Tnum, int, int]
+
+
+def _dom_top() -> TnumDom:
+    return (Tnum(0, _TNUM_U64), _TNUM_MIN_S64, _TNUM_MAX_S64)
+
+
+def _dom_const_pattern(pattern: int, bits: int = 64) -> TnumDom:
+    if bits < 64:
+        pattern &= (1 << bits) - 1
+        return (Tnum.const(pattern), pattern, pattern)
+    pattern &= _TNUM_U64
+    s = _to_signed64(pattern)
+    return (Tnum.const(pattern), s, s)
+
+
+def _dom_from_tnum(t: Tnum) -> TnumDom:
+    lo, hi = tnum_to_signed_range(t)
+    return (t, lo, hi)
+
+
+def _dom_normalize(t: Tnum, lo: int, hi: int) -> Optional[TnumDom]:
+    if lo < _TNUM_MIN_S64:
+        lo = _TNUM_MIN_S64
+    if hi > _TNUM_MAX_S64:
+        hi = _TNUM_MAX_S64
+    if lo > hi:
+        return None
+    # tnum -> Range meet
+    s_lo, s_hi = tnum_to_signed_range(t)
+    lo = max(lo, s_lo)
+    hi = min(hi, s_hi)
+    if lo > hi:
+        return None
+    # Range -> tnum meet
+    t2 = tnum_meet(t, range_to_tnum(lo, hi))
+    if t2 is None:
+        return None
+    s2_lo, s2_hi = tnum_to_signed_range(t2)
+    lo = max(lo, s2_lo)
+    hi = min(hi, s2_hi)
+    if lo > hi:
+        return None
+    return (t2, lo, hi)
+
+
+def _dom_meet(a: TnumDom, b: TnumDom) -> Optional[TnumDom]:
+    t = tnum_meet(a[0], b[0])
+    if t is None:
+        return None
+    lo = max(a[1], b[1])
+    hi = min(a[2], b[2])
+    if lo > hi:
+        return None
+    return _dom_normalize(t, lo, hi)
+
+
+def _dom_join(a: TnumDom, b: TnumDom) -> TnumDom:
+    t = tnum_join(a[0], b[0])
+    lo = min(a[1], b[1])
+    hi = max(a[2], b[2])
+    d = _dom_normalize(t, lo, hi)
+    if d is None:
+        return _dom_top()
+    return d
+
+
+def _dom_restrict_range(a: TnumDom, lo: int, hi: int) -> Optional[TnumDom]:
+    lo = max(a[1], lo)
+    hi = min(a[2], hi)
+    if lo > hi:
+        return None
+    return _dom_normalize(a[0], lo, hi)
+
+
+def _tnum_width(t: Tnum, bits: int) -> Tnum:
+    if bits >= 64:
+        return t
+    m = (1 << bits) - 1
+    return Tnum(t.value & m, t.mask & m)
+
+
+def _signed_width(x: int, bits: int) -> int:
+    m = (1 << bits) - 1
+    x &= m
+    if x & (1 << (bits - 1)):
+        return x - (1 << bits)
+    return x
+
+
+def _tnum_signed_range_bits(t: Tnum, bits: int) -> Tuple[int, int]:
+    t = _tnum_width(t, bits)
+    umin = t.value
+    umax = (t.value | t.mask) & ((1 << bits) - 1)
+    sign = 1 << (bits - 1)
+    if t.mask & sign:
+        return (-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
+    if t.value & sign:
+        return (umin - (1 << bits), umax - (1 << bits))
+    return (umin, umax)
+
+
+def _tnum_unsigned_range_bits(t: Tnum, bits: int) -> Tuple[int, int]:
+    t = _tnum_width(t, bits)
+    m = (1 << bits) - 1
+    return (t.value & m, (t.value | t.mask) & m)
+
+
+def _dom_unsigned_range_bits(dom: TnumDom, bits: int) -> Tuple[int, int]:
+    t_lo, t_hi = _tnum_unsigned_range_bits(dom[0], bits)
+    if bits == 64:
+        lo, hi = dom[1], dom[2]
+        if lo >= 0:
+            r_lo, r_hi = lo, hi
+        elif hi < 0:
+            r_lo, r_hi = lo + (1 << 64), hi + (1 << 64)
+        else:
+            r_lo, r_hi = 0, _TNUM_U64
+        return max(t_lo, r_lo), min(t_hi, r_hi)
+    return t_lo, t_hi
+
+
+def _dom_signed_range_bits(dom: TnumDom, bits: int) -> Tuple[int, int]:
+    if bits == 64:
+        return dom[1], dom[2]
+    return _tnum_signed_range_bits(dom[0], bits)
+
+
+_NEGATE_CC = {
+    "eq": "ne",
+    "ne": "eq",
+    "slt": "sge",
+    "sle": "sgt",
+    "sgt": "sle",
+    "sge": "slt",
+    "ult": "uge",
+    "ule": "ugt",
+    "ugt": "ule",
+    "uge": "ult",
+}
+_SWAP_CC = {
+    "eq": "eq",
+    "ne": "ne",
+    "slt": "sgt",
+    "sle": "sge",
+    "sgt": "slt",
+    "sge": "sle",
+    "ult": "ugt",
+    "ule": "uge",
+    "ugt": "ult",
+    "uge": "ule",
+}
+
+
+def _cmp_arm_signed_range(cc: str, c: int) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
+    """(true_arm, false_arm) signed intervals for `x <cc> c`."""
+    if cc == "slt":
+        return (
+            (_TNUM_MIN_S64, c - 1) if c > _TNUM_MIN_S64 else None,
+            (c, _TNUM_MAX_S64),
+        )
+    if cc == "sle":
+        return (
+            (_TNUM_MIN_S64, c),
+            (c + 1, _TNUM_MAX_S64) if c < _TNUM_MAX_S64 else None,
+        )
+    if cc == "sgt":
+        return (
+            (c + 1, _TNUM_MAX_S64) if c < _TNUM_MAX_S64 else None,
+            (_TNUM_MIN_S64, c),
+        )
+    if cc == "sge":
+        return (
+            (c, _TNUM_MAX_S64),
+            (_TNUM_MIN_S64, c - 1) if c > _TNUM_MIN_S64 else None,
+        )
+    if cc == "eq":
+        return ((c, c), None)
+    if cc == "ne":
+        return (None, (c, c))
+    return (None, None)
+
+
+def _cmp_arm_unsigned_range(
+    cc: str, c: int
+) -> Tuple[Optional[Tuple[int, int]], Optional[Tuple[int, int]]]:
+    c &= _TNUM_U64
+    if cc == "ult":
+        return ((0, c - 1) if c > 0 else None, (c, _TNUM_U64))
+    if cc == "ule":
+        return ((0, c), (c + 1, _TNUM_U64) if c < _TNUM_U64 else None)
+    if cc == "ugt":
+        return ((c + 1, _TNUM_U64) if c < _TNUM_U64 else None, (0, c))
+    if cc == "uge":
+        return ((c, _TNUM_U64), (0, c - 1) if c > 0 else None)
+    if cc == "eq":
+        return ((c, c), None)
+    if cc == "ne":
+        return (None, (c, c))
+    return (None, None)
+
+
+def tnum_prove_cmp(
+    da: TnumDom, db: TnumDom, cc: str, bits: int = 64
+) -> Optional[bool]:
+    """Return True/False if tnum+range prove `a <cc> b` for ALL values, else None."""
+    ta = _tnum_width(da[0], bits)
+    tb = _tnum_width(db[0], bits)
+    wmask = (1 << bits) - 1 if bits < 64 else _TNUM_U64
+    if cc in ("eq", "ne"):
+        fixed_conflict = ((ta.value ^ tb.value) & ~(ta.mask | tb.mask) & wmask) != 0
+        must_equal = (
+            (ta.mask & wmask) == 0
+            and (tb.mask & wmask) == 0
+            and (ta.value & wmask) == (tb.value & wmask)
+        )
+        if not fixed_conflict:
+            # Ranges can also prove inequality.
+            if bits == 64:
+                if da[2] < db[1] or db[2] < da[1]:
+                    fixed_conflict = True
+            else:
+                a_lo, a_hi = _tnum_signed_range_bits(ta, bits)
+                b_lo, b_hi = _tnum_signed_range_bits(tb, bits)
+                if a_hi < b_lo or b_hi < a_lo:
+                    fixed_conflict = True
+        if must_equal:
+            res = True
+        elif fixed_conflict:
+            res = False
+        else:
+            return None
+        return res if cc == "eq" else (not res)
+    if cc in ("slt", "sle", "sgt", "sge"):
+        a_lo, a_hi = _dom_signed_range_bits(da, bits)
+        b_lo, b_hi = _dom_signed_range_bits(db, bits)
+        if a_hi < b_lo:
+            return True if cc in ("slt", "sle") else False
+        if a_lo > b_hi:
+            return False if cc in ("slt", "sle") else True
+        if cc == "slt":
+            if a_hi < b_lo:
+                return True
+            if a_lo >= b_hi:
+                return False
+        elif cc == "sle":
+            if a_hi <= b_lo:
+                return True
+            if a_lo > b_hi:
+                return False
+        elif cc == "sgt":
+            if a_lo > b_hi:
+                return True
+            if a_hi <= b_lo:
+                return False
+        elif cc == "sge":
+            if a_lo >= b_hi:
+                return True
+            if a_hi < b_lo:
+                return False
+        return None
+    if cc in ("ult", "ule", "ugt", "uge"):
+        a_lo, a_hi = _dom_unsigned_range_bits(da, bits)
+        b_lo, b_hi = _dom_unsigned_range_bits(db, bits)
+        if a_lo > a_hi or b_lo > b_hi:
+            return None
+        if cc == "ult":
+            if a_hi < b_lo:
+                return True
+            if a_lo >= b_hi:
+                return False
+        elif cc == "ule":
+            if a_hi <= b_lo:
+                return True
+            if a_lo > b_hi:
+                return False
+        elif cc == "ugt":
+            if a_lo > b_hi:
+                return True
+            if a_hi <= b_lo:
+                return False
+        elif cc == "uge":
+            if a_lo >= b_hi:
+                return True
+            if a_hi < b_lo:
+                return False
+        return None
+    return None
+
+
+def _dom_apply_cmp(
+    dom: TnumDom, cc: str, c_pattern: int, bits: int = 64
+) -> Optional[TnumDom]:
+    wmask = (1 << bits) - 1 if bits < 64 else _TNUM_U64
+    c = c_pattern & wmask
+    if cc == "eq":
+        dc = _dom_const_pattern(c, bits)
+        return _dom_meet(dom, dc)
+    if cc == "ne":
+        # If domain already exactly this constant, ne is unreachable.
+        if bits == 64:
+            exact = dom[0].mask == 0 and (dom[0].value & _TNUM_U64) == c
+        else:
+            exact = (
+                dom[0].mask == 0
+                and dom[0].value == c
+                and not (dom[0].value & ~wmask & _TNUM_U64)
+            )
+        if exact:
+            return None
+        if bits == 64:
+            cs = _to_signed64(c)
+            if dom[1] == cs and dom[2] > cs and dom[1] < dom[2]:
+                return _dom_restrict_range(dom, cs + 1, dom[2])
+            if dom[2] == cs and dom[1] < cs:
+                return _dom_restrict_range(dom, dom[1], cs - 1)
+        return dom
+    if bits != 64:
+        # Width-32 ordering: constrain via width-aware bounds converted to
+        # signed-64 storage interval when unambiguous.
+        if cc in ("slt", "sle", "sgt", "sge"):
+            cs = _signed_width(c, bits)
+            true_iv, false_iv = _cmp_arm_signed_range(cc, cs)
+        else:
+            true_iv, false_iv = _cmp_arm_unsigned_range(cc, c)
+        # For bits<64 we only apply the arm when it stays within positive
+        # storage range [0, 2^bits - 1]; conservatively skip otherwise.
+        if dom[0].mask & ~wmask:
+            return dom
+        if cc in ("ult", "ule", "ugt", "uge"):
+            ulo_hi = true_iv
+            if ulo_hi is not None and 0 <= ulo_hi[0] <= ulo_hi[1] <= wmask:
+                d2 = _dom_restrict_range(dom, ulo_hi[0], ulo_hi[1])
+                return d2
+        return dom
+    # bits == 64
+    if cc in ("slt", "sle", "sgt", "sge"):
+        cs = _to_signed64(c)
+        true_iv, false_iv = _cmp_arm_signed_range(cc, cs)
+    else:
+        ut, uf = _cmp_arm_unsigned_range(cc, c)
+        true_iv = unsigned_range_to_signed_hull(*ut) if ut is not None else None
+        false_iv = unsigned_range_to_signed_hull(*uf) if uf is not None else None
+    # Need both arms? _dom_apply_cmp is called with already-oriented edge cc
+    # (true-arm condition). So only true arm is needed.
+    if cc in ("slt", "sle", "sgt", "sge"):
+        arm = _cmp_arm_signed_range(cc, _to_signed64(c))[0]
+    elif cc in ("ult", "ule", "ugt", "uge"):
+        ut = _cmp_arm_unsigned_range(cc, c)[0]
+        arm = unsigned_range_to_signed_hull(*ut) if ut is not None else None
+    else:
+        arm = None
+    if arm is None:
+        return dom
+    return _dom_restrict_range(dom, arm[0], arm[1])
+
+
+def _dom_apply_band(
+    dom: TnumDom, mask: int, value: int, bits: int = 64
+) -> Optional[TnumDom]:
+    """Refine `x` given `(x & mask) == value` on an edge."""
+    wmask = (1 << bits) - 1 if bits < 64 else _TNUM_U64
+    M = mask & wmask
+    K = value & wmask
+    if K & (~M & wmask):
+        return None  # impossible: x&M has zero bits outside M
+    t = _tnum_width(dom[0], bits)
+    # Check known fixed bits in M do not conflict.
+    fixed = ~t.mask & M & wmask
+    if ((t.value ^ K) & fixed) != 0:
+        return None
+    new_val = ((t.value & ~M) | (K & M)) & _TNUM_U64
+    new_mask = (t.mask & ~M & wmask) | (t.mask & ~wmask & _TNUM_U64)
+    nt = Tnum(new_val, new_mask)
+    d = _dom_normalize(nt, dom[1], dom[2])
+    return d
+
+
+def _value_type_bits(tok: str, facts: ValueFacts, memo: Dict[str, int]) -> int:
+    """Infer 32/64 width of a value token; returns 0 for unsupported widths."""
+    t = tok.strip()
+    if not t:
+        return 0
+    if not _VALUE_RE.fullmatch(t):
+        return 0
+    rv = facts.resolve(t)
+    cached = memo.get(rv)
+    if cached is not None:
+        return cached
+    bits = 64
+    ty = facts.param_types.get(rv)
+    if ty:
+        if ty == "i64":
+            bits = 64
+        elif ty == "i32":
+            bits = 32
+        elif ty in ("i8", "i16", "b1"):
+            bits = 0
+        else:
+            bits = 0
+    else:
+        prod = facts.producer.get(rv)
+        if prod is not None:
+            op = prod.opcode
+            if prod._op_base == "icmp":
+                bits = 8
+            elif op in ("sadd_overflow", "uadd_overflow", "ssub_overflow", "usub_overflow", "smul_overflow", "umul_overflow"):
+                bits = 64
+            elif "." in op:
+                suf = op.rsplit(".", 1)[1]
+                if suf == "i64":
+                    bits = 64
+                elif suf == "i32":
+                    bits = 32
+                elif suf in ("i8", "i16", "b1"):
+                    bits = 0
+                elif suf in ("f32", "f64") or suf.startswith("v"):
+                    bits = 0
+                else:
+                    bits = 64 if not suf else 0
+            elif prod._op_base == "select":
+                parts = _split_top_level(prod.operands)
+                bits = 64
+                if len(parts) >= 3:
+                    tarm = parts[1].strip()
+                    if _VALUE_RE.fullmatch(tarm):
+                        memo[rv] = 64  # cycle guard
+                        ub = _value_type_bits(tarm, facts, memo)
+                        if ub:
+                            bits = ub
+            elif prod._op_base == "ireduce":
+                bits = 32
+            elif prod._op_base in ("uextend", "sextend"):
+                bits = 64
+            elif prod._op_base in ("load", "uload32", "uload16", "uload8", "sload32", "sload16", "sload8"):
+                bits = 64
+            else:
+                # unsuffixed: infer from first value operand
+                memo[rv] = 64  # cycle guard default
+                bits = 64
+                for u in prod.uses_values():
+                    if _VALUE_RE.fullmatch(u):
+                        ub = _value_type_bits(u, facts, memo)
+                        if ub:
+                            bits = ub
+                        break
+    memo[rv] = bits
+    return bits
+
+
+def _inst_result_bits(
+    inst: ClifInst, facts: ValueFacts, memo: Dict[str, int]
+) -> int:
+    if inst._op_base == "icmp":
+        return 8
+    op = inst.opcode
+    if inst._op_base in (
+        "sadd_overflow",
+        "uadd_overflow",
+        "ssub_overflow",
+        "usub_overflow",
+        "smul_overflow",
+        "umul_overflow",
+    ):
+        return 64 if (op == inst._op_base or op.endswith(".i64")) else (
+            32 if op.endswith(".i32") else 0
+        )
+    if "." in op:
+        suf = op.rsplit(".", 1)[1]
+        if suf == "i64":
+            return 64
+        if suf == "i32":
+            return 32
+        if suf in ("i8", "i16", "b1"):
+            return 0
+        if suf in ("f32", "f64") or suf.startswith("v"):
+            return 0
+        return 64 if not suf else 0
+    if inst._op_base == "select":
+        # Result type comes from the value arms, NOT the i8/i1 condition.
+        parts = _split_top_level(inst.operands)
+        for tok in (parts[1:2] if len(parts) >= 3 else []):
+            t = tok.strip()
+            if _VALUE_RE.fullmatch(t):
+                b = _value_type_bits(t, facts, memo)
+                return b if b else 0
+        return 64
+    if inst._op_base == "ireduce":
+        return 32
+    if inst._op_base in ("uextend", "sextend"):
+        return 64
+    for u in inst.uses_values():
+        if _VALUE_RE.fullmatch(u):
+            b = _value_type_bits(u, facts, memo)
+            return b if b else 0
+    return 64
+
+
+def _tnum_transfer_inst(
+    inst: ClifInst,
+    lookup: Any,
+    facts: ValueFacts,
+    bits_memo: Dict[str, int],
+    const_of: Any,
+) -> List[Tuple[str, TnumDom]]:
+    """Transfer a single pure value instruction; returns (result, domain) list."""
+    res = inst.results
+    if not res:
+        return []
+    bits = _inst_result_bits(inst, facts, bits_memo)
+    if bits == 0:
+        return [(r, _dom_top()) for r in res]
+    opb = inst._op_base
+    top = _dom_top()
+    if opb == "iconst":
+        imm = _parse_int_imm(inst.operands)
+        if imm is None:
+            return [(r, top) for r in res]
+        return [(res[0], _dom_const_pattern(imm, bits))] + [
+            (r, top) for r in res[1:]
+        ]
+    if opb == "alias" or inst.is_alias:
+        return [(r, top) for r in res]
+    if opb == "icmp":
+        parsed = _parse_icmp(inst)
+        if parsed is None:
+            return [(r, _dom_top_bool()) for r in res[:1]] + [
+                (r, top) for r in res[1:]
+            ]
+        cc, a, b = parsed
+        cbits = _value_type_bits(a, facts, bits_memo) or _value_type_bits(
+            b, facts, bits_memo
+        )
+        if cbits in (32, 64):
+            da = lookup(a)
+            db = lookup(b)
+            val = tnum_prove_cmp(da, db, cc, cbits)
+            if val is True:
+                d: TnumDom = (Tnum.const(1), 1, 1)
+            elif val is False:
+                d = (Tnum.const(0), 0, 0)
+            else:
+                d = _dom_top_bool()
+        else:
+            d = _dom_top_bool()
+        return [(res[0], d)] + [(r, top) for r in res[1:]]
+    if opb in ("band", "bor", "bxor", "iadd", "isub", "imul", "ishl", "ushr", "sshr"):
+        parts = _split_top_level(inst.operands)
+        if len(parts) != 2:
+            return [(r, top) for r in res]
+        a_tok, b_tok = parts[0].strip(), parts[1].strip()
+        da = lookup(a_tok)
+        db = lookup(b_tok)
+        ta = _tnum_width(da[0], bits if bits < 64 else _value_type_bits(a_tok, facts, bits_memo) or bits)
+        tb = _tnum_width(db[0], bits if bits < 64 else _value_type_bits(b_tok, facts, bits_memo) or bits)
+        if bits < 64:
+            ta = _tnum_width(da[0], bits)
+            tb = _tnum_width(db[0], bits)
+        op_width = bits
+        if opb == "band":
+            t = tnum_and(ta, tb)
+        elif opb == "bor":
+            t = tnum_or(ta, tb)
+        elif opb == "bxor":
+            t = tnum_xor(ta, tb)
+        elif opb == "iadd":
+            t = tnum_add(ta, tb)
+        elif opb == "isub":
+            t = tnum_sub(ta, tb)
+        elif opb == "imul":
+            ca = const_of(a_tok)
+            cb = const_of(b_tok)
+            if ca == 0 or cb == 0:
+                t = tnum_const(0)
+            elif ca is not None and (ca & _TNUM_U64) != 0 and (
+                (ca & _TNUM_U64) & ((ca & _TNUM_U64) - 1)
+            ) == 0:
+                k = (ca & _TNUM_U64).bit_length() - 1
+                t = tnum_lshift(tb, k) if k < 64 else Tnum(0, _TNUM_U64)
+            elif cb is not None and (cb & _TNUM_U64) != 0 and (
+                (cb & _TNUM_U64) & ((cb & _TNUM_U64) - 1)
+            ) == 0:
+                k = (cb & _TNUM_U64).bit_length() - 1
+                t = tnum_lshift(ta, k) if k < 64 else Tnum(0, _TNUM_U64)
+            else:
+                t = Tnum(0, _TNUM_U64)
+        elif opb in ("ishl", "ushr", "sshr"):
+            kb = const_of(b_tok)
+            k = kb & 63 if kb is not None else -1
+            if kb is None or kb < 0 or kb >= bits:
+                # Unknown/out-of-range shift amount: keep sound top.
+                if bits < 64:
+                    t = Tnum(0, (1 << bits) - 1)
+                else:
+                    t = Tnum(0, _TNUM_U64)
+            elif opb == "ishl":
+                t = tnum_lshift(ta, k)
+            elif opb == "ushr":
+                t = tnum_rshift(ta, k)
+            else:
+                if bits == 32:
+                    t = tnum_reduce_32(
+                        tnum_arshift(tnum_sextend_32(_tnum_width(ta, 32)), k)
+                    )
+                else:
+                    t = tnum_arshift(ta, k)
+        else:
+            t = Tnum(0, _TNUM_U64)
+        if bits < 64:
+            t = _tnum_width(t, bits)
+        # Combine with sound interval arithmetic where width==64 and safe.
+        base_ranges: List[Tuple[int, int]] = []
+        if bits == 64 and opb in ("iadd", "isub"):
+            if opb == "iadd":
+                r = _iv_add((da[1], da[2]), (db[1], db[2]))
+            else:
+                r = _iv_sub((da[1], da[2]), (db[1], db[2]))
+            base_ranges.append(r)
+        if opb == "band":
+            # mask constant gives nonnegative bound too
+            pass
+        d = _dom_from_tnum(t)
+        for r in base_ranges:
+            lo = max(d[1], r[0])
+            hi = min(d[2], r[1])
+            if lo <= hi:
+                dn = _dom_normalize(d[0], lo, hi)
+                if dn is not None:
+                    d = dn
+        return [(res[0], d)] + [(r, top) for r in res[1:]]
+    if opb == "ireduce":
+        parts = _split_top_level(inst.operands)
+        if len(parts) != 1:
+            return [(r, top) for r in res]
+        da = lookup(parts[0].strip())
+        if bits == 32:
+            t = tnum_reduce_32(da[0])
+            return [(res[0], _dom_from_tnum(t))] + [(r, top) for r in res[1:]]
+        if bits == 64:
+            # ireduce to i64 from wider unsupported -> top
+            return [(r, top) for r in res]
+        return [(r, top) for r in res]
+    if opb == "uextend":
+        parts = _split_top_level(inst.operands)
+        if len(parts) != 1:
+            return [(r, top) for r in res]
+        da = lookup(parts[0].strip())
+        if bits == 64:
+            t = tnum_uextend_32(da[0])
+            return [(res[0], _dom_from_tnum(t))] + [(r, top) for r in res[1:]]
+        if bits == 32:
+            t = _tnum_width(da[0], 32)
+            return [(res[0], _dom_from_tnum(t))] + [(r, top) for r in res[1:]]
+        return [(r, top) for r in res]
+    if opb == "sextend":
+        parts = _split_top_level(inst.operands)
+        if len(parts) != 1:
+            return [(r, top) for r in res]
+        da = lookup(parts[0].strip())
+        if bits == 64:
+            t = tnum_sextend_32(da[0])
+            return [(res[0], _dom_from_tnum(t))] + [(r, top) for r in res[1:]]
+        return [(r, top) for r in res]
+    if opb == "select":
+        parts = _split_top_level(inst.operands)
+        if len(parts) != 3:
+            return [(r, top) for r in res]
+        dc = lookup(parts[0].strip())
+        dt = lookup(parts[1].strip())
+        df = lookup(parts[2].strip())
+        if dc[0].mask == 0 and dc[0].value in (0, 1):
+            d = dt if dc[0].value == 1 else df
+        else:
+            d = _dom_join(dt, df)
+        if bits < 64:
+            d2 = _dom_from_tnum(_tnum_width(d[0], bits))
+            d = d2
+        return [(res[0], d)] + [(r, top) for r in res[1:]]
+    if opb == "alias":
+        return [(r, top) for r in res]
+    return [(r, top) for r in res]
+
+
+def _dom_top_bool() -> TnumDom:
+    # i8 boolean 0/1: low bit unknown, higher bits known zero.
+    return (Tnum(0, 1), 0, 1)
+
+
+class _TnumProver:
+    """Sparse tnum + coupled interval prover with branch-edge refinement."""
+
+    def __init__(
+        self,
+        fn: ClifFunction,
+        facts: ValueFacts,
+        cfg: Dict[str, Any],
+        seeds: Sequence[str],
+    ):
+        self.fn = fn
+        self.facts = facts
+        self.cfg = cfg
+        resolve = facts.resolve
+        producer = facts.producer
+        bmap = fn.block_map
+        idx = cfg["idx"]
+        reachable = cfg["reachable"]
+        tin = cfg["tin"]
+        tout = cfg["tout"]
+        preds_edges_idx = cfg["preds_edges_idx"]
+        param_info = facts.param_info
+        self._resolve = resolve
+        self._producer = producer
+        self._idx = idx
+        self._reachable = reachable
+        self._param_info = param_info
+        self._bits_memo: Dict[str, int] = {}
+        self._const_cache: Dict[str, Optional[int]] = {}
+
+        def dom_i(a: int, b: int) -> bool:
+            return (
+                a >= 0
+                and b >= 0
+                and tin[a] != -1
+                and tin[b] != -1
+                and tin[a] <= tin[b]
+                and tout[b] <= tout[a]
+            )
+
+        self._dom_i = dom_i
+
+        def const_pattern(tok: str, bits: int = 64) -> Optional[int]:
+            t = tok.strip()
+            c = facts.get_const(t)
+            if c is None:
+                rv = resolve(t)
+                c = facts.get_const(rv)
+                if c is None:
+                    p = producer.get(rv)
+                    if p is not None and p._op_base == "iconst":
+                        c = _parse_int_imm(p.operands)
+            if c is None:
+                c = _parse_int_imm(t)
+            if c is None:
+                return None
+            m = (1 << bits) - 1 if bits < 64 else _TNUM_U64
+            return c & m
+
+        self._const_pattern = const_pattern
+        self._tnum_of = self._tnum_of_impl
+
+        # Backward seed collection.
+        seen_vals: Set[str] = set()
+        relevant_params: Set[str] = set()
+        stack = [resolve(s.strip()) for s in seeds if s and s.strip()]
+        while stack:
+            rv = stack.pop()
+            if not rv or rv in seen_vals:
+                continue
+            seen_vals.add(rv)
+            pinfo = param_info.get(rv)
+            if pinfo is not None:
+                relevant_params.add(rv)
+                pblock, pidx = pinfo
+                pbi = idx.get(pblock)
+                if pbi is not None:
+                    for pe in preds_edges_idx[pbi]:
+                        if not reachable[pe.src_idx]:
+                            continue
+                        if pidx < len(pe.args):
+                            arg = pe.args[pidx].strip()
+                            rarg = resolve(arg)
+                            if rarg and rarg != rv and rarg not in seen_vals:
+                                stack.append(rarg)
+                continue
+            inst = producer.get(rv)
+            if inst is not None:
+                for u in inst.uses_values():
+                    ru = resolve(u)
+                    if ru and ru not in seen_vals:
+                        stack.append(ru)
+        self._seen_vals = seen_vals
+        self._relevant_params = relevant_params
+
+        # Branch-edge conditions + unique-entry constraints.
+        edge_conds: Dict[int, Tuple[Any, ...]] = {}
+        ref_constraints: Dict[str, List[Tuple[int, Tuple[Any, ...]]]] = {}
+        get_edges = _term_edges
+        for blk_label, term in facts.brif_insts:
+            blk = bmap.get(blk_label)
+            if blk is None or blk.terminator is not term:
+                continue
+            bi = idx.get(blk_label)
+            if bi is None or not reachable[bi]:
+                continue
+            edges = get_edges(blk, term)
+            if len(edges) < 2:
+                continue
+            cond = edges[0].cond or ""
+            cond_leaf = resolve(cond)
+            cond_inst = producer.get(cond_leaf)
+            if cond_inst is None:
+                cond_inst = producer.get(cond)
+            if cond_inst is None or cond_inst._op_base != "icmp":
+                continue
+            parsed = _parse_icmp(cond_inst)
+            if parsed is None:
+                continue
+            cc, a, b = parsed
+            if cc not in _NEGATE_CC:
+                continue
+            cbits = _value_type_bits(a, facts, self._bits_memo)
+            bbits = _value_type_bits(b, facts, self._bits_memo)
+            cbits = bbits if bbits in (32, 64) else cbits
+            if cbits not in (32, 64):
+                continue
+            ca = const_pattern(a, cbits)
+            cb = const_pattern(b, cbits)
+            var_tok: Optional[str] = None
+            cpat: Optional[int] = None
+            if cb is not None and ca is None:
+                var_tok, cpat = a, cb
+            elif ca is not None and cb is None:
+                var_tok, cpat = b, ca
+                cc = _SWAP_CC.get(cc, cc)
+            if var_tok is None or cpat is None:
+                continue
+            var_leaf = resolve(var_tok)
+            # Detect `(band base, mask) <cc> const` tag-mask refinement.
+            band_spec: Optional[Tuple[str, int, int]] = None
+            vprod = producer.get(var_leaf)
+            if vprod is not None and vprod._op_base == "band":
+                parts = _split_top_level(vprod.operands)
+                if len(parts) == 2:
+                    ma = const_pattern(parts[0].strip(), cbits)
+                    mb = const_pattern(parts[1].strip(), cbits)
+                    if mb is not None and ma is None:
+                        base_leaf = resolve(parts[0].strip())
+                        if base_leaf in seen_vals:
+                            band_spec = (base_leaf, mb, cpat)
+                    elif ma is not None and mb is None:
+                        base_leaf = resolve(parts[1].strip())
+                        if base_leaf in seen_vals:
+                            band_spec = (base_leaf, ma, cpat)
+            if band_spec is not None and cc in ("eq", "ne"):
+                base_leaf, bm, bk = band_spec
+                # edge condition descriptor: ("band", base, mask, value, eq_on_true?)
+                eq_on_true = cc == "eq"
+                edge_conds[bi] = ("band", base_leaf, bm, bk, cbits, eq_on_true)
+                for edge_idx, (target_label, is_true) in enumerate(
+                    ((edges[0].dst, True), (edges[1].dst, False))
+                ):
+                    if edges[0].dst == edges[1].dst:
+                        continue
+                    if is_true != eq_on_true:
+                        continue
+                    target_idx = idx.get(target_label)
+                    if (
+                        target_idx is None
+                        or not reachable[target_idx]
+                        or target_idx == bi
+                    ):
+                        continue
+                    unique_entry = True
+                    for pe in preds_edges_idx[target_idx]:
+                        q = pe.src_idx
+                        if q != bi and not dom_i(target_idx, q):
+                            unique_entry = False
+                            break
+                    if unique_entry:
+                        ref_constraints.setdefault(base_leaf, []).append(
+                            (target_idx, ("band", bm, bk, cbits))
+                        )
+                continue
+            if var_leaf not in seen_vals:
+                continue
+            edge_conds[bi] = ("cmp", var_leaf, cc, cpat, cbits)
+            for target_label, is_true in ((edges[0].dst, True), (edges[1].dst, False)):
+                if edges[0].dst == edges[1].dst:
+                    continue
+                edge_cc = cc if is_true else _NEGATE_CC[cc]
+                # eq/ne inequalities are the useful ones; skip no-op ne
+                # constraints when false arm of eq (keep range endpoint refine).
+                target_idx = idx.get(target_label)
+                if target_idx is None or not reachable[target_idx] or target_idx == bi:
+                    continue
+                unique_entry = True
+                for pe in preds_edges_idx[target_idx]:
+                    q = pe.src_idx
+                    if q != bi and not dom_i(target_idx, q):
+                        unique_entry = False
+                        break
+                if unique_entry:
+                    ref_constraints.setdefault(var_leaf, []).append(
+                        (target_idx, ("cmp", edge_cc, cpat, cbits))
+                    )
+        self._edge_conds = edge_conds
+        self._ref_constraints = ref_constraints
+
+        # Param fixed point via reverse dependencies.
+        self._param_dom: Dict[str, TnumDom] = {
+            pv: _dom_top() for pv in relevant_params
+        }
+
+        def apply_constraints(leaf: str, block_idx: int, dom: TnumDom) -> TnumDom:
+            cons = ref_constraints.get(leaf)
+            if not cons:
+                return dom
+            cur = dom
+            for target_idx, con in cons:
+                if target_idx == block_idx or dom_i(target_idx, block_idx):
+                    kind = con[0]
+                    if kind == "cmp":
+                        nxt = _dom_apply_cmp(cur, con[1], con[2], con[3])
+                    else:
+                        nxt = _dom_apply_band(cur, con[1], con[2], con[3])
+                    if nxt is None:
+                        # Contradiction => this path is unreachable; keep a
+                        # sound over-approximation rather than bottom.
+                        return _dom_top()
+                    cur = nxt
+            return cur
+
+        self._apply_constraints = apply_constraints
+        self._local_caches: Dict[int, Dict[str, TnumDom]] = {}
+
+        # Evaluate params to fixed point.
+        if relevant_params:
+            entry_idx = idx.get(cfg["entry"], 0)
+            rev_deps: Dict[str, List[str]] = {}
+            rev_seen: Dict[str, Set[str]] = {}
+
+            def eval_param(pv: str, deps: Optional[Set[str]] = None) -> TnumDom:
+                pblock, pidx = param_info[pv]
+                pbi = idx.get(pblock)
+                if pbi is None or not reachable[pbi] or pbi == entry_idx:
+                    return _dom_top()
+                hull: Optional[TnumDom] = None
+                for edge in preds_edges_idx[pbi]:
+                    pi = edge.src_idx
+                    if not reachable[pi]:
+                        continue
+                    if pidx < len(edge.args):
+                        arg = edge.args[pidx].strip()
+                        arg_leaf = resolve(arg)
+                        if arg_leaf == pv:
+                            continue
+                        local_p: Dict[str, TnumDom] = {}
+                        d = self._tnum_of(arg, pi, local_p, deps, 0)
+                        ec = edge_conds.get(pi)
+                        if ec is not None and edge.kind in ("true", "false"):
+                            kind = ec[0]
+                            if kind == "cmp" and arg_leaf == ec[1]:
+                                cc = ec[2] if edge.kind == "true" else _NEGATE_CC[ec[2]]
+                                d2 = _dom_apply_cmp(d, cc, ec[3], ec[4])
+                                if d2 is None:
+                                    continue
+                                d = d2
+                            elif kind == "band" and arg_leaf == ec[1]:
+                                is_eq = edge.kind == "true" if ec[5] else edge.kind == "false"
+                                if is_eq:
+                                    d2 = _dom_apply_band(d, ec[2], ec[3], ec[4])
+                                    if d2 is None:
+                                        continue
+                                    d = d2
+                    else:
+                        d = _dom_top()
+                    hull = d if hull is None else _dom_join(hull, d)
+                if hull is None:
+                    return _dom_top()
+                return hull
+
+            work: List[str] = list(relevant_params)
+            in_work: Set[str] = set(work)
+            wi = 0
+            updates = 0
+            max_updates = max(2000, 8 * len(relevant_params))
+            converged = False
+            while wi < len(work):
+                if updates >= max_updates:
+                    break
+                pv = work[wi]
+                wi += 1
+                in_work.discard(pv)
+                deps_p: Set[str] = set()
+                new = eval_param(pv, deps_p)
+                for d in deps_p:
+                    if d != pv:
+                        rs = rev_seen.setdefault(d, set())
+                        if pv not in rs:
+                            rs.add(pv)
+                            rev_deps.setdefault(d, []).append(pv)
+                if new != self._param_dom[pv]:
+                    self._param_dom[pv] = new
+                    updates += 1
+                    for dep in rev_deps.get(pv, ()):
+                        if dep not in in_work:
+                            in_work.add(dep)
+                            work.append(dep)
+                if wi > 64 and wi * 2 > len(work):
+                    del work[:wi]
+                    wi = 0
+                if wi >= len(work):
+                    # one more sweep to confirm stability
+                    converged = True
+            if not converged:
+                # Sound fallback if iteration budget exhausted.
+                self._param_dom = {pv: _dom_top() for pv in relevant_params}
+        # End param fixed point.
+
+    def _get_const(self, tok: str) -> Optional[int]:
+        cached = self._const_cache.get(tok)
+        if cached is not None or tok in self._const_cache:
+            return cached
+        c = self.facts.get_const(tok)
+        if c is None:
+            rv = self._resolve(tok.strip())
+            p = self._producer.get(rv)
+            if p is not None and p._op_base == "iconst":
+                c = _parse_int_imm(p.operands)
+        self._const_cache[tok] = c
+        return c
+
+    def _tnum_of_impl(
+        self,
+        v: str,
+        block_idx: int,
+        local: Dict[str, TnumDom],
+        deps: Optional[Set[str]] = None,
+        depth: int = 0,
+    ) -> TnumDom:
+        tok = v.strip()
+        rv = self._resolve(tok)
+        cached = local.get(rv)
+        if cached is not None:
+            return cached
+        if depth > 24:
+            return _dom_top()
+        pinfo = self._param_info.get(rv)
+        if pinfo is not None:
+            if rv not in self._relevant_params:
+                d = _dom_top()
+            else:
+                if deps is not None:
+                    deps.add(rv)
+                pblock, _pidx = pinfo
+                pbi = self._idx.get(pblock)
+                if pbi is not None and (pbi == block_idx or self._dom_i(pbi, block_idx)):
+                    d = self._param_dom[rv]
+                else:
+                    d = _dom_top()
+            d = self._apply_constraints(rv, block_idx, d)
+            local[rv] = d
+            return d
+        inst = self._producer.get(rv)
+        if inst is None:
+            imm = _parse_int_imm(tok)
+            if imm is not None:
+                d = _dom_const_pattern(imm, 64)
+            else:
+                d = _dom_top()
+            d = self._apply_constraints(rv, block_idx, d)
+            local[rv] = d
+            return d
+        opb = inst._op_base
+        if opb == "alias":
+            d = _dom_top()
+        else:
+            def lookup(t: str, _bi: int = block_idx, _lc: Dict[str, TnumDom] = local,
+                       _dp: Optional[Set[str]] = deps, _d: int = depth) -> TnumDom:
+                return self._tnum_of(t, _bi, _lc, _dp, _d + 1)
+
+            # Immediate literal lookup edge case.
+            def safe_lookup(t: str) -> TnumDom:
+                tt = t.strip()
+                if _VALUE_RE.fullmatch(tt):
+                    return lookup(tt)
+                imm = _parse_int_imm(tt)
+                if imm is not None:
+                    return _dom_const_pattern(imm, 64)
+                return _dom_top()
+
+            outs = _tnum_transfer_inst(
+                inst,
+                safe_lookup,
+                self.facts,
+                self._bits_memo,
+                lambda t: self._get_const(t),
+            )
+            d = _dom_top()
+            for rname, rdom in outs:
+                if rname == rv:
+                    d = rdom
+                    break
+        d = self._apply_constraints(rv, block_idx, d)
+        local[rv] = d
+        return d
+
+    def domain_of(self, v: str, block_idx: int) -> TnumDom:
+        local = self._local_caches.setdefault(block_idx, {})
+        return self._tnum_of(v, block_idx, local, None, 0)
+
+    def range_of(self, v: str, block_idx: int) -> Tuple[int, int]:
+        d = self.domain_of(v, block_idx)
+        return (d[1], d[2])
+
+    def refine_for_edge(
+        self, dom: TnumDom, pred_idx: int, arg_token: str, edge_kind: str
+    ) -> Optional[TnumDom]:
+        ec = self._edge_conds.get(pred_idx)
+        if ec is None or edge_kind not in ("true", "false"):
+            return dom
+        arg_leaf = self._resolve(arg_token.strip())
+        if ec[0] == "cmp" and arg_leaf == ec[1]:
+            cc = ec[2] if edge_kind == "true" else _NEGATE_CC[ec[2]]
+            d = _dom_apply_cmp(dom, cc, ec[3], ec[4])
+            return d
+        if ec[0] == "band" and arg_leaf == ec[1]:
+            is_eq = edge_kind == "true" if ec[5] else edge_kind == "false"
+            if is_eq:
+                return _dom_apply_band(dom, ec[2], ec[3], ec[4])
+        return dom
+
+
+# ---------------------------------------------------------------------------
+# Pass O: tnum fold + redundant mask elimination driver
+# ---------------------------------------------------------------------------
+
+def _tnum_value_interesting(
+    tok: str,
+    facts: ValueFacts,
+    memo: Dict[str, bool],
+    visiting: Optional[Set[str]] = None,
+    depth: int = 0,
+) -> bool:
+    """Cheap heuristic prefilter: could this value have non-trivial tnum bits?
+
+    Soundness does not depend on this (it only decides whether to query the
+    exact tnum prover); it avoids paying recursive tnum analysis on branches
+    like `iadd(load, -1)` that can never yield a known-bit proof.
+    """
+    if depth > 20:
+        return False
+    t = tok.strip()
+    if not t:
+        return False
+    if not _VALUE_RE.fullmatch(t):
+        return _parse_int_imm(t) is not None
+    rv = facts.resolve(t)
+    if rv in memo:
+        return memo[rv]
+    prod = facts.producer.get(rv)
+    if prod is None:
+        # Block params may be refined by incoming joins / branch constraints.
+        res = rv in facts.param_types
+        memo[rv] = res
+        return res
+    if facts.get_const(rv) is not None:
+        memo[rv] = True
+        return True
+    if visiting is None:
+        visiting = set()
+    if rv in visiting:
+        return False
+    visiting.add(rv)
+    try:
+        opb = prod._op_base
+        res = False
+        if opb in ("iconst", "bconst"):
+            res = True
+        elif opb in ("band", "bor", "bxor"):
+            parts = _split_top_level(prod.operands)
+            if len(parts) == 2:
+                res = _tnum_value_interesting(parts[0], facts, memo, visiting, depth + 1) or _tnum_value_interesting(parts[1], facts, memo, visiting, depth + 1)
+        elif opb in ("iadd", "isub"):
+            parts = _split_top_level(prod.operands)
+            if len(parts) == 2:
+                res = _tnum_value_interesting(parts[0], facts, memo, visiting, depth + 1) and _tnum_value_interesting(parts[1], facts, memo, visiting, depth + 1)
+        elif opb == "imul":
+            parts = _split_top_level(prod.operands)
+            if len(parts) == 2:
+                c0 = facts.get_const(parts[0])
+                if c0 is None:
+                    p0 = facts.producer.get(facts.resolve(parts[0]))
+                    if p0 is not None and p0._op_base == "iconst":
+                        c0 = _parse_int_imm(p0.operands)
+                c1 = facts.get_const(parts[1])
+                if c1 is None:
+                    p1 = facts.producer.get(facts.resolve(parts[1]))
+                    if p1 is not None and p1._op_base == "iconst":
+                        c1 = _parse_int_imm(p1.operands)
+                special = False
+                for cv in (c0, c1):
+                    if cv is not None:
+                        u = cv & _TNUM_U64
+                        if u == 0 or ((u & (u - 1)) == 0 and u != 0):
+                            special = True
+                res = special or (
+                    _tnum_value_interesting(parts[0], facts, memo, visiting, depth + 1)
+                    and _tnum_value_interesting(parts[1], facts, memo, visiting, depth + 1)
+                )
+        elif opb in ("ishl", "ushr", "sshr"):
+            parts = _split_top_level(prod.operands)
+            if len(parts) == 2:
+                kb = facts.get_const(parts[1])
+                if kb is None:
+                    pk = facts.producer.get(facts.resolve(parts[1]))
+                    if pk is not None and pk._op_base == "iconst":
+                        kb = _parse_int_imm(pk.operands)
+                if kb is None:
+                    res = False
+                elif kb == 0:
+                    res = _tnum_value_interesting(parts[0], facts, memo, visiting, depth + 1)
+                elif opb in ("ishl", "ushr"):
+                    res = True
+                else:
+                    res = _tnum_value_interesting(parts[0], facts, memo, visiting, depth + 1)
+        elif opb == "ireduce":
+            parts = _split_top_level(prod.operands)
+            if len(parts) == 1:
+                res = _tnum_value_interesting(parts[0], facts, memo, visiting, depth + 1)
+        elif opb == "uextend":
+            res = True
+        elif opb == "sextend":
+            parts = _split_top_level(prod.operands)
+            if len(parts) == 1:
+                res = _tnum_value_interesting(parts[0], facts, memo, visiting, depth + 1)
+        elif opb == "select":
+            parts = _split_top_level(prod.operands)
+            if len(parts) == 3:
+                dc = _tnum_value_interesting(parts[0], facts, memo, visiting, depth + 1)
+                dt = _tnum_value_interesting(parts[1], facts, memo, visiting, depth + 1)
+                df = _tnum_value_interesting(parts[2], facts, memo, visiting, depth + 1)
+                res = dc and (dt or df)
+        elif opb == "icmp":
+            parsed = _parse_icmp(prod)
+            if parsed is not None:
+                res = _tnum_value_interesting(parsed[1], facts, memo, visiting, depth + 1) and _tnum_value_interesting(parsed[2], facts, memo, visiting, depth + 1)
+        memo[rv] = res
+        return res
+    finally:
+        visiting.discard(rv)
+
+
+def _rewrite_tnum_domain(
+    fn: ClifFunction,
+    facts: ValueFacts,
+    cfg: Dict[str, Any],
+    applied: List[Dict[str, Any]],
+) -> bool:
+    bmap = fn.block_map
+    idx = cfg["idx"]
+    reachable = cfg["reachable"]
+    resolve = facts.resolve
+    producer = facts.producer
+    interest_memo: Dict[str, bool] = {}
+    type_memo: Dict[str, int] = {}
+
+    def interesting(tok: str) -> bool:
+        return _tnum_value_interesting(tok, facts, interest_memo)
+
+    # Collect seeds: admissibly-interesting branch conditions + mask ops.
+    branch_folds: List[Tuple[str, str, Optional[ClifInst], Optional[Tuple[str, str, str]], int]] = []
+    mask_candidates: List[Tuple[str, ClifInst, str, str]] = []
+    seeds: List[str] = []
+    for blk in fn.blocks:
+        bi = idx.get(blk.label)
+        if bi is None or not reachable[bi]:
+            continue
+        term = blk.terminator
+        if term is not None and term._op_base == "brif":
+            edges = _term_edges(blk, term)
+            if len(edges) >= 2:
+                cond = edges[0].cond or ""
+                cond_leaf = resolve(cond)
+                cond_inst = producer.get(cond_leaf)
+                if cond_inst is not None and cond_inst._op_base == "icmp":
+                    parsed = _parse_icmp(cond_inst)
+                    if parsed is not None:
+                        cc, a, b = parsed
+                        cbits = _value_type_bits(a, facts, type_memo)
+                        bbits = _value_type_bits(b, facts, type_memo)
+                        cbits = bbits if bbits in (32, 64) else cbits
+                        if (
+                            cbits in (32, 64)
+                            and interesting(a)
+                            and interesting(b)
+                        ):
+                            seeds.append(cond)
+                            branch_folds.append(
+                                (blk.label, cond, cond_inst, parsed, cbits)
+                            )
+                elif interesting(cond):
+                    seeds.append(cond)
+                    branch_folds.append((blk.label, cond, None, None, 0))
+        for inst in blk.code_insts:
+            opb = inst._op_base
+            if opb in ("band", "bor", "bxor") and len(inst.results) == 1:
+                parts = _split_top_level(inst.operands)
+                if len(parts) == 2:
+                    a, b = parts[0].strip(), parts[1].strip()
+                    # Identify constant operand
+                    ca = facts.get_const(a)
+                    if ca is None:
+                        pa = producer.get(resolve(a))
+                        if pa is not None and pa._op_base == "iconst":
+                            ca = _parse_int_imm(pa.operands)
+                    cb = facts.get_const(b)
+                    if cb is None:
+                        pb = producer.get(resolve(b))
+                        if pb is not None and pb._op_base == "iconst":
+                            cb = _parse_int_imm(pb.operands)
+                    if cb is not None and ca is None:
+                        x_tok = a
+                    elif ca is not None and cb is None:
+                        x_tok = b
+                    else:
+                        continue
+                    if not interesting(x_tok):
+                        continue
+                    mask_candidates.append((blk.label, inst, x_tok, parts[1].strip() if x_tok == a else parts[0].strip()))
+                    seeds.append(x_tok)
+    if not seeds:
+        return False
+
+    prov = _TnumProver(fn, facts, cfg, seeds)
+
+    # 1) Fold statically decided brif branches (including icmp comparisons).
+    folded_blocks = 0
+    for blk_label, cond, cond_inst, parsed, cbits in branch_folds:
+        blk = bmap.get(blk_label)
+        if blk is None:
+            continue
+        bi = idx.get(blk_label)
+        if bi is None or not reachable[bi]:
+            continue
+        term = blk.terminator
+        if term is None or term._op_base != "brif":
+            continue
+        edges = _term_edges(blk, term)
+        if len(edges) < 2:
+            continue
+        truth: Optional[bool] = None
+        if parsed is not None:
+            cc, a, b = parsed
+            da = (
+                prov.domain_of(a, bi)
+                if _VALUE_RE.fullmatch(a.strip())
+                else (
+                    _dom_const_pattern(_parse_int_imm(a) or 0, cbits)
+                    if _parse_int_imm(a) is not None
+                    else _dom_top()
+                )
+            )
+            db = (
+                prov.domain_of(b, bi)
+                if _VALUE_RE.fullmatch(b.strip())
+                else (
+                    _dom_const_pattern(_parse_int_imm(b) or 0, cbits)
+                    if _parse_int_imm(b) is not None
+                    else _dom_top()
+                )
+            )
+            truth = tnum_prove_cmp(da, db, cc, cbits)
+        else:
+            cdom = prov.domain_of(cond, bi)
+            if cdom[0].mask == 0:
+                val = cdom[0].value
+                if val in (0, 1):
+                    truth = bool(val)
+                elif cdom[1] == cdom[2]:
+                    truth = val != 0
+        if truth is None:
+            continue
+        chosen = edges[0] if truth else edges[1]
+        # Preserve comment if any.
+        raw = "jump " + chosen.target_spec
+        if term.comment:
+            raw += term.comment
+        new_term = ClifInst.parse(raw)
+        for j in range(len(blk.insts) - 1, -1, -1):
+            if blk.insts[j] is term:
+                blk.insts[j] = new_term
+                blk.invalidate()
+                break
+        folded_blocks += 1
+        applied.append(
+            {
+                "kind": "tnum_fold",
+                "rule": "tnum_known_bits_branch_fold",
+                "block": blk_label,
+                "branch_from": cond,
+                "fold_to": chosen.dst,
+                "branches_removed": 1,
+                "tnum_folds": 1,
+                "description": (
+                    f"tnum proved brif {cond} in {blk_label} is statically "
+                    f"{int(truth)}; folded to jump {chosen.dst}"
+                ),
+            }
+        )
+
+    # 2) Fold icmp instructions whose operands are statically ordered/equal
+    #    (path-insensitive at their defining block; safe to replace globally).
+    icmp_folded = 0
+    for blk in fn.blocks:
+        bi = idx.get(blk.label)
+        if bi is None or not reachable[bi]:
+            continue
+        new_insts: List[ClifInst] = []
+        blk_changed = False
+        for inst in blk.insts:
+            if (
+                not inst.is_alias
+                and inst._op_base == "icmp"
+                and len(inst.results) == 1
+            ):
+                parsed = _parse_icmp(inst)
+                if parsed is not None:
+                    cc, a, b = parsed
+                    cbits = _value_type_bits(a, facts, prov._bits_memo)
+                    bbits = _value_type_bits(b, facts, prov._bits_memo)
+                    cbits = bbits if bbits in (32, 64) else cbits
+                    if cbits in (32, 64) and interesting(a) and interesting(b):
+                        da = (
+                            prov.domain_of(a, bi)
+                            if _VALUE_RE.fullmatch(a.strip())
+                            else (
+                                _dom_const_pattern(_parse_int_imm(a) or 0, cbits)
+                                if _parse_int_imm(a) is not None
+                                else _dom_top()
+                            )
+                        )
+                        db = (
+                            prov.domain_of(b, bi)
+                            if _VALUE_RE.fullmatch(b.strip())
+                            else (
+                                _dom_const_pattern(_parse_int_imm(b) or 0, cbits)
+                                if _parse_int_imm(b) is not None
+                                else _dom_top()
+                            )
+                        )
+                        truth = tnum_prove_cmp(da, db, cc, cbits)
+                        if truth is not None:
+                            raw = f"{inst.results[0]} = iconst.i8 {1 if truth else 0}"
+                            if inst.comment:
+                                raw += inst.comment
+                            new_insts.append(ClifInst.parse(raw))
+                            blk_changed = True
+                            icmp_folded += 1
+                            applied.append(
+                                {
+                                    "kind": "tnum_fold",
+                                    "rule": "tnum_known_bits_icmp_fold",
+                                    "block": blk.label,
+                                    "result": inst.results[0],
+                                    "truth": bool(truth),
+                                    "branches_removed": 0,
+                                    "tnum_folds": 1,
+                                    "description": (
+                                        f"tnum proved icmp {inst.operands} always "
+                                        f"{int(truth)}; replaced with iconst.i8"
+                                    ),
+                                }
+                            )
+                            continue
+            new_insts.append(inst)
+        if blk_changed:
+            blk.insts = new_insts
+            blk.invalidate()
+
+    # 3) Redundant mask elimination / zero folds for band/bor/bxor.
+    mask_elims = 0
+    for blk_label, inst, x_tok, other_tok in mask_candidates:
+        blk = bmap.get(blk_label)
+        if blk is None:
+            continue
+        bi = idx.get(blk_label)
+        if bi is None or not reachable[bi]:
+            continue
+        # Locate current instance (may have been replaced by prior branch fold? no)
+        cur_inst: Optional[ClifInst] = None
+        for cand in blk.insts:
+            if cand is inst:
+                cur_inst = cand
+                break
+        if cur_inst is None:
+            continue
+        if not _VALUE_RE.fullmatch(x_tok.strip()):
+            continue
+        bits = _inst_result_bits(cur_inst, facts, prov._bits_memo)
+        if bits not in (32, 64):
+            continue
+        xbits = _value_type_bits(x_tok, facts, prov._bits_memo)
+        if xbits not in (32, 64) or xbits != bits:
+            continue
+        wmask = (1 << bits) - 1 if bits < 64 else _TNUM_U64
+        mask_val = facts.get_const(other_tok)
+        if mask_val is None:
+            p = producer.get(resolve(other_tok))
+            if p is not None and p._op_base == "iconst":
+                mask_val = _parse_int_imm(p.operands)
+        if mask_val is None:
+            continue
+        M = mask_val & wmask
+        if M == 0 or M == wmask:
+            # Trivial mask identities are owned by Pass N1 peepholes.
+            continue
+        dom = prov.domain_of(x_tok, bi)
+        t = _tnum_width(dom[0], bits)
+        res = cur_inst.results[0]
+        opb = cur_inst._op_base
+        redundant = False
+        always_zero = False
+        always_ones = False
+        if opb == "band":
+            # bits cleared by ~M already known 0 in x?
+            if ((t.value | t.mask) & (~M & wmask)) == 0:
+                redundant = True
+            elif ((t.value | t.mask) & M & wmask) == 0:
+                always_zero = True
+        elif opb == "bor":
+            # bits set by M already known 1 in x?
+            if (M & ~t.value & wmask) == 0:
+                redundant = True
+            elif ((~(t.value | t.mask)) & M & wmask) == 0 and False:
+                pass
+        elif opb == "bxor":
+            # xor with bits known 0 is identity; xor with empty mask identity
+            known_zero_bits = (~(t.value | t.mask)) & wmask
+            if (M & ~known_zero_bits & wmask) == 0:
+                redundant = True
+        if redundant:
+            if _VALUE_RE.fullmatch(x_tok.strip()):
+                target = resolve(x_tok)
+            else:
+                target = x_tok.strip()
+            raw = f"{res} -> {target}"
+            if cur_inst.comment:
+                raw += cur_inst.comment
+            repl = ClifInst.parse(raw)
+            for j, cand in enumerate(blk.insts):
+                if cand is cur_inst:
+                    blk.insts[j] = repl
+                    blk.invalidate()
+                    break
+            mask_elims += 1
+            applied.append(
+                {
+                    "kind": "tnum_mask_elim",
+                    "rule": "tnum_redundant_mask_elimination",
+                    "block": blk_label,
+                    "op": cur_inst.opcode,
+                    "result": res,
+                    "operand": x_tok,
+                    "mask": M,
+                    "replacement": f"{res} -> {target}",
+                    "branches_removed": 0,
+                    "tnum_mask_elim": 1,
+                    "description": (
+                        f"tnum proved {cur_inst.opcode} {x_tok}, 0x{M:x} is "
+                        f"redundant; replaced with alias {target}"
+                    ),
+                }
+            )
+        elif always_zero:
+            ty = "i64" if bits == 64 else "i32"
+            if "." in cur_inst.opcode:
+                suf = cur_inst.opcode.rsplit(".", 1)[1]
+                if suf in ("i64", "i32"):
+                    ty = suf
+            raw = f"{res} = iconst.{ty} 0"
+            if cur_inst.comment:
+                raw += cur_inst.comment
+            repl = ClifInst.parse(raw)
+            for j, cand in enumerate(blk.insts):
+                if cand is cur_inst:
+                    blk.insts[j] = repl
+                    blk.invalidate()
+                    break
+            mask_elims += 1
+            applied.append(
+                {
+                    "kind": "tnum_mask_elim",
+                    "rule": "tnum_known_zero_mask_fold",
+                    "block": blk_label,
+                    "op": cur_inst.opcode,
+                    "result": res,
+                    "branches_removed": 0,
+                    "tnum_folds": 1,
+                    "tnum_mask_elim": 1,
+                    "description": (
+                        f"tnum proved {cur_inst.opcode} {x_tok}, 0x{M:x} == 0"
+                    ),
+                }
+            )
+
+    if folded_blocks or icmp_folded or mask_elims:
+        fn._block_map = {b.label: b for b in fn.blocks}
+        return True
+    return False
+
+
+def _rewrite_tnum_pass(
+    fn: ClifFunction, applied: List[Dict[str, Any]]
+) -> bool:
+    facts = ValueFacts(fn)
+    cfg = _build_cfg(fn)
+    return _rewrite_tnum_domain(fn, facts, cfg, applied)
+
+
+# ---------------------------------------------------------------------------
+# Pass P: Bounded SBBV-Lite (Static Basic Block Versioning)
+# ---------------------------------------------------------------------------
+
+def _sbbv_eval_block_branch(
+    blk: ClifBlock,
+    param_env: Dict[str, TnumDom],
+    prov: _TnumProver,
+    pred_idx: int,
+) -> Optional[bool]:
+    facts = prov.facts
+    bits_memo = prov._bits_memo
+    env: Dict[str, TnumDom] = {}
+    for pv, ty in blk.params:
+        if pv in param_env:
+            env[pv] = param_env[pv]
+        elif ty == "i32":
+            env[pv] = _dom_top()
+        else:
+            env[pv] = _dom_top()
+    resolve = prov._resolve
+
+    def lookup(tok: str) -> TnumDom:
+        t = tok.strip()
+        if not _VALUE_RE.fullmatch(t):
+            imm = _parse_int_imm(t)
+            if imm is not None:
+                return _dom_const_pattern(imm, 64)
+            return _dom_top()
+        rv = resolve(t)
+        d = env.get(rv)
+        if d is not None:
+            return d
+        if rv in facts.const:
+            return _dom_const_pattern(facts.const[rv], 64)
+        p = facts.producer.get(rv)
+        if p is not None and p._op_base == "iconst":
+            imm = _parse_int_imm(p.operands)
+            if imm is not None:
+                bits = _inst_result_bits(p, facts, bits_memo)
+                return _dom_const_pattern(imm, bits if bits in (32, 64) else 64)
+        return prov.domain_of(t, pred_idx)
+
+    for inst in blk.code_insts:
+        if not inst.results:
+            continue
+        outs = _tnum_transfer_inst(
+            inst, lookup, facts, bits_memo, lambda t: prov._get_const(t)
+        )
+        for rname, rdom in outs:
+            env[rname] = rdom
+    term = blk.terminator
+    if term is None or term._op_base != "brif":
+        return None
+    edges = _term_edges(blk, term)
+    if len(edges) < 2:
+        return None
+    cdom = lookup(edges[0].cond or "")
+    if cdom[0].mask == 0:
+        val = cdom[0].value
+        if val in (0, 1):
+            return bool(val)
+        if cdom[1] == cdom[2]:
+            return val != 0
+    return None
+
+
+def _retarget_target_spec(spec: str, old_label: str, new_label: str) -> str:
+    s = spec.strip()
+    if s == old_label:
+        return new_label
+    if s.startswith(old_label) and len(s) > len(old_label) and s[len(old_label)] == "(":
+        return new_label + s[len(old_label):]
+    return s
+
+
+def _redirect_edge_to_label(
+    fn: ClifFunction,
+    pred_label: str,
+    old_label: str,
+    edge_kind: str,
+    new_label: str,
+) -> bool:
+    blk = fn.block_map.get(pred_label)
+    if blk is None:
+        return False
+    term = blk.terminator
+    if term is None:
+        return False
+    if term._op_base == "jump":
+        edges = _term_edges(blk, term)
+        if not edges or edges[0].dst != old_label:
+            return False
+        spec = term.operands.strip()
+        new_spec = _retarget_target_spec(spec, old_label, new_label)
+        raw = f"{term.opcode} {new_spec}"
+        if term.comment:
+            raw += term.comment
+        for j in range(len(blk.insts) - 1, -1, -1):
+            if blk.insts[j] is term:
+                blk.insts[j] = ClifInst.parse(raw)
+                blk.invalidate()
+                return True
+        return False
+    if term._op_base == "brif":
+        parts = _split_top_level(term.operands)
+        if len(parts) != 3:
+            return False
+        cond, tspec, fspec = parts[0].strip(), parts[1].strip(), parts[2].strip()
+        if edge_kind == "true":
+            if _block_label_of_spec(tspec) != old_label:
+                return False
+            tspec = _retarget_target_spec(tspec, old_label, new_label)
+        elif edge_kind == "false":
+            if _block_label_of_spec(fspec) != old_label:
+                return False
+            fspec = _retarget_target_spec(fspec, old_label, new_label)
+        else:
+            return False
+        raw = f"{term.opcode} {cond}, {tspec}, {fspec}"
+        if term.comment:
+            raw += term.comment
+        for j in range(len(blk.insts) - 1, -1, -1):
+            if blk.insts[j] is term:
+                blk.insts[j] = ClifInst.parse(raw)
+                blk.invalidate()
+                return True
+    return False
+
+
+def _sbbv_local_dce(blk: ClifBlock, defined_results: Set[str]) -> int:
+    """Remove dead pure instructions/aliases inside a cloned block."""
+    removed = 0
+    changed = True
+    while changed:
+        changed = False
+        uses: Set[str] = set()
+        for inst in blk.insts:
+            if inst.opcode:
+                for u in inst.uses_values():
+                    uses.add(u)
+        keep: List[ClifInst] = []
+        for inst in blk.insts:
+            if not inst.opcode:
+                keep.append(inst)
+                continue
+            if inst.is_alias:
+                if inst.results and inst.results[0] in defined_results and inst.results[0] not in uses:
+                    removed += 1
+                    changed = True
+                    continue
+                keep.append(inst)
+                continue
+            if inst.results and all(r in defined_results and r not in uses for r in inst.results):
+                if _is_pure_instance(inst):
+                    removed += 1
+                    changed = True
+                    continue
+            keep.append(inst)
+        if changed:
+            blk.insts = keep
+            blk.invalidate()
+    return removed
+
+
+def _rewrite_sbbv_pass(
+    fn: ClifFunction, applied: List[Dict[str, Any]], max_versions: int = 4
+) -> bool:
+    versions_done = 0
+    any_changed = False
+    while versions_done < max_versions:
+        facts = ValueFacts(fn)
+        cfg = _build_cfg(fn)
+        idx = cfg["idx"]
+        reachable = cfg["reachable"]
+        bmap = fn.block_map
+        preds = cfg["preds_edges_idx"]
+        tin = cfg["tin"]
+        tout = cfg["tout"]
+
+        def dom_i(a: int, b: int) -> bool:
+            return (
+                a >= 0
+                and b >= 0
+                and tin[a] != -1
+                and tin[b] != -1
+                and tin[a] <= tin[b]
+                and tout[b] <= tout[a]
+            )
+
+        # Cheap structural candidate scan.
+        candidates: List[Tuple[ClifBlock, List[ClifEdge], int, str]] = []
+        seeds: List[str] = []
+        for blk in fn.blocks:
+            if blk.label not in idx:
+                continue
+            bi = idx[blk.label]
+            if not reachable[bi]:
+                continue
+            if len(blk.code_insts) > 14 or len(blk.insts) > 16:
+                continue
+            if not blk.params:
+                continue
+            if any(inst._op_base == "br_table" for inst in blk.code_insts):
+                continue
+            # Preds: exactly two reachable edges from two distinct blocks.
+            pedges = [
+                e for e in preds[bi] if reachable[e.src_idx]
+            ]
+            if len(pedges) != 2 or pedges[0].src_idx == pedges[1].src_idx:
+                continue
+            # Not a loop header (no predecessor dominated by this block).
+            if any(dom_i(bi, e.src_idx) for e in pedges):
+                continue
+            if any(e.dst != blk.label for e in pedges):
+                continue
+            # B itself must branch (brif) on a value derived from a block param.
+            term = blk.terminator
+            if term is None or term._op_base != "brif":
+                continue
+            # Identify param(s) actually used inside block's branch/check logic.
+            # Quick check: terminator cond defined in block and its operand tree
+            # includes one of the block's params.
+            cond_leaf = facts.resolve((_term_edges(blk, term)[0].cond or "").strip())
+            cond_inst = facts.producer.get(cond_leaf)
+            if cond_inst is None or cond_inst._op_base != "icmp":
+                continue
+            if facts.def_block.get(cond_leaf, blk.label) != blk.label:
+                continue
+            pnames = set(blk.param_names)
+            # Walk uses within block to find a param feeding the cond chain.
+            used_params: List[str] = []
+
+            def trace(tok: str, depth: int, seen: Set[str]) -> None:
+                if depth > 8:
+                    return
+                rv = facts.resolve(tok.strip())
+                if rv in pnames:
+                    if rv not in used_params:
+                        used_params.append(rv)
+                    return
+                if not rv or rv in seen:
+                    return
+                seen.add(rv)
+                p = facts.producer.get(rv)
+                if p is None:
+                    return
+                if p._op_base in ("ireduce", "uextend", "sextend", "band", "bor", "bxor"):
+                    for u in p.uses_values():
+                        trace(u, depth + 1, seen)
+
+            parsed = _parse_icmp(cond_inst)
+            if parsed is not None:
+                for tok in (parsed[1], parsed[2]):
+                    trace(tok, 0, set())
+            # Also condition may itself be direct param truthiness? brif cond is icmp
+            # so trace through cond_inst operands covered above; add param used
+            # in prior checks in block? Keep directly branch check params only.
+            if not used_params:
+                continue
+            # Strict SSA external-use rule checked BEFORE expensive prover work:
+            # all values defined in B (params, code results, aliases) must be
+            # used only inside B (incl. as terminator block args).
+            defined_names: Set[str] = set(pnames)
+            for inst in blk.insts:
+                if inst.opcode:
+                    defined_names.update(inst.results)
+            ssa_ok = True
+            for nm in defined_names:
+                for ub, _ii, _ui in facts.uses.get(nm, ()):
+                    if ub != blk.label:
+                        ssa_ok = False
+                        break
+                if not ssa_ok:
+                    break
+            if not ssa_ok:
+                continue
+            # At least one pred must supply a non-trivial arg for a checked param.
+            interesting_memo: Dict[str, bool] = {}
+            arg_seeds: List[str] = []
+            any_interesting_arg = False
+            for e in pedges:
+                for pv in used_params:
+                    pidx = blk.param_names.index(pv)
+                    if pidx < len(e.args):
+                        tok = e.args[pidx].strip()
+                        arg_seeds.append(tok)
+                        if _tnum_value_interesting(tok, facts, interesting_memo):
+                            any_interesting_arg = True
+            if not arg_seeds or not any_interesting_arg:
+                continue
+            for tok in arg_seeds:
+                seeds.append(tok)
+            # Seed the other uses of the block too for local transfer fallback.
+            for inst in blk.insts:
+                if inst.opcode:
+                    for u in inst.uses_values():
+                        if _VALUE_RE.fullmatch(u):
+                            seeds.append(u)
+            candidates.append((blk, pedges, bi, used_params[0]))
+
+        if not candidates:
+            break
+        prov = _TnumProver(fn, facts, cfg, seeds)
+
+        applied_this_round = False
+        for blk, pedges, bi, bp in candidates:
+            if versions_done >= max_versions:
+                break
+            pnames = blk.param_names
+            bp_idx = pnames.index(bp)
+            # Evaluate each predecessor's incoming value domain for bp.
+            pred_doms: List[Optional[TnumDom]] = []
+            for pe in pedges:
+                if bp_idx >= len(pe.args):
+                    pred_doms.append(None)
+                    continue
+                arg = pe.args[bp_idx].strip()
+                if _VALUE_RE.fullmatch(arg):
+                    d = prov.domain_of(arg, pe.src_idx)
+                    d = prov.refine_for_edge(d, pe.src_idx, arg, pe.kind)
+                else:
+                    imm = _parse_int_imm(arg)
+                    d = _dom_const_pattern(imm, 64) if imm is not None else None
+                pred_doms.append(d)
+            d0, d1 = pred_doms[0], pred_doms[1]
+            if d0 is None or d1 is None:
+                continue
+            if d0 == d1:
+                continue
+            # Find a predecessor whose arg domain folds the block branch.
+            chosen: Optional[Tuple[int, ClifEdge, bool, TnumDom]] = None
+            for pi in (0, 1):
+                pe = pedges[pi]
+                # Build param env for this predecessor's edge args.
+                penv: Dict[str, TnumDom] = {}
+                for k, pv in enumerate(pnames):
+                    if k >= len(pe.args):
+                        continue
+                    arg = pe.args[k].strip()
+                    if _VALUE_RE.fullmatch(arg):
+                        d_arg = prov.domain_of(arg, pe.src_idx)
+                        d_arg = prov.refine_for_edge(d_arg, pe.src_idx, arg, pe.kind)
+                        if d_arg is not None:
+                            penv[pv] = d_arg
+                    else:
+                        imm = _parse_int_imm(arg)
+                        if imm is not None:
+                            penv[pv] = _dom_const_pattern(imm, 64)
+                truth = _sbbv_eval_block_branch(blk, penv, prov, pe.src_idx)
+                if truth is None:
+                    continue
+                chosen = (pi, pe, truth, pred_doms[pi])
+                break
+            if chosen is None:
+                continue
+            pi, pe, truth, chosen_dom = chosen
+            # Clone block with fresh labels/values.
+            fblocks = _FreshBlockIds(fn)
+            new_label = fblocks.new()
+            fvals = _FreshIds(_max_value_id(fn))
+            val_map: Dict[str, str] = {}
+            for pv, _ty in blk.params:
+                val_map[pv] = fvals.new()
+            for inst in blk.insts:
+                if not inst.opcode:
+                    continue
+                for r in inst.results:
+                    if r not in val_map:
+                        val_map[r] = fvals.new()
+            # Strict SSA external-use rule.
+            defined_names = set(val_map.keys())
+            ssa_ok = True
+            uses = facts.uses
+            for nm in defined_names:
+                for ub, _ii, _ui in uses.get(nm, ()):
+                    if ub != blk.label:
+                        ssa_ok = False
+                        break
+                if not ssa_ok:
+                    break
+            if not ssa_ok:
+                continue
+            new_params = [(val_map[pv], ty) for pv, ty in blk.params]
+            if new_params:
+                hdr = f"{new_label}(" + ", ".join(
+                    f"{pv}: {ty}" for pv, ty in new_params
+                ) + ")"
+            else:
+                hdr = new_label
+            if blk.cold:
+                hdr += " cold"
+            hdr += ":"
+            new_insts: List[ClifInst] = []
+            for inst in blk.insts:
+                if not inst.opcode:
+                    # preserve comments
+                    if inst.raw:
+                        new_insts.append(ClifInst.parse(inst.raw))
+                    continue
+                new_insts.append(_replace_inst_tokens(inst, val_map))
+            new_blk = ClifBlock(
+                label=new_label,
+                params=new_params,
+                cold=blk.cold,
+                header_raw=hdr,
+                insts=new_insts,
+            )
+            # Fold the clone's branch using the already-proven truth.
+            term = new_blk.terminator
+            if term is None or term._op_base != "brif":
+                continue
+            edges = _term_edges(new_blk, term)
+            if len(edges) < 2:
+                continue
+            chosen_edge = edges[0] if truth else edges[1]
+            fold_raw = "jump " + chosen_edge.target_spec
+            if term.comment:
+                fold_raw += term.comment
+            for j in range(len(new_blk.insts) - 1, -1, -1):
+                if new_blk.insts[j] is term:
+                    new_blk.insts[j] = ClifInst.parse(fold_raw)
+                    new_blk.invalidate()
+                    break
+            # Remove now-dead pure check instructions inside clone.
+            dead_removed = _sbbv_local_dce(new_blk, set(val_map.values()))
+            # Redirect predecessor edge to the cloned block.
+            if not _redirect_edge_to_label(
+                fn, pe.src, blk.label, pe.kind, new_label
+            ):
+                continue
+            fn.blocks.append(new_blk)
+            fn._block_map = {b.label: b for b in fn.blocks}
+            versions_done += 1
+            any_changed = True
+            applied_this_round = True
+            applied.append(
+                {
+                    "kind": "sbbv_version",
+                    "rule": "bounded_static_basic_block_versioning",
+                    "block": blk.label,
+                    "versioned_block": new_label,
+                    "predecessor": pe.src,
+                    "param": bp,
+                    "fold_to": chosen_edge.dst,
+                    "branches_removed": 1,
+                    "sbbv_versions": 1,
+                    "cloned_instructions": len(blk.code_insts),
+                    "dead_instructions_removed": dead_removed,
+                    "description": (
+                        f"SBBV-Lite specialized merge {blk.label} for pred "
+                        f"{pe.src} (param {bp} tnum/range known); cloned as "
+                        f"{new_label}, folded check to jump {chosen_edge.dst}"
+                    ),
+                }
+            )
+            break  # rebuild facts/cfg for next version
+        if not applied_this_round:
+            break
+    return any_changed
+
+
 def _call_verify_clif_equiv(
     orig_clif: str,
     new_clif: str,
@@ -7423,6 +9838,7 @@ def _propose_clif_rewrites_impl(
     enable_dominated: bool = True,
     enable_loop_hoist: bool = True,
     enable_load_cse: bool = True,
+    enable_xblock_load_cse: Optional[bool] = None,
     enable_tag_propagation: bool = True,
     enable_overflow_elim: bool = True,
     enable_dead_prune: bool = True,
@@ -7431,75 +9847,76 @@ def _propose_clif_rewrites_impl(
     enable_signed_pow2: bool = True,
     enable_superblock: bool = True,
     enable_peephole: bool = True,
-    pass_config: Optional[Dict[str, bool]] = None,
+    enable_tnum: bool = True,
+    enable_sbbv: bool = True,
+    pass_config: Optional[Dict[str, Any]] = None,
     max_passes: int = 4,
 ) -> Dict[str, Any]:
-    if pass_config:
-        pc = pass_config
-        if "select" in pc:
-            enable_select = bool(pc["select"])
-        if "tag_prop" in pc:
-            enable_tag_propagation = bool(pc["tag_prop"])
-            enable_dominated = bool(pc["tag_prop"])
-        if "dominated" in pc:
-            enable_dominated = bool(pc["dominated"])
-        if "loop_hoist" in pc:
-            enable_loop_hoist = bool(pc["loop_hoist"])
-        if "pow2" in pc:
-            enable_pow2 = bool(pc["pow2"])
-        if "load_cse" in pc:
-            enable_load_cse = bool(pc["load_cse"])
-        if "licm" in pc:
-            enable_licm = bool(pc["licm"])
-        if "ovf_elim" in pc:
-            enable_overflow_elim = bool(pc["ovf_elim"])
-        if "dead_prune" in pc:
-            enable_dead_prune = bool(pc["dead_prune"])
-        if "signed_pow2" in pc:
-            enable_signed_pow2 = bool(pc["signed_pow2"])
-        if "superblock" in pc:
-            enable_superblock = bool(pc["superblock"])
-        if "peephole" in pc:
-            enable_peephole = bool(pc["peephole"])
-        # Accept enable_* aliases defensively.
-        if "enable_select" in pc:
-            enable_select = bool(pc["enable_select"])
-        if "enable_tag_propagation" in pc:
-            enable_tag_propagation = bool(pc["enable_tag_propagation"])
-            enable_dominated = bool(pc["enable_tag_propagation"])
-        if "enable_dominated" in pc:
-            enable_dominated = bool(pc["enable_dominated"])
-        if "enable_loop_hoist" in pc:
-            enable_loop_hoist = bool(pc["enable_loop_hoist"])
-        if "enable_pow2" in pc:
-            enable_pow2 = bool(pc["enable_pow2"])
-        if "enable_load_cse" in pc:
-            enable_load_cse = bool(pc["enable_load_cse"])
-        if "enable_licm" in pc:
-            enable_licm = bool(pc["enable_licm"])
-        if "enable_overflow_elim" in pc:
-            enable_overflow_elim = bool(pc["enable_overflow_elim"])
-        if "enable_dead_prune" in pc:
-            enable_dead_prune = bool(pc["enable_dead_prune"])
-        if "enable_signed_pow2" in pc:
-            enable_signed_pow2 = bool(pc["enable_signed_pow2"])
-        if "enable_superblock" in pc:
-            enable_superblock = bool(pc["enable_superblock"])
-        if "enable_peephole" in pc:
-            enable_peephole = bool(pc["enable_peephole"])
+    pc = _canonicalize_pass_config(pass_config)
+    if "max_passes" in pc:
+        max_passes = int(pc["max_passes"])
+    if "select" in pc:
+        enable_select = bool(pc["select"])
+    if "tag_prop" in pc:
+        v = bool(pc["tag_prop"])
+        enable_tag_propagation = v
+        enable_dominated = v
+    if "dominated" in pc:
+        enable_dominated = bool(pc["dominated"])
+    if "loop_hoist" in pc:
+        enable_loop_hoist = bool(pc["loop_hoist"])
+    if "pow2" in pc:
+        enable_pow2 = bool(pc["pow2"])
+    if "load_cse" in pc:
+        enable_load_cse = bool(pc["load_cse"])
+    if "xblock_load_cse" in pc:
+        enable_xblock_load_cse = bool(pc["xblock_load_cse"])
+    if "licm" in pc:
+        enable_licm = bool(pc["licm"])
+    if "ovf_elim" in pc:
+        enable_overflow_elim = bool(pc["ovf_elim"])
+    if "dead_prune" in pc:
+        enable_dead_prune = bool(pc["dead_prune"])
+    if "signed_pow2" in pc:
+        enable_signed_pow2 = bool(pc["signed_pow2"])
+    if "superblock" in pc:
+        enable_superblock = bool(pc["superblock"])
+    if "peephole" in pc:
+        enable_peephole = bool(pc["peephole"])
+    if "tnum" in pc:
+        enable_tnum = bool(pc["tnum"])
+    if "sbbv" in pc:
+        enable_sbbv = bool(pc["sbbv"])
+    if enable_xblock_load_cse is None:
+        enable_xblock_load_cse = enable_load_cse
+    any_pass_enabled = bool(
+        enable_select
+        or enable_dominated
+        or enable_loop_hoist
+        or enable_load_cse
+        or enable_xblock_load_cse
+        or enable_tag_propagation
+        or enable_overflow_elim
+        or enable_dead_prune
+        or enable_pow2
+        or enable_licm
+        or enable_signed_pow2
+        or enable_superblock
+        or enable_peephole
+        or enable_tnum
+        or enable_sbbv
+    )
     parse_fn = parse_clif_function
     if isinstance(fn_rec, ClifFunction):
         orig_text = fn_rec.to_clif_ir()
         name = fn_rec.name
         fn_id = fn_rec.fn_id
         input_hash = sha256_clif_hash(orig_text)
-        fn = parse_fn(orig_text, name=name, fn_id=fn_id)
     elif isinstance(fn_rec, str):
         orig_text = fn_rec.strip("\n")
         name = ""
         fn_id = ""
         input_hash = sha256_clif_hash(orig_text)
-        fn = parse_fn(orig_text, name=name, fn_id=fn_id)
     else:
         if "clif_ir" not in fn_rec:
             raise ValueError("fn_rec missing required 'clif_ir' key")
@@ -7507,7 +9924,22 @@ def _propose_clif_rewrites_impl(
         name = fn_rec.get("name", "")
         fn_id = fn_rec.get("fn_id", "")
         input_hash = fn_rec.get("clif_hash") or sha256_clif_hash(orig_text)
-        fn = parse_fn(orig_text, name=name, fn_id=fn_id)
+    if max_passes <= 0 or not any_pass_enabled:
+        out_unchanged: Dict[str, Any] = {
+            "fn_id": fn_id,
+            "name": name,
+            "clif_hash": input_hash,
+            "clif_ir": orig_text,
+            "rewrites_applied": [],
+            "branches_removed": 0,
+            "loads_removed": 0,
+        }
+        if verify:
+            out_unchanged["verify"] = _call_verify_clif_equiv(
+                orig_text, orig_text, verifier=verifier
+            )
+        return out_unchanged
+    fn = parse_fn(orig_text, name=name, fn_id=fn_id)
 
     applied: List[Dict[str, Any]] = []
     changed_any = False
@@ -7636,12 +10068,21 @@ def _propose_clif_rewrites_impl(
             changed_any = True
             dce_clean = False
             invalidate_facts_only()
+    if enable_xblock_load_cse and max_passes > 0:
         if _rewrite_cross_block_loads(
             fn, applied, ensure_facts(), ensure_cfg()
         ):
             changed_any = True
             dce_clean = False
             invalidate_facts_only()
+
+    # (O) Linux eBPF tnum known-bits + coupled interval domain: fold decided
+    # comparisons/branches and eliminate redundant mask operations.
+    if enable_tnum and max_passes > 0:
+        if _rewrite_tnum_pass(fn, applied):
+            changed_any = True
+            dce_clean = False
+            invalidate_facts()
 
     _has_divrem = any(
         inst.op_base in ("sdiv", "srem")
@@ -7653,7 +10094,9 @@ def _propose_clif_rewrites_impl(
     # (J) Non-negative power-of-two srem/sdiv strength reduction.
     if enable_pow2 and max_passes > 0 and _has_divrem:
         pow2_proved_ranges = True
-        if _rewrite_pow2_div_rem(fn, ensure_facts(), ensure_cfg(), applied):
+        if _rewrite_pow2_div_rem(
+            fn, ensure_facts(), ensure_cfg(), applied, use_tnum=enable_tnum
+        ):
             changed_any = True
             dce_clean = False
             invalidate_facts_only()
@@ -7686,8 +10129,16 @@ def _propose_clif_rewrites_impl(
             for inst in blk.code_insts
         )
         if _has_overflow and _rewrite_overflow_checks(
-            fn, ensure_facts(), ensure_cfg(), applied
+            fn, ensure_facts(), ensure_cfg(), applied, use_tnum=enable_tnum
         ):
+            changed_any = True
+            dce_clean = False
+            invalidate_facts()
+
+    # (P) Bounded SBBV-Lite: clone compact merge blocks for predecessors with
+    # distinct known tag/tnum facts and fold their runtime tag check.
+    if enable_sbbv and max_passes > 0:
+        if _rewrite_sbbv_pass(fn, applied):
             changed_any = True
             dce_clean = False
             invalidate_facts()
@@ -7762,6 +10213,7 @@ def propose_clif_rewrites(
     enable_dominated: bool = True,
     enable_loop_hoist: bool = True,
     enable_load_cse: bool = True,
+    enable_xblock_load_cse: Optional[bool] = None,
     enable_tag_propagation: bool = True,
     enable_overflow_elim: bool = True,
     enable_dead_prune: bool = True,
@@ -7770,15 +10222,18 @@ def propose_clif_rewrites(
     enable_signed_pow2: bool = True,
     enable_superblock: bool = True,
     enable_peephole: bool = True,
-    pass_config: Optional[Dict[str, bool]] = None,
+    enable_tnum: bool = True,
+    enable_sbbv: bool = True,
+    pass_config: Optional[Dict[str, Any]] = None,
     max_passes: int = 4,
 ) -> Dict[str, Any]:
     """Propose structured CLIF rewrites for one function record.
 
     `pass_config` (optional) gates individual pass families for neural CLIF-JEPA
     selection: keys `select`, `tag_prop`, `loop_hoist`, `pow2`, `load_cse`,
-    `licm`, `ovf_elim`, `dead_prune`, `signed_pow2`, `superblock`, `peephole`
-    (all default True).
+    `xblock_load_cse`, `licm`, `ovf_elim`, `dead_prune`, `signed_pow2`,
+    `superblock`, `peephole`, `tnum`, `sbbv` (all default True; `enable_*`
+    aliases and `max_passes` are also accepted).
 
     Returns the exact `--clif-rewrites` JSONL schema:
       {"fn_id", "name", "clif_hash", "clif_ir", "rewrites_applied",
@@ -7796,6 +10251,7 @@ def propose_clif_rewrites(
             enable_dominated=enable_dominated,
             enable_loop_hoist=enable_loop_hoist,
             enable_load_cse=enable_load_cse,
+            enable_xblock_load_cse=enable_xblock_load_cse,
             enable_tag_propagation=enable_tag_propagation,
             enable_overflow_elim=enable_overflow_elim,
             enable_dead_prune=enable_dead_prune,
@@ -7804,6 +10260,8 @@ def propose_clif_rewrites(
             enable_signed_pow2=enable_signed_pow2,
             enable_superblock=enable_superblock,
             enable_peephole=enable_peephole,
+            enable_tnum=enable_tnum,
+            enable_sbbv=enable_sbbv,
             pass_config=pass_config,
             max_passes=max_passes,
         )
@@ -7814,7 +10272,7 @@ def propose_clif_rewrites(
 
 _PAR_RECS: Optional[Sequence[Any]] = None
 _PAR_KW: Dict[str, Any] = {}
-_PAR_CFGS: Optional[List[Optional[Dict[str, bool]]]] = None
+_PAR_CFGS: Optional[List[Optional[Dict[str, Any]]]] = None
 
 
 def _parallel_rewrite_index(i: int) -> Dict[str, Any]:
@@ -7823,10 +10281,8 @@ def _parallel_rewrite_index(i: int) -> Dict[str, Any]:
         kwargs = dict(_PAR_KW)
         base = kwargs.pop("pass_config", None)
         cfg_i = _PAR_CFGS[i]
-        if base or cfg_i:
-            merged = dict(base or {})
-            if cfg_i:
-                merged.update(cfg_i)
+        merged = _merge_pass_configs(base, cfg_i)
+        if merged:
             kwargs["pass_config"] = merged
         return propose_clif_rewrites(_PAR_RECS[i], **kwargs)
     return propose_clif_rewrites(_PAR_RECS[i], **_PAR_KW)
@@ -7834,9 +10290,9 @@ def _parallel_rewrite_index(i: int) -> Dict[str, Any]:
 
 def _resolve_per_fn_configs(
     records: Sequence[Any], per_fn_config: Any
-) -> List[Optional[Dict[str, bool]]]:
+) -> List[Optional[Dict[str, Any]]]:
     n = len(records)
-    cfgs: List[Optional[Dict[str, bool]]] = [None] * n
+    cfgs: List[Optional[Dict[str, Any]]] = [None] * n
     if per_fn_config is None:
         return cfgs
     if callable(per_fn_config):
@@ -7848,13 +10304,14 @@ def _resolve_per_fn_configs(
                     c = per_fn_config(rec, i)
                 except TypeError:
                     c = per_fn_config(i)
-            cfgs[i] = dict(c) if c is not None else None
+            cfgs[i] = _canonicalize_pass_config(dict(c)) if c is not None else None
         return cfgs
     if isinstance(per_fn_config, dict):
         keys = set(per_fn_config.keys())
-        # A mapping whose keys are pass names is a global pass_config.
-        if keys <= set(PASS_CONFIG_KEYS) | set(PASS_CONFIG_TO_ENABLE.values()) | {"dominated"}:
-            g = dict(per_fn_config)
+        # A mapping whose keys are pass names (or max_passes) is a global
+        # pass_config. Accept both bare and enable_* aliases.
+        if keys <= _PASS_CONFIG_RECOGNIZED_KEYS:
+            g = _canonicalize_pass_config(dict(per_fn_config))
             for i in range(n):
                 cfgs[i] = g
             return cfgs
@@ -7880,7 +10337,7 @@ def _resolve_per_fn_configs(
                 if lk is not None and lk in per_fn_config:
                     c = per_fn_config[lk]
                     break
-            cfgs[i] = dict(c) if isinstance(c, dict) else None
+            cfgs[i] = _canonicalize_pass_config(dict(c)) if isinstance(c, dict) else None
         return cfgs
     if isinstance(per_fn_config, (list, tuple)):
         if len(per_fn_config) != n:
@@ -7888,7 +10345,7 @@ def _resolve_per_fn_configs(
                 f"per_fn_config sequence length {len(per_fn_config)} != {n}"
             )
         for i, c in enumerate(per_fn_config):
-            cfgs[i] = dict(c) if isinstance(c, dict) else None
+            cfgs[i] = _canonicalize_pass_config(dict(c)) if isinstance(c, dict) else None
         return cfgs
     raise TypeError(f"Unsupported per_fn_config type: {type(per_fn_config)!r}")
 
@@ -7906,7 +10363,8 @@ def rewrite_clif_records(
       * callable(rec[, idx]) -> pass_config dict,
       * sequence of pass_config dicts aligned with `records`,
       * mapping lookup by index / fn_id / name / clif_hash, or
-      * a global pass_config dict whose keys are PASS_CONFIG_KEYS.
+      * a global pass_config dict whose keys are PASS_CONFIG_KEYS (bare or
+        `enable_*` aliases) plus optional `max_passes`.
     Order is preserved. Falls back to sequential rewriting on unsupported
     platforms or when the batch is tiny.
     """
@@ -7919,10 +10377,8 @@ def rewrite_clif_records(
         kw = dict(kwargs)
         base = kw.pop("pass_config", None)
         cfg_i = cfgs[i] if cfgs is not None else None
-        if base or cfg_i:
-            merged = dict(base or {})
-            if cfg_i:
-                merged.update(cfg_i)
+        merged = _merge_pass_configs(base, cfg_i)
+        if merged:
             kw["pass_config"] = merged
         return propose_clif_rewrites(records[i], **kw)
 
@@ -8157,6 +10613,9 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     "tag_checks_hoisted": 0,
                     "tag_checks_eliminated": 0,
                     "overflow_checks_eliminated": 0,
+                    "tnum_folds": 0,
+                    "tnum_mask_elim": 0,
+                    "sbbv_versions": 0,
                     "dead_cold_blocks_removed": 0,
                     "dead_blocks_removed": 0,
                     "dead_instructions_removed": 0,
@@ -8178,6 +10637,15 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             ps["overflow_checks_eliminated"] += sum(
                 int(a.get("overflow_checks_eliminated", 0))
                 for a in res["rewrites_applied"]
+            )
+            ps["tnum_folds"] += sum(
+                int(a.get("tnum_folds", 0)) for a in res["rewrites_applied"]
+            )
+            ps["tnum_mask_elim"] += sum(
+                int(a.get("tnum_mask_elim", 0)) for a in res["rewrites_applied"]
+            )
+            ps["sbbv_versions"] += sum(
+                int(a.get("sbbv_versions", 0)) for a in res["rewrites_applied"]
             )
             ps["dead_cold_blocks_removed"] += sum(
                 int(a.get("cold_blocks_removed", 0))
@@ -8202,7 +10670,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             print(
                 f"{'Program':<14} | {'Fns':>4} | {'RewrFns':>7} | {'Rewrites':>8} | "
                 f"{'BrRem':>5} | {'LdRem':>5} | {'TagElim':>7} | {'TagHoist':>8} | "
-                f"{'OvfRem':>6} | {'ColdBlk':>7} | {'DeadInst':>8}"
+                f"{'OvfRem':>6} | {'TnumFold':>8} | {'TnumMask':>8} | {'SBBV':>4} | "
+                f"{'ColdBlk':>7} | {'DeadInst':>8}"
             )
             for p in [x for x, _ in BENCHMARK_PROGRAMS] + sorted(per_prog_summary):
                 if p not in per_prog_summary:
@@ -8213,6 +10682,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     f"{st['rewrites']:>8} | {st['branches_removed']:>5} | "
                     f"{st['loads_removed']:>5} | {st['tag_checks_eliminated']:>7} | "
                     f"{st['tag_checks_hoisted']:>8} | {st['overflow_checks_eliminated']:>6} | "
+                    f"{st['tnum_folds']:>8} | {st['tnum_mask_elim']:>8} | {st['sbbv_versions']:>4} | "
                     f"{st['dead_cold_blocks_removed']:>7} | {st['dead_instructions_removed']:>8}"
                 )
             if args.rewrites_out:
