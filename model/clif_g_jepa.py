@@ -1238,56 +1238,72 @@ def canonicalize_clif_v2(clif_ir: str) -> CanonicalClif:
             containing.sort()
             blk.loop_id = containing[0][1]
 
-    # ---- Cheap backward liveness approximation ---------------------------
-    block_uses: List[set] = []
-    block_defs: List[set] = []
-    for blk in canon_blocks:
-        defs: set = set()
-        uses: set = set()
+    # ---- Cheap backward liveness approximation (Python int bitsets) ------
+    val_to_bit: Dict[str, int] = {}
+
+    def _vbit(name: str) -> int:
+        b = val_to_bit.get(name)
+        if b is None:
+            b = 1 << len(val_to_bit)
+            val_to_bit[name] = b
+        return b
+
+    block_uses: List[int] = [0] * nb
+    block_defs: List[int] = [0] * nb
+    for idx, blk in enumerate(canon_blocks):
+        defs = 0
+        uses = 0
         for pname, _ty in blk.params:
-            defs.add(pname)
+            defs |= _vbit(pname)
         for inst in blk.instructions:
             for v in inst.used_values:
-                if v not in defs:
-                    uses.add(v)
+                vb = _vbit(v)
+                if not (defs & vb):
+                    uses |= vb
             for r in inst.results:
-                defs.add(r)
-        block_uses.append(uses)
-        block_defs.append(defs)
+                defs |= _vbit(r)
+        block_uses[idx] = uses
+        block_defs[idx] = defs
 
-    live_in: List[set] = [set() for _ in range(nb)]
-    live_out: List[set] = [set() for _ in range(nb)]
-    max_iters = max(8, min(64, nb + 2))
+    live_in: List[int] = [0] * nb
+    live_out: List[int] = [0] * nb
+    max_iters = 8 if nb > 512 else max(8, min(64, nb + 2))
+    succ_ids = [
+        [e.target for e in blk.successors if 0 <= e.target < nb]
+        for blk in canon_blocks
+    ]
     if nb > 0:
         for _it in range(max_iters):
             changed = False
             for idx in range(nb - 1, -1, -1):
-                out_set: set = set()
-                for e in canon_blocks[idx].successors:
-                    if 0 <= e.target < nb:
-                        out_set |= live_in[e.target]
-                in_set = block_uses[idx] | (out_set - block_defs[idx])
-                if out_set != live_out[idx] or in_set != live_in[idx]:
-                    live_out[idx] = out_set
-                    live_in[idx] = in_set
+                out_bits = 0
+                for t in succ_ids[idx]:
+                    out_bits |= live_in[t]
+                in_bits = block_uses[idx] | (out_bits & ~block_defs[idx])
+                if out_bits != live_out[idx] or in_bits != live_in[idx]:
+                    live_out[idx] = out_bits
+                    live_in[idx] = in_bits
                     changed = True
             if not changed:
                 break
 
     for idx, blk in enumerate(canon_blocks):
-        blk.live_in_count = len(live_in[idx])
-        blk.live_out_count = len(live_out[idx])
-        live = set(live_out[idx])
-        peak = len(live)
+        li_cnt = live_in[idx].bit_count()
+        lo_cnt = live_out[idx].bit_count()
+        blk.live_in_count = li_cnt
+        blk.live_out_count = lo_cnt
+        live = live_out[idx]
+        peak = lo_cnt
         for inst in reversed(blk.instructions):
             for r in inst.results:
-                live.discard(r)
+                live &= ~val_to_bit[r]
             for v in inst.used_values:
-                live.add(v)
-            if len(live) > peak:
-                peak = len(live)
-        if len(live_in[idx]) > peak:
-            peak = len(live_in[idx])
+                live |= val_to_bit[v]
+            cur_cnt = live.bit_count()
+            if cur_cnt > peak:
+                peak = cur_cnt
+        if li_cnt > peak:
+            peak = li_cnt
         blk.peak_live_values = peak
 
     # ---- Canonical header / text assembly --------------------------------

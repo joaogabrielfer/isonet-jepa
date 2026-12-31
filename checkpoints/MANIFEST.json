@@ -344,6 +344,27 @@
           "size_bytes": 17763787,
           "sha256": "9969bb27f97ea968f5aaac601d316d01a0269a67b70e201db9ccbfcdd3d05f8d",
           "note": "Local $0 v5.5 Rootstock-1B CLIF-G-JEPA (d=256, Depth Growth 2->4 CFG layers at step 300, Muon 2D + AdamW 50% state ratio, WSD linear-to-0 + EMA 0.999, BF16, 603.6 MiB peak VRAM on 6GB RTX 3050, 62.2s total on 4,000 General + 1,595 fresh Milo 132e1e6 CLIF fns): unseen val (n=820) code_bytes pairwise acc 98.74% (log MAE 0.156), num_branches 99.24% (EMA), high_impact AUROC 0.9898 / acc 97.20% / F1 0.9512, IDM exact-match 55.56% (11.8x old AdamW!) / bit acc 92.47%, eff_rank 20.24, dead_dims 0.0000"
+        },
+        "clif_g_jepa_v55_384": {
+          "local_path": "checkpoints/v5/clif_g_jepa_v55_384.pt",
+          "size_bytes": 67673131,
+          "sha256": "cebbab635c9364fb71efc3eb3120ef49a78fe83b4060c657642a57ea18b22af1",
+          "params": 16902095,
+          "note": "Full $0 local 16.9M v5.5 Rootstock-1B CLIF-G-JEPA (d=384, n_heads=8, d_ff=1536, block_layers=4, Depth Growth 2->4 CFG layers at step 750, Muon 2D + AdamW 0.528 state ratio, WSD linear-to-0 pre-decay@1200 + EMA 0.997, BF16 + activation checkpointing, 743.1 MiB peak VRAM on 6GB RTX 3050, 315.4s / 1,500 steps on 22,179 unique CLIF fns = 19,016 General + 3,198 balanced Milo 132e1e6): unseen val (n=3,290) code_bytes 99.41% (MAE 0.121), num_branches 99.87% (MAE 0.107), num_insts 99.55%, peak_live 98.53%, high_impact AUROC 0.9961 / acc 98.02% / F1 0.9411, IDM exact-match 84.56% (18x old AdamW!) / bit acc 98.08%, eff_rank 30.61, mean_pair_cos 0.2447, dead_dims 0.0000; 600 completely held-out sqlite_main fns: AUROC 0.9993, acc 99.33%, IDM exact 69.50% (96.67% bit)"
+        },
+        "clif_g_jepa_v55_384_ema": {
+          "local_path": "checkpoints/v5/clif_g_jepa_v55_384_ema.pt",
+          "size_bytes": 67673899,
+          "sha256": "360d35cf540c87b5b0b32ca0ab89f36ba323b87e81eadfdad605882502289cc5",
+          "params": 16902095,
+          "note": "EMA (0.997) companion weights of clif_g_jepa_v55_384.pt: unseen val (n=3,290) code_bytes 99.46%, num_branches 99.86%, high_impact AUROC 0.9970 / acc 98.27% / F1 0.9476, IDM exact 79.25% / bit 97.29%, eff_rank 28.19, dead_dims 0.0000; held-out sqlite_main (n=600) AUROC 0.9988 / acc 99.50%"
+        },
+        "clif_g_jepa_v55_384_hw": {
+          "local_path": "checkpoints/v5/clif_g_jepa_v55_384_hw.pt",
+          "size_bytes": 67675003,
+          "sha256": "95330cd737bc66afc30b25fbbd24b7329ef946e6ac7be1f187a102d9b22dd662",
+          "params": 16902095,
+          "note": "Hardware-DPO fine-tuned clif_g_jepa_v55_384.pt (frozen backbone, 120 steps on 124 real P-core select-vs-no_select preference pairs from Milo 132e1e6, impact_mae 0.379->0.161, brmiss_mae 0.203->0.058, cost_mae 1.075->0.399, dead_dims 0.0000): drives Rust verifier clif-opt --per-fn-config in hw_dpo mode with 0 warnings, 100% identical stdout, 0 regressions across all 7 Milo 132e1e6 benchmarks, and 6/7 head-to-head P-core cycle wins over static rust_v51+nat (chess_fast +11.58%, chess_main +8.47%, nbody_fast +5.89%, bzip2_main +3.94% / -174.0 KiB, json_fast +2.75%, inflate_fast +2.22% / -23.7 KiB, sqlite_main +0.07% / -987.0 KiB)"
         }
       },
       "benchmarks": {

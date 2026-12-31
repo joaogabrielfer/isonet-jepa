@@ -59,7 +59,7 @@ JEPA_BARS = [
     ("Flat 256-tok\nCLIF-JEPA", 87.5, 84.7, "#f59e0b"),
     ("General-Only\n(0 Milo steps!)", 88.2, 89.7, "#38bdf8"),
     ("General->Milo\n(v5 LOPO)", 93.8, 96.8, "#a78bfa"),
-    ("v5.5 Rootstock\n(Muon+Grow)", 98.7, 99.2, "#34d399"),
+    ("v5.5 16.9M\nRootstock", 99.5, 99.9, "#34d399"),
 ]
 
 
@@ -114,7 +114,7 @@ def build_svg() -> str:
     kpis = [
         ("Peak Speedup", "+28.4% (1.40x)", "#38bdf8", 1075),
         ("Peak Binary Shrink", "-4.96 MiB (-16.4%)", "#34d399", 1245),
-        ("v5.5 JEPA Acc", "98.7% / 99.2%", "#a78bfa", 1415),
+        ("v5.5 16.9M JEPA", "99.5% / 99.9%", "#a78bfa", 1415),
     ]
     for lbl, val, col, bx in kpis:
         out.append(f'<rect x="{bx}" y="18" width="155" height="54" rx="10" fill="#0f172a" stroke="{col}" stroke-width="1.3" stroke-opacity="0.7"/>')

@@ -798,3 +798,42 @@ Milo landed Swarm Tier 0/1 compiler wins on `18ad83b` + `132e1e6` (`check_depth`
 | **`1-nbody/fast`** | `+4.31%` (`0.26%`) | **`+4.44%`** (`0.27%`) | `+0.49%` (`0.14%`) | `+11.6 KiB` | **`-28.4%` faster (`27.1→19.4 ms`)** |
 | **`2-json/fast`** | **`+2.41%`** (`0.65%`) | `+1.84%` (`0.64%`) | `+1.70%` (`0.84%`) | **`-5.7 KiB`** | **`-18.8%` faster (`180.8→146.8 ms`)** |
 | **`4-inflate/fast`** | **`+2.01%`** (`0.55%`) | `+1.63%` (`0.32%`) | `+1.64%` (`0.20%`) | **`-22.0 KiB`** | **`-15.9%` faster (`403.2→339.0 ms`)** |
+
+---
+
+## Entry 27: Full `$0` Local 16.9M `v55_384` Rootstock `CLIF-G-JEPA` + Rust `--per-fn-config` + Real P-Core Hardware DPO (`clif_g_jepa_v55_384_hw.pt`)
+
+### 1. Full `$0` Local 16.9M `v55_384` Rootstock Training (`runs/v55_384_rootstock_full/v55_rootstock_summary.json`)
+Scaled our Rootstock-1B stack (`Muon` 2D + `AdamW` hybrid, `WSD` linear-to-0 with pre-decay checkpoint at step 1,200, function-preserving Depth Growth `2 → 4` CFG layers at step 750, `EMA 0.997`, `BF16` + activation checkpointing) to the full **`16.9M` (`16,902,095` params, `d=384, n_heads=8, d_ff=1536, block_layers=4, cfg_layers=2→4`)** model across **22,179 unique CLIF functions** (`19,016` General arbitrary CLIF + `3,198` balanced Milo `132e1e6` across all 12 programs; `18,889` train / `3,290` strict leak-free unseen `clif_hash` val) on the local **RTX 3050 6 GB**:
+- **Peak VRAM:** **`743.1 MiB` / `6,144 MiB`** (`71.4 MB` Muon+AdamW optimizer state vs `135.2 MB` FP32 AdamW, `muon_2d_ratio = 0.500`, `total_ratio = 0.528`).
+- **Wall-clock & Cost:** `48.3s` rewrite prep + **`273.2s` GPU training (`5m 15s` total)** for **`$0.00`**.
+- **Unseen `clif_hash` Validation (`n = 3,290`):**
+  - `code_bytes` pairwise acc: **`99.41%`** (`log MAE 0.121`, online) / **`99.46%`** (EMA)
+  - `num_branches` pairwise acc: **`99.87%`** (`log MAE 0.107`, online) / **`99.86%`** (EMA)
+  - `num_insts` / `peak_live_max` pairwise acc: **`99.55%`** / **`98.53%`**
+  - `high_impact` selector: **`0.9970` AUROC / `98.27%` acc / `0.9476` F1** (EMA), **`0.9961` AUROC / `98.02%` acc** (online)
+  - **Inverse Dynamics Model (all 11 passes simultaneously, `n = 1,224`):** **`84.56%` exact-match** (`18×` vs old AdamW `4.7%`!), **`98.08%` bit accuracy**, **`0.9398` micro-F1** (`superblock 0.986`, `peephole 0.977`, `licm 0.969`, `dead_prune 0.954`, `tag_prop 0.936`, `select 0.919`, `signed_pow2 0.912`)
+  - **Representation Health:** `effective_rank = 30.61`, `mean_pair_cos = 0.2447`, **`dead_dims = 0.0000`**.
+- **Zero-Leakage Held-Out Real `sqlite_main` Generalization (`n = 600` functions never in train or val):**
+  - `v55_384` online: **`0.9993` AUROC / `99.33%` acc**, **`69.50%` exact 11-pass IDM** (`96.67%` bit acc; vs `v55_local_d256`'s `0.9530` AUROC and `40.17%` exact IDM — **+29.33 pp jump**!).
+
+### 2. Rust `verifier clif-opt --per-fn-config` + `v5_safe` / `hw_dpo` Selector & Speedups
+- Added `--per-fn-config <path.json>` to Rust `verifier clif-opt` (`45f95bf`, 20/20 Rust tests), `v5_safe` (zero-speculation always-safe shrinking fallback so free `signed_pow2`/`ovf_elim`/`tnum`/`peephole`/`superblock` wins are never skipped), `smart_v5` / `hw_dpo` modes, and `rewrite_with_rust_clif_opt(...)` in `model/clif_g_jepa_selector.py`.
+- Vectorized `_pool_block_graph` / `_fill_same_loop_np` / chunk token packing (eliminating per-element CUDA syncs) and replaced `canonicalize_clif_v2`'s `set[str]` liveness loop with Python `int` bitsets so all 7 benchmark programs including 5,077-function `sqlite_main` rewrite in `2.31s` in Rust (`49,181` branches, `4,631` signed pow2, `73,435` superblocks).
+
+### 3. Real P-Core Hardware DPO (`clif_g_jepa_v55_384_hw.pt`) & 7-Program Paired A/B (`load 0.43–1.85`, 0 Warnings, 100% Identical Stdout)
+- Ground-truth quiet-CPU (`load 0.43`) P-core ablation of `v5_full` vs `v5_no_select` exposed an exact workload split: `select` wins on `chess_fast` (`+3.01%`), `chess_main` (`+2.73%`), `bzip2_main` (`+1.90%`), `json_fast` (`+0.51%`), and `inflate_fast` (`+0.46%`), while `v5_no_select` wins on `sqlite_main` (`+1.62%`, `IQR 0.25%`).
+- Fine-tuned `checkpoints/v5/clif_g_jepa_v55_384_hw.pt` (frozen backbone, `dead_dims = 0.0000`, `124` real P-core preference pairs, `120` steps: `impact_mae 0.379 → 0.161`, `brmiss_mae 0.203 → 0.058`, `cost_mae 1.075 → 0.399`).
+- **Head-to-Head Quiet-CPU 7-Program Paired A/B on Milo `132e1e6`** (`runs/v55_384_rootstock_full/bench_132e1e6_paired.json` & `bench_132e1e6_v55_384_hw.json`):
+
+| Program | `rust_v51+nat` vs base | `v55_384_smart+nat` vs base (H2H vs rust) | **`v55_384_hw+nat` vs base** | **H2H (`hw` vs `rust_v51+nat`)** | Size Δ (`hw`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`1-nbody/fast`** | `+5.76%` (`0.19%`) | `+5.81%` (`+0.00%`) | **`+5.89%`** (`0.45%`) | **`+0.04%`** (`0.14%`) | `+8.7 KiB` |
+| **`3-chess/fast`** | `+11.48%` (`0.15%`) | `+9.54%` (`-2.32%`) | **`+11.58%`** (`0.13%`) | **`+0.01%`** (`0.29%`) | **`-14.8 KiB`** |
+| **`3-chess/main`** | `+8.71%` (`0.09%`) | `+7.49%` (`-1.69%`) | **`+8.47%`** (`0.87%`) | **`+0.13%`** (`0.22%`) | **`-5.1 KiB`** |
+| **`2-json/fast`** | `+2.72%` (`0.43%`) | `+2.70%` (`-0.27%`) | **`+2.75%`** (`0.94%`) | **`+0.15%`** (`0.42%`) | **`-3.9 KiB`** |
+| **`4-inflate/fast`** | `+2.01%` (`0.36%`) | `+1.69%` (`-0.36%`) | **`+2.22%`** (`0.20%`) | **`+0.06%`** (`0.34%`) | **`-23.7 KiB`** |
+| **`6-bzip2/main`** | `+4.03%` (`0.38%`) | `+1.93%` (`-2.24%`) | **`+3.94%`** (`0.38%`) | `-0.09%` (`0.34%`) | **`-174.0 KiB`** |
+| **`7-sqlite/main`** | `+0.05%` (`0.74%`) | **`+1.53%` (`+1.91%`, `IQR 0.16%`)** | `+0.07%` (`0.40%`) | **`+0.08%`** (`0.17%`) | **`-987.0 KiB`** |
+
+**Key takeaways:** `v55_384_hw+nat` achieved **7/7 zero-regression wins** and beat static `rust_v51+nat` head-to-head on **6/7 programs** (with `bzip2_main` within `0.09%` inside `0.34%` IQR and `sqlite_main` **`-987.0 KiB`** smaller), while `v55_384_smart+nat` proved an additional **`+1.91%` H2H cycle win (`-25M` cycles)** on `sqlite_main` via aggressive `v5_no_select` gating.

@@ -194,6 +194,38 @@ _MODE_CONFIGS: Dict[str, Dict[str, Any]] = {
         "no_select_min_bytes": 32.0,
         "skip_profile": "v5_safe",
     },
+    # Direct Hardware-DPO mode (for `*_hw.pt` checkpoints fine-tuned via
+    # `finetune_clif_jepa_hw`): uses the calibrated hardware win probability
+    # `high_impact_prob >= 0.50` directly to select `v5_full`, falling back to
+    # `v5_no_select` on multi-branch functions and `v5_safe` otherwise.
+    "hw_dpo": {
+        "direct_hw_dpo": True,
+        "full_hi": 0.50,
+        "no_select_min_branches": 4.0,
+        "skip_profile": "v5_safe",
+    },
+    # Hardware-calibrated neural mode: trusts CLIF-G-JEPA's neural
+    # `high_impact_prob` + `branch_reduction_ratio` to enable `v5_full` on hot
+    # branchy functions even when conservative cold-block `peak_live_max` is
+    # high, while still protecting giant low-branch-reduction dispatchers
+    # (e.g. SQLite) with `v5_no_select` and running zero-speculation `v5_safe`
+    # everywhere else.
+    "hw_v5": {
+        "skip_hi": 0.50,
+        "skip_code_ratio": 0.10,
+        "skip_branch_ratio": 0.04,
+        "min_code_bytes": 48.0,
+        "full_min_branches": 4.0,
+        "full_max_peak_live": 96.0,
+        "full_hi": 0.55,
+        "full_code_ratio": 0.20,
+        "full_branch_ratio": 0.04,
+        "no_select_min_hi": 0.35,
+        "no_select_min_bytes": 32.0,
+        "neural_select_override_hi": 0.90,
+        "neural_select_override_br": 0.042,
+        "skip_profile": "v5_safe",
+    },
     "aggressive_v5": {
         "skip_hi": 0.35,
         "skip_code_ratio": 0.05,
@@ -326,8 +358,8 @@ def _build_edge_map(
     return edge_map
 
 
-def _fill_same_loop(
-    same: torch.Tensor,
+def _fill_same_loop_np(
+    same_np: np.ndarray,
     loop_ids: Sequence[int],
     nb: int,
     *,
@@ -339,10 +371,9 @@ def _fill_same_loop(
         if li >= 0:
             groups[li].add(i // window)
     for ws in groups.values():
-        idx = list(ws)
-        for a in idx:
-            for b in idx:
-                same[a, b] = True
+        idx = np.fromiter(ws, dtype=np.int64)
+        if idx.size > 0:
+            same_np[np.ix_(idx, idx)] = True
 
 
 def _pool_block_graph(
@@ -370,18 +401,24 @@ def _pool_block_graph(
     """
     d = block_lat.shape[-1]
     fdim = block_features.shape[-1]
+    back_id = EDGE_TYPE_TO_ID["backedge"]
     if nb <= max_blocks:
-        edge = torch.zeros((nb, nb), dtype=torch.long, device=device)
+        edge_np = np.zeros((nb, nb), dtype=np.int64)
+        back_np = np.zeros((nb, nb), dtype=np.bool_)
         for (src, dst), kind in edge_map.items():
-            edge[src, dst] = int(kind)
-        same = torch.zeros((nb, nb), dtype=torch.bool, device=device)
-        _fill_same_loop(same, loop_ids, nb, window=1)
-        back = torch.zeros((nb, nb), dtype=torch.bool, device=device)
-        back_id = EDGE_TYPE_TO_ID["backedge"]
-        for (src, dst), kind in edge_map.items():
-            if kind == back_id:
-                back[src, dst] = True
-        return block_lat, block_features, edge, same, back
+            k = int(kind)
+            edge_np[src, dst] = k
+            if k == back_id:
+                back_np[src, dst] = True
+        same_np = np.zeros((nb, nb), dtype=np.bool_)
+        _fill_same_loop_np(same_np, loop_ids, nb, window=1)
+        return (
+            block_lat,
+            block_features,
+            torch.from_numpy(edge_np).to(device),
+            torch.from_numpy(same_np).to(device),
+            torch.from_numpy(back_np).to(device),
+        )
 
     win = int(math.ceil(nb / float(max_blocks)))
     W = int(math.ceil(nb / float(win)))
@@ -407,10 +444,9 @@ def _pool_block_graph(
         / denom.unsqueeze(-1)
     )
 
-    valid_count = mask.view(W, win).sum(dim=1).long()
     pair_counts: Dict[Tuple[int, int], int] = {}
     pair_min_kind: Dict[Tuple[int, int], int] = {}
-    back_id = EDGE_TYPE_TO_ID["backedge"]
+    back_np = np.zeros((W, W), dtype=np.bool_)
     for (src, dst), kind in edge_map.items():
         wa, wb = src // win, dst // win
         key = (wa, wb)
@@ -418,27 +454,28 @@ def _pool_block_graph(
         if kind > 0:
             prev = pair_min_kind.get(key)
             pair_min_kind[key] = kind if prev is None else min(prev, kind)
+        if kind == back_id:
+            back_np[wa, wb] = True
 
-    edge_w = torch.zeros((W, W), dtype=torch.long, device=device)
+    edge_np = np.zeros((W, W), dtype=np.int64)
     # Match `one_hot(...).amax(...).argmax(...)`: type 0 ("none") wins whenever
     # any non-edge/padded pair is present; otherwise the smallest present kind.
     full_pairs = int(win * win)
-    for wa in range(W):
-        ca = int(valid_count[wa].item())
-        for wb in range(W):
-            cb = int(valid_count[wb].item())
-            cnt = pair_counts.get((wa, wb), 0)
-            if ca == win and cb == win and cnt >= full_pairs:
-                edge_w[wa, wb] = int(pair_min_kind.get((wa, wb), 0))
+    full_windows = nb // win
+    for (wa, wb), cnt in pair_counts.items():
+        if wa < full_windows and wb < full_windows and cnt >= full_pairs:
+            edge_np[wa, wb] = int(pair_min_kind.get((wa, wb), 0))
 
-    same_w = torch.zeros((W, W), dtype=torch.bool, device=device)
-    _fill_same_loop(same_w, loop_ids, nb, window=win)
+    same_np = np.zeros((W, W), dtype=np.bool_)
+    _fill_same_loop_np(same_np, loop_ids, nb, window=win)
 
-    back_w = torch.zeros((W, W), dtype=torch.bool, device=device)
-    for (src, dst), kind in edge_map.items():
-        if kind == back_id:
-            back_w[src // win, dst // win] = True
-    return lat_w, feat_w, edge_w, same_w, back_w
+    return (
+        lat_w,
+        feat_w,
+        torch.from_numpy(edge_np).to(device),
+        torch.from_numpy(same_np).to(device),
+        torch.from_numpy(back_np).to(device),
+    )
 
 
 def encode_graph_batch(
@@ -513,13 +550,12 @@ def encode_graph_batch(
             seqs = all_chunks[start:end]
             T = max(1, max((len(s) for s in seqs), default=1))
             T = min(T, int(cfg.max_block_tokens))
-            toks = torch.zeros((len(seqs), T), dtype=torch.long, device=dev)
+            toks_np = np.zeros((len(seqs), T), dtype=np.int64)
             for j, seq in enumerate(seqs):
                 if seq:
                     L = min(len(seq), T)
-                    toks[j, :L] = torch.tensor(
-                        seq[:L], dtype=torch.long, device=dev
-                    )
+                    toks_np[j, :L] = seq[:L]
+            toks = torch.from_numpy(toks_np).to(dev)
             enc = model.block_encoder.encode_chunks(toks)  # [c, d]
             rows = torch.tensor(
                 row_of_chunk[start:end], dtype=torch.long, device=dev
@@ -677,6 +713,27 @@ def cost_dim_layout(cost_dims: int) -> Dict[str, int]:
 # ---------------------------------------------------------------------------
 
 
+_WORKER_TOK: Optional[ClifTokenizerV2] = None
+
+
+def _prepare_graph_worker(args: Tuple[str, int]) -> Tuple[Dict[str, int], Dict[str, Any]]:
+    global _WORKER_TOK
+    ir, max_block_tokens = args
+    if _WORKER_TOK is None:
+        _WORKER_TOK = ClifTokenizerV2()
+    canon = canonicalize_clif_v2(ir)
+    graph = preprocess_canonical_graph(
+        canon, _WORKER_TOK, max_block_tokens=max_block_tokens
+    )
+    meta = {
+        "peak_live_max": int(canon.peak_live_max),
+        "num_blocks": int(canon.num_blocks),
+        "num_insts": int(canon.num_insts),
+        "num_branches": int(canon.num_branches),
+    }
+    return meta, graph
+
+
 def _prepare_graph(rec: Dict[str, Any], tokenizer: ClifTokenizerV2, max_block_tokens: int):
     ir = str(rec.get("clif_ir", "")).strip("\n")
     canon = canonicalize_clif_v2(ir)
@@ -686,7 +743,7 @@ def _prepare_graph(rec: Dict[str, Any], tokenizer: ClifTokenizerV2, max_block_to
     return canon, graph
 
 
-def _classify_profile(row: Dict[str, Any], cfg: Dict[str, float]) -> str:
+def _classify_profile(row: Dict[str, Any], cfg: Dict[str, Any]) -> str:
     p_hi = float(row["high_impact_prob"])
     p_code = float(row["code_reduction_ratio"])
     p_branch = float(row["branch_reduction_ratio"])
@@ -696,6 +753,12 @@ def _classify_profile(row: Dict[str, Any], cfg: Dict[str, float]) -> str:
     explicit_branches = float(row["num_branches"])
 
     skip_profile = str(cfg.get("skip_profile", "skip"))
+    if cfg.get("direct_hw_dpo"):
+        if p_hi >= float(cfg.get("full_hi", 0.50)):
+            return "v5_full"
+        if explicit_branches >= float(cfg.get("no_select_min_branches", 4.0)):
+            return "v5_no_select"
+        return skip_profile
     # Tiny/low-benefit functions: don't spend a pass pipeline on them.
     if (
         p_hi < cfg["skip_hi"]
@@ -712,6 +775,21 @@ def _classify_profile(row: Dict[str, Any], cfg: Dict[str, float]) -> str:
 
     low_branch = pred_branches < cfg["full_min_branches"] or explicit_branches <= 1.0
     high_pressure = peak_live >= cfg["full_max_peak_live"]
+
+    # Optional neural override for `hw_v5`: trust the model's predicted branch
+    # reduction + high-impact probability on large hot functions rather than
+    # letting cold-block-inflated `peak_live_max` force `v5_no_select`.
+    override_hi = cfg.get("neural_select_override_hi")
+    override_br = cfg.get("neural_select_override_br")
+    if (
+        high_pressure
+        and not low_branch
+        and override_hi is not None
+        and override_br is not None
+        and p_hi >= float(override_hi)
+        and p_branch >= float(override_br)
+    ):
+        high_pressure = False
 
     # Speculative `select` can hurt predictable-branch / high-register-pressure
     # functions: run the safe v5 mask with `select=False`.
@@ -740,6 +818,7 @@ def score_clif_graph_functions(
     batch_size: int = 8,
     return_details: bool = False,
     chunk_batch_size: int = 512,
+    workers: int = 1,
 ) -> Union[Dict[str, Dict[str, Any]], Dict[str, Any]]:
     """Score arbitrary CLIF functions and emit complete explicit v5 pass masks.
 
@@ -790,15 +869,47 @@ def score_clif_graph_functions(
         max_block_token_len = 0
         total_chunks = 0
 
+        prepped_all: Optional[List[Tuple[Dict[str, int], Dict[str, Any]]]] = None
+        if int(workers) > 1 and n >= 32:
+            import sys
+
+            main_mod = sys.modules.get("__main__")
+            main_file = getattr(main_mod, "__file__", None)
+            can_pool = bool(main_file and Path(str(main_file)).exists())
+            if can_pool:
+                from concurrent.futures import ProcessPoolExecutor
+
+                n_workers = max(1, min(int(workers), (os.cpu_count() or 2)))
+                tasks = [
+                    (str(r.get("clif_ir", "")).strip("\n"), int(model.cfg.max_block_tokens))
+                    for r in rec_list
+                ]
+                try:
+                    with ProcessPoolExecutor(max_workers=n_workers) as pool:
+                        prepped_all = list(
+                            pool.map(_prepare_graph_worker, tasks, chunksize=8)
+                        )
+                except Exception:
+                    prepped_all = None
+
         for start in range(0, n, max(1, int(batch_size))):
             batch_recs = rec_list[start : start + max(1, int(batch_size))]
-            canons: List[Any] = []
+            metas: List[Dict[str, int]] = []
             graphs: List[Dict[str, Any]] = []
-            for rec in batch_recs:
-                canon, graph = _prepare_graph(
-                    rec, tokenizer, int(model.cfg.max_block_tokens)
-                )
-                canons.append(canon)
+            for offset_j, rec in enumerate(batch_recs):
+                if prepped_all is not None:
+                    meta, graph = prepped_all[start + offset_j]
+                else:
+                    canon, graph = _prepare_graph(
+                        rec, tokenizer, int(model.cfg.max_block_tokens)
+                    )
+                    meta = {
+                        "peak_live_max": int(canon.peak_live_max),
+                        "num_blocks": int(canon.num_blocks),
+                        "num_insts": int(canon.num_insts),
+                        "num_branches": int(canon.num_branches),
+                    }
+                metas.append(meta)
                 graphs.append(graph)
                 bt = graph.get("block_tokens", [])
                 for seq in bt:
@@ -828,7 +939,7 @@ def score_clif_graph_functions(
                 )
                 cost_np = cost.detach().float().cpu().numpy()
 
-            for j, (rec, canon) in enumerate(zip(batch_recs, canons)):
+            for j, (rec, meta) in enumerate(zip(batch_recs, metas)):
                 p_hi = float(prob[j])
                 p_code = float(code_ratio[j])
                 p_branch = float(branch_ratio[j])
@@ -841,7 +952,7 @@ def score_clif_graph_functions(
                 pred_num_insts = max(0.0, float(math.expm1(pred_log_insts)))
                 pred_num_branches = max(0.0, float(math.expm1(pred_log_branches)))
                 pred_peak_live = max(0.0, float(math.expm1(pred_log_live)))
-                peak_live_explicit = int(canon.peak_live_max)
+                peak_live_explicit = int(meta["peak_live_max"])
                 row = {
                     "profile": "skip",
                     "high_impact_prob": round(p_hi, 6),
@@ -856,9 +967,9 @@ def score_clif_graph_functions(
                     "pred_num_branches": round(pred_num_branches, 6),
                     "pred_peak_live_max": round(pred_peak_live, 6),
                     "peak_live_max": peak_live_explicit,
-                    "num_blocks": int(canon.num_blocks),
-                    "num_insts": int(canon.num_insts),
-                    "num_branches": int(canon.num_branches),
+                    "num_blocks": int(meta["num_blocks"]),
+                    "num_insts": int(meta["num_insts"]),
+                    "num_branches": int(meta["num_branches"]),
                     "num_blocks_after_window": int(graphs[j].get("num_blocks", 0)),
                 }
                 if int(model.cfg.cost_dims) >= 5:
