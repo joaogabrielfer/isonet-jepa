@@ -764,3 +764,37 @@ Verified independently across all 12 Milo programs (`baseline` vs `clif_v5` vs `
 - Implemented `verifier/src/clif_opt.rs` + `verifier/src/clif_certs.rs` + `verifier/tests/clif_opt_tests.rs` (`15/15` tests + full workspace + release build with **0 warnings**).
 - **20–36× faster corpus rewriting:** `./target/release/verifier clif-opt` rewrites all **`5,077` functions (`239 MB` JSONL)** of `sqlite_main.jsonl` in **`1.18s`** (vs `24.1s`–`42.7s` Python!), with `0` Cranelift warnings & `100%` identical stdout across all 6 real Milo programs (`131` real rewritten functions Z3 spot-checked: `0` `sat`).
 - **VeriISLE-style Offline Z3 Rule Certificates:** **`257/257`** parametric 64-bit `QF_ABV` rewrite templates proven `ProvenUnsat` once offline (`10.80s` total CPU) with deterministic Z3-free kernel verification in **`< 0.2 µs` in release** (rejecting 100% of forged witnesses).
+
+
+---
+
+## Entry 26 — Tandem Co-Design Payoff: Milo `132e1e6` + Rust `clif-opt` v5.1 (`1.96s` SQLite) + True 2-Stage Stacked Pipeline + `$0` Local v5.5 Rootstock `CLIF-G-JEPA` (`2026-12-31`)
+
+### 1. Rust `clif-opt` v5.1 Full Parity (`ae3d689`, `b0c2b10`)
+- Removed the 50 KB skip cap (now optimizes all `5,077` SQLite functions incl. 1.7 MB `sqlite::loop`!), added bounded SBBV-Lite, multi-param loop tag versioning, dynamic work-stealing queue, and `u2:`/`preserve_all` void-call stack/memory barriers (`19/19` tests + workspace + release build with **0 warnings**).
+- **SQLite `132e1e6` (`5,077` fns):** **`1.96s`** (`2.69s` incl. file write — **`16–22×` faster than Python**), removing **`49,694` branches**, **`4,631` signed pow2 `idiv`s**, **`73,913` superblocks**, and verifying **`12,842 / 12,842` offline Z3 rule certificates (`<1 µs` each)**!
+
+### 2. Size-Safe `m5_advisor.py` + True 2-Stage Stacked Pipeline (`a7bd9f0`, `model/stack_pipeline.py`) + `CLIF-G-JEPA` Selector & Modal v5 Trainer (`d5caa85`)
+- Eliminated `bzip2`'s `-O2` inlining bloat (`+1.59 MiB → +0.026%` plan-only, `-181.6 KiB` stacked) and fixed stale post-plan `clif_hash` misses (`100%` hit rate!).
+- Built [model/clif_g_jepa_selector.py](model/clif_g_jepa_selector.py) (`0.00%` UNK, `0.00%` truncation, `29.5 ms/fn` on RTX 3050) and resumable budget-capped [model/train_modal_clif_g_jepa.py](model/train_modal_clif_g_jepa.py) (`v5_base` 18M / `v5_large` 36M, `--local-dry-run` verified in `3.05s`).
+
+### 3. `$0` Local v5.5 Rootstock `CLIF-G-JEPA` on 6 GB RTX 3050 (`5d4c212`, `12a49dc`, `checkpoints/v5/clif_g_jepa_v55_rootstock.pt`)
+- Implemented [model/train_v55_rootstock.py](model/train_v55_rootstock.py) (`Muon` 2D + `AdamW` exact `50.0%` 2D optimizer-state reduction, `WSD` linear-to-0 + pre-decay checkpoint, `EMA 0.999`, bit-exact function-preserving Depth Growth `2 → 4` CFG layers, `BF16` + grad checkpointing).
+- Trained `600` steps on `4,000` General CLIF + `1,595` fresh Milo `132e1e6` CLIF in **`62.2 seconds`** using only **`603.6 MiB` peak VRAM** on RTX 3050 6 GB (`dead_dims = 0.0000`, `effective_rank = 20.24`):
+  - **`code_bytes` pairwise acc:** **`98.74%`** (`log_mae 0.156`)
+  - **`num_branches` pairwise acc:** **`99.24%`** (EMA)
+  - **`high_impact` selector:** **`0.9898` AUROC / `97.20%` acc / `0.9512` F1**
+  - **IDM exact-match action acc:** **`55.56%`** (`11.8×` vs old AdamW `4.69%`!) / **`92.47%` bit acc**
+
+### 4. Quiet-CPU 7-Program Full-Stack Paired A/B on Milo `132e1e6` (`runs/milo_132e1e6_full_stack_ab.json`, `load 0.91`, `0` Warnings, `100%` Identical Stdout Across All 20 Builds)
+Milo landed Swarm Tier 0/1 compiler wins on `18ad83b` + `132e1e6` (`check_depth` stub sharing, `colocated: true` helper trampolines, `readonly can_move` loads, cheaper `Value::free`, Float `PreserveAll` wrappers — cutting `sqlite` `-4.14 MiB` & `-17.6%`, `bzip2` `-15.3%`, `nbody_fast` `24→16 ms`). Stacking our **Rust `clif-opt` v5.1 + size-safe `m5_advisor` + v5.5 `CLIF-G-JEPA`** *on top of `132e1e6`* delivered **7/7 zero-regression additional speedups**:
+
+| Program | On Top of `132e1e6`: `rust_v51+nat` (IQR) | On Top of `132e1e6`: `true_stacked_v51` (IQR) | On Top of `132e1e6`: `v55_jepa+nat` (IQR) | Extra Size Δ vs `132e1e6` | **Cumulative vs Old `8eb6f26`** |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`7-sqlite/main`** | **`+1.41%`** (`5.16%`) | `+0.42%` (`0.34%`) | — | **`-936.4 KiB`** | **`-27.8%` faster (`482.9→348.8 ms`), `-4.96 MiB` (`-16.4%`)** |
+| **`6-bzip2/main`** | `+4.32%` (`0.17%`) | **`+6.53%`** (`0.45%`) | `+1.53%` (`1.13%`) | **`-172.2 KiB`** | **`-27.8%` faster (`526.9→380.2 ms`), `-867 KiB` (`-22.5%`)** |
+| **`3-chess/main`** | `+7.27%` (`0.31%`) | `+5.86%` (`0.33%`) | **`+7.37%`** (`0.37%`) | **`-5.0 KiB`** | **`-24.1%` faster (`270.0→205.0 ms`), `-375 KiB` (`-28.7%`)** |
+| **`3-chess/fast`** | `+11.54%` (`0.13%`) | **`+11.64%`** (`0.12%`) | `+10.04%` (`0.31%`) | **`-16.1 KiB`** | **`+11.6%` on `132e1e6`, `-401 KiB` (`-25.9%`)** |
+| **`1-nbody/fast`** | `+4.31%` (`0.26%`) | **`+4.44%`** (`0.27%`) | `+0.49%` (`0.14%`) | `+11.6 KiB` | **`-28.4%` faster (`27.1→19.4 ms`)** |
+| **`2-json/fast`** | **`+2.41%`** (`0.65%`) | `+1.84%` (`0.64%`) | `+1.70%` (`0.84%`) | **`-5.7 KiB`** | **`-18.8%` faster (`180.8→146.8 ms`)** |
+| **`4-inflate/fast`** | **`+2.01%`** (`0.55%`) | `+1.63%` (`0.32%`) | `+1.64%` (`0.20%`) | **`-22.0 KiB`** | **`-15.9%` faster (`403.2→339.0 ms`)** |

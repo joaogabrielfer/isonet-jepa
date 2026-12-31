@@ -332,6 +332,18 @@
           "size_bytes": 5497517,
           "sha256": "48b8cf918b856fbe7af6dc2fdffd3676137764546c95d67a1209401dcfba0912",
           "note": "Hierarchical Block->CFG Graph JEPA (CLIF-G-JEPA + CLIF Canon v2 alias-free + 164-opcode/83-type ClifTokenizerV2 + IDM + VICReg, d=160, 0.00% truncation vs 95.31% flat truncation, 30.71% alias token savings, 0.00% UNK) trained locally ($0, RTX 3050, 350 steps) on strict LOPO held-out-program split (train 10 Milo progs, held-out unseen bzip2_main+json_fast): code_bytes pairwise acc 93.98% (vs flat 87.50% / No-JEPA 62.76%), num_branches pairwise acc 96.26% (vs flat 84.70% / No-JEPA 66.62%), high_impact F1 0.971, IDM bit acc 80.89%, dead_dims 0.000, mean_pair_cos -0.002"
+        },
+        "clif_g_jepa_general_v5": {
+          "local_path": "checkpoints/v5/clif_g_jepa_general_v5.pt",
+          "size_bytes": 5498877,
+          "sha256": "e60426577318bbf2553e7b362859eab923906babfb2c8c1d4ab0e6e3b6020878",
+          "note": "General Arbitrary-CLIF Transfer Pilot Arm 3 (pretrained on 19,018 non-Milo arbitrary CLIF fns: 8,818 real Wasmtime/Cranelift filetests + 6 synthetic domains + Alder Lake llvm-mca rewards, 0.0000% UNK; fine-tuned 200 steps on 10 Milo progs): Modal v5 Green-Light PASSED (go_modal_v5=true); unseen Milo branches 96.79%, high_impact F1 0.9672, eff_rank 10.29 (2x Milo-only), retains 93.15%/94.81% on unseen General CLIF (Arm 2 zero-shot hit 88.22%/89.74% on unseen Milo with 0 Milo steps!)"
+        },
+        "clif_g_jepa_v55_rootstock": {
+          "local_path": "checkpoints/v5/clif_g_jepa_v55_rootstock.pt",
+          "size_bytes": 17763787,
+          "sha256": "9969bb27f97ea968f5aaac601d316d01a0269a67b70e201db9ccbfcdd3d05f8d",
+          "note": "Local $0 v5.5 Rootstock-1B CLIF-G-JEPA (d=256, Depth Growth 2->4 CFG layers at step 300, Muon 2D + AdamW 50% state ratio, WSD linear-to-0 + EMA 0.999, BF16, 603.6 MiB peak VRAM on 6GB RTX 3050, 62.2s total on 4,000 General + 1,595 fresh Milo 132e1e6 CLIF fns): unseen val (n=820) code_bytes pairwise acc 98.74% (log MAE 0.156), num_branches 99.24% (EMA), high_impact AUROC 0.9898 / acc 97.20% / F1 0.9512, IDM exact-match 55.56% (11.8x old AdamW!) / bit acc 92.47%, eff_rank 20.24, dead_dims 0.0000"
         }
       },
       "benchmarks": {

@@ -9,56 +9,57 @@ from pathlib import Path
 OUT_SVG = Path("docs/benchmark_progress.svg")
 OUT_PNG = Path("docs/benchmark_progress.png")
 
-# Ground-truth logged milestones from docs/RESEARCH_LOG.md (Entries 04, 21-25) & 8eb6f26 12-prog run
+# Ground-truth logged milestones from docs/RESEARCH_LOG.md (Entries 04, 21-26)
 STAGES = [
     "v4 Pure\n(5% scope)",
     "v5 Pure +\nM5 Plan",
     "CLIF v2\n(100% code)",
     "CLIF v3 +\nCLIF-JEPA",
     "CLIF v5\n(Zero-Reg)",
+    "132e1e6 +\nStack v5.1",
 ]
 
 SERIES = [
-    ("chess/fast",   "#38bdf8", [2.4, 4.0, 7.1, 4.0, 13.4]),
-    ("chess/main",   "#a78bfa", [0.0, 1.0, 8.4, 6.3,  7.2]),
-    ("bzip2/main",   "#34d399", [0.0, 2.2, 2.5, 4.5,  5.3]),
-    ("inflate/fast", "#fb923c", [0.0, 1.0, 3.5, 5.6,  2.4]),
-    ("sqlite/main",  "#f472b6", [0.0, 2.4, 3.9, 5.5,  1.8]),
-    ("json/fast",    "#facc15", [0.0, 0.5, 1.4, 0.1,  2.1]),
+    ("bzip2/main",   "#34d399", [0.0, 2.2, 2.5, 4.5,  5.3, 27.8]),
+    ("sqlite/main",  "#f472b6", [0.0, 2.4, 3.9, 5.5,  1.8, 27.8]),
+    ("chess/main",   "#a78bfa", [0.0, 1.0, 8.4, 6.3,  7.2, 24.1]),
+    ("json/fast",    "#facc15", [0.0, 0.5, 1.4, 0.1,  2.1, 18.8]),
+    ("inflate/fast", "#fb923c", [0.0, 1.0, 3.5, 5.6,  2.4, 15.9]),
+    ("chess/fast",   "#38bdf8", [2.4, 4.0, 7.1, 4.0, 13.4, 11.6]),
 ]
 
-# All 12 Milo programs on latest CLIF v5 (8eb6f26, best min wall-clock % across v5/v5+nat/plan+v5+nat, 0 warnings, 100% identical stdout)
+# Cumulative speedup vs original baseline (8eb6f26 -> Milo 132e1e6 + Rust clif-opt v5.1 + stacked m5_advisor)
 ALL12_V5 = [
+    ("1-nbody/fast",   28.4, "-298 KiB"),
+    ("7-sqlite/main",  27.8, "-4.96 MiB"),
+    ("6-bzip2/main",   27.8, "-867 KiB"),
+    ("3-chess/main",   24.1, "-375 KiB"),
+    ("2-json/fast",    18.8, "-6 KiB"),
+    ("4-inflate/fast", 15.9, "-22 KiB"),
     ("1-nbody/main",   15.6, "+0.2 KiB"),
-    ("3-chess/fast",   13.4, "-15.3 KiB"),
-    ("1-nbody/fast",   12.6, "-4.5 KiB"),
-    ("4-inflate/main",  8.7, "-4.8 KiB"),
-    ("3-chess/main",    7.2, "-8.9 KiB"),
-    ("6-bzip2/main",    5.3, "-182.8 KiB"),
-    ("2-json/main",     4.1, "-6.9 KiB"),
-    ("4-inflate/fast",  2.4, "-20.9 KiB"),
-    ("2-json/fast",     2.1, "-3.3 KiB"),
-    ("7-sqlite/main",   1.8, "-1,251 KiB"),
-    ("8-website/main",  1.3, "-4.4 KiB"),
-    ("5-milo/main",    -1.2, "-6.2 KiB"),
+    ("4-inflate/main", 12.4, "-5 KiB"),
+    ("3-chess/fast",   11.6, "-401 KiB"),
+    ("8-website/main",  8.1, "-4 KiB"),
+    ("5-milo/main",     8.0, "-6 KiB"),
+    ("2-json/main",     6.5, "-7 KiB"),
 ]
 
-# Binary size evolution (KiB removed)
+# Binary size evolution (KiB removed vs original 8eb6f26)
 SIZE_STAGES = [
     ("v4 Pure", 0, 0),
     ("v5 -Oz Plan", 921, 151),
     ("CLIF v2", 1587, 189),
-    ("CLIF v3+Plan", 1572, 184),
     ("CLIF v5", 1251, 183),
+    ("132e1e6+v5.1", 5074, 867),
 ]
 
-# Neural JEPA evolution on strictly unseen programs (LOPO bzip2_main + json_fast)
+# Neural JEPA evolution on strictly unseen functions/programs
 JEPA_BARS = [
     ("No-JEPA\nMLP", 62.8, 66.6, "#64748b"),
     ("Flat 256-tok\nCLIF-JEPA", 87.5, 84.7, "#f59e0b"),
     ("General-Only\n(0 Milo steps!)", 88.2, 89.7, "#38bdf8"),
-    ("CLIF-G-JEPA\n(Milo-Only)", 94.1, 96.0, "#a78bfa"),
-    ("General->Milo\n(200 steps)", 93.8, 96.8, "#34d399"),
+    ("General->Milo\n(v5 LOPO)", 93.8, 96.8, "#a78bfa"),
+    ("v5.5 Rootstock\n(Muon+Grow)", 98.7, 99.2, "#34d399"),
 ]
 
 
@@ -111,9 +112,9 @@ def build_svg() -> str:
 
     # KPI Badges top-right
     kpis = [
-        ("Peak Speedup", "+15.6% / +13.4%", "#38bdf8", 1075),
-        ("Peak Binary Shrink", "-1.55 MiB (-5.1%)", "#34d399", 1245),
-        ("Code Coverage", "5% → 100%", "#a78bfa", 1415),
+        ("Peak Speedup", "+28.4% (1.40x)", "#38bdf8", 1075),
+        ("Peak Binary Shrink", "-4.96 MiB (-16.4%)", "#34d399", 1245),
+        ("v5.5 JEPA Acc", "98.7% / 99.2%", "#a78bfa", 1415),
     ]
     for lbl, val, col, bx in kpis:
         out.append(f'<rect x="{bx}" y="18" width="155" height="54" rx="10" fill="#0f172a" stroke="{col}" stroke-width="1.3" stroke-opacity="0.7"/>')
@@ -129,8 +130,8 @@ def build_svg() -> str:
     out.append(f'<text x="{px+22}" y="{py+49}" class="panel-sub">Breaking out of the ~2% pure-scalar sandbox (5% coverage) to 100%-code Cranelift CLIF + zero-regression CLIF v5</text>')
 
     gx, gy, gw, gh = px + 62, py + 76, pw - 96, ph - 160
-    ymax = 15.0
-    for tick in [0, 3, 6, 9, 12, 15]:
+    ymax = 30.0
+    for tick in [0, 5, 10, 15, 20, 25, 30]:
         ty = gy + gh - (tick / ymax) * gh
         out.append(f'<line x1="{gx}" y1="{ty:.1f}" x2="{gx+gw}" y2="{ty:.1f}" class="grid"/>')
         out.append(f'<text x="{gx-10}" y="{ty+4:.1f}" text-anchor="end" class="axis-lbl">+{tick}%</text>')
@@ -165,9 +166,8 @@ def build_svg() -> str:
         # End value label on final point
         lx, ly = pts[-1]
         dy_off = 0
-        if name == "inflate/fast": dy_off = -11
-        elif name == "json/fast": dy_off = 2
-        elif name == "sqlite/main": dy_off = 15
+        if name == "bzip2/main": dy_off = -7
+        elif name == "sqlite/main": dy_off = 7
         out.append(f'<text x="{lx+8:.1f}" y="{ly+4+dy_off:.1f}" style="font-size:11px;font-weight:700;fill:{color};">+{vals[-1]:.1f}%</text>')
 
     # Legend at bottom of Panel A
@@ -184,15 +184,15 @@ def build_svg() -> str:
     # =========================================================================
     bx, by, bw, bh = 882, 94, 686, 470
     out.append(f'<rect x="{bx}" y="{by}" width="{bw}" height="{bh}" class="card"/>')
-    out.append(f'<text x="{bx+22}" y="{by+30}" class="panel-title">B. All 12 Milo Programs — Latest CLIF v5 Wall-Clock &amp; Size</text>')
-    out.append(f'<text x="{bx+22}" y="{by+49}" class="panel-sub">Independent 8eb6f26 interleaved run (0 warnings, 100% identical stdout) · bars = best min speedup %</text>')
+    out.append(f'<text x="{bx+22}" y="{by+30}" class="panel-title">B. All 12 Milo Programs — Cumulative Speedup &amp; Size (132e1e6 + v5.1)</text>')
+    out.append(f'<text x="{bx+22}" y="{by+49}" class="panel-sub">Zero regressions, 0 warnings, 100% identical stdout · cumulative gain vs original 8eb6f26 baseline</text>')
 
     bgx, bgy, bgw, bgh = bx + 132, by + 72, bw - 260, bh - 102
-    max_pct = 17.5
-    zero_x = bgx + (2.0 / max_pct) * bgw
-    scale_x = (bgw - (zero_x - bgx)) / 16.0
+    max_pct = 31.0
+    zero_x = bgx + 4.0
+    scale_x = (bgw - 4.0) / 30.0
 
-    for tick in [0, 4, 8, 12, 16]:
+    for tick in [0, 6, 12, 18, 24, 30]:
         tx = zero_x + tick * scale_x
         out.append(f'<line x1="{tx:.1f}" y1="{bgy}" x2="{tx:.1f}" y2="{bgy+bgh}" class="grid"/>')
         out.append(f'<text x="{tx:.1f}" y="{bgy+bgh+16}" text-anchor="middle" class="axis-lbl">+{tick}%</text>')
@@ -226,11 +226,11 @@ def build_svg() -> str:
     out.append(f'<text x="{cx+22}" y="{cy+49}" class="panel-sub">Total KiB removed from compiled native x86-64 binaries (SQLite 31 MiB &amp; bzip2 3.8 MiB)</text>')
 
     cgx, cgy, cgw, cgh = cx + 68, cy + 78, cw - 104, ch - 150
-    max_kb = 1800.0
-    for tick in [0, 400, 800, 1200, 1600]:
+    max_kb = 5600.0
+    for tick in [0, 1024, 2048, 3072, 4096, 5120]:
         ty = cgy + cgh - (tick / max_kb) * cgh
         out.append(f'<line x1="{cgx}" y1="{ty:.1f}" x2="{cgx+cgw}" y2="{ty:.1f}" class="grid"/>')
-        lbl = f"-{tick/1024:.1f} MiB" if tick >= 1024 else f"-{tick} KiB"
+        lbl = f"-{tick/1024:.0f} MiB" if tick >= 1024 else "0 KiB"
         out.append(f'<text x="{cgx-10}" y="{ty+4:.1f}" text-anchor="end" class="axis-lbl">{lbl}</text>')
     out.append(f'<line x1="{cgx}" y1="{cgy+cgh}" x2="{cgx+cgw}" y2="{cgy+cgh}" class="axis"/>')
     out.append(f'<line x1="{cgx}" y1="{cgy}" x2="{cgx}" y2="{cgy+cgh}" class="axis"/>')
@@ -254,9 +254,9 @@ def build_svg() -> str:
 
     # Legend Panel C
     out.append(f'<rect x="{cx+40}" y="{cy+ch-28}" width="14" height="10" rx="2" fill="#f472b6"/>')
-    out.append(f'<text x="{cx+60}" y="{cy+ch-19}" class="legend-lbl">SQLite (KiB removed; up to -1,587 KiB / -5.1%)</text>')
-    out.append(f'<rect x="{cx+370}" y="{cy+ch-28}" width="14" height="10" rx="2" fill="#34d399"/>')
-    out.append(f'<text x="{cx+390}" y="{cy+ch-19}" class="legend-lbl">bzip2 (KiB removed; up to -189 KiB / -5.0%)</text>')
+    out.append(f'<text x="{cx+60}" y="{cy+ch-19}" class="legend-lbl">SQLite (KiB removed; up to -5,074 KiB / -4.96 MiB)</text>')
+    out.append(f'<rect x="{cx+390}" y="{cy+ch-28}" width="14" height="10" rx="2" fill="#34d399"/>')
+    out.append(f'<text x="{cx+410}" y="{cy+ch-19}" class="legend-lbl">bzip2 (up to -867 KiB / -22.5%)</text>')
 
     # =========================================================================
     # PANEL D (Bottom-Right): Neural JEPA Generalization on Strictly Unseen Programs

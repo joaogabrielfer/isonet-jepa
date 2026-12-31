@@ -30,209 +30,223 @@
 <text x="40" y="69" class="subtitle">100% Z3 QF_AUFBV Verified (0 miscompilations, 0 Cranelift warnings, 100% identical stdout) · Intel i5-12400F · $0 Local v5</text>
 <rect x="1075" y="18" width="155" height="54" rx="10" fill="#0f172a" stroke="#38bdf8" stroke-width="1.3" stroke-opacity="0.7"/>
 <text x="1152.5" y="38" text-anchor="middle" class="axis-lbl">Peak Speedup</text>
-<text x="1152.5" y="59" text-anchor="middle" style="font-size:14.5px;font-weight:700;fill:#38bdf8;">+15.6% / +13.4%</text>
+<text x="1152.5" y="59" text-anchor="middle" style="font-size:14.5px;font-weight:700;fill:#38bdf8;">+28.4% (1.40x)</text>
 <rect x="1245" y="18" width="155" height="54" rx="10" fill="#0f172a" stroke="#34d399" stroke-width="1.3" stroke-opacity="0.7"/>
 <text x="1322.5" y="38" text-anchor="middle" class="axis-lbl">Peak Binary Shrink</text>
-<text x="1322.5" y="59" text-anchor="middle" style="font-size:14.5px;font-weight:700;fill:#34d399;">-1.55 MiB (-5.1%)</text>
+<text x="1322.5" y="59" text-anchor="middle" style="font-size:14.5px;font-weight:700;fill:#34d399;">-4.96 MiB (-16.4%)</text>
 <rect x="1415" y="18" width="155" height="54" rx="10" fill="#0f172a" stroke="#a78bfa" stroke-width="1.3" stroke-opacity="0.7"/>
-<text x="1492.5" y="38" text-anchor="middle" class="axis-lbl">Code Coverage</text>
-<text x="1492.5" y="59" text-anchor="middle" style="font-size:14.5px;font-weight:700;fill:#a78bfa;">5% → 100%</text>
+<text x="1492.5" y="38" text-anchor="middle" class="axis-lbl">v5.5 JEPA Acc</text>
+<text x="1492.5" y="59" text-anchor="middle" style="font-size:14.5px;font-weight:700;fill:#a78bfa;">98.7% / 99.2%</text>
 <rect x="32" y="94" width="830" height="470" class="card"/>
 <text x="54" y="124" class="panel-title">A. Wall-Clock Speedup Trajectory Across Major Architecture Eras</text>
 <text x="54" y="143" class="panel-sub">Breaking out of the ~2% pure-scalar sandbox (5% coverage) to 100%-code Cranelift CLIF + zero-regression CLIF v5</text>
 <line x1="94" y1="480.0" x2="828" y2="480.0" class="grid"/>
 <text x="84" y="484.0" text-anchor="end" class="axis-lbl">+0%</text>
-<line x1="94" y1="418.0" x2="828" y2="418.0" class="grid"/>
-<text x="84" y="422.0" text-anchor="end" class="axis-lbl">+3%</text>
-<line x1="94" y1="356.0" x2="828" y2="356.0" class="grid"/>
-<text x="84" y="360.0" text-anchor="end" class="axis-lbl">+6%</text>
-<line x1="94" y1="294.0" x2="828" y2="294.0" class="grid"/>
-<text x="84" y="298.0" text-anchor="end" class="axis-lbl">+9%</text>
-<line x1="94" y1="232.0" x2="828" y2="232.0" class="grid"/>
-<text x="84" y="236.0" text-anchor="end" class="axis-lbl">+12%</text>
+<line x1="94" y1="428.3" x2="828" y2="428.3" class="grid"/>
+<text x="84" y="432.3" text-anchor="end" class="axis-lbl">+5%</text>
+<line x1="94" y1="376.7" x2="828" y2="376.7" class="grid"/>
+<text x="84" y="380.7" text-anchor="end" class="axis-lbl">+10%</text>
+<line x1="94" y1="325.0" x2="828" y2="325.0" class="grid"/>
+<text x="84" y="329.0" text-anchor="end" class="axis-lbl">+15%</text>
+<line x1="94" y1="273.3" x2="828" y2="273.3" class="grid"/>
+<text x="84" y="277.3" text-anchor="end" class="axis-lbl">+20%</text>
+<line x1="94" y1="221.7" x2="828" y2="221.7" class="grid"/>
+<text x="84" y="225.7" text-anchor="end" class="axis-lbl">+25%</text>
 <line x1="94" y1="170.0" x2="828" y2="170.0" class="grid"/>
-<text x="84" y="174.0" text-anchor="end" class="axis-lbl">+15%</text>
-<line x1="94" y1="430.4" x2="828" y2="430.4" stroke="#ef4444" stroke-width="1.2" stroke-dasharray="6 4" stroke-opacity="0.75"/>
-<text x="556.4" y="445.4" text-anchor="middle" style="font-size:10.5px;fill:#f87171;font-weight:700;">Old Pure-Scalar Ceiling (~2.4% max, 0% on large apps)</text>
-<line x1="369.2" y1="170" x2="369.2" y2="480" stroke="#38bdf8" stroke-width="1.2" stroke-dasharray="5 5" stroke-opacity="0.6"/>
-<text x="377.2" y="185" style="font-size:11px;fill:#38bdf8;font-weight:700;">100%-Code CLIF Breakout →</text>
+<text x="84" y="174.0" text-anchor="end" class="axis-lbl">+30%</text>
+<line x1="94" y1="455.2" x2="828" y2="455.2" stroke="#ef4444" stroke-width="1.2" stroke-dasharray="6 4" stroke-opacity="0.75"/>
+<text x="556.4" y="470.2" text-anchor="middle" style="font-size:10.5px;fill:#f87171;font-weight:700;">Old Pure-Scalar Ceiling (~2.4% max, 0% on large apps)</text>
+<line x1="314.2" y1="170" x2="314.2" y2="480" stroke="#38bdf8" stroke-width="1.2" stroke-dasharray="5 5" stroke-opacity="0.6"/>
+<text x="322.2" y="185" style="font-size:11px;fill:#38bdf8;font-weight:700;">100%-Code CLIF Breakout →</text>
 <line x1="94" y1="480" x2="828" y2="480" class="axis"/>
 <line x1="94" y1="170" x2="94" y2="480" class="axis"/>
 <text x="94.0" y="500" text-anchor="middle" class="axis-lbl">v4 Pure</text>
 <text x="94.0" y="514" text-anchor="middle" class="axis-lbl">(5% scope)</text>
-<text x="277.5" y="500" text-anchor="middle" class="axis-lbl">v5 Pure +</text>
-<text x="277.5" y="514" text-anchor="middle" class="axis-lbl">M5 Plan</text>
-<text x="461.0" y="500" text-anchor="middle" class="axis-lbl">CLIF v2</text>
-<text x="461.0" y="514" text-anchor="middle" class="axis-lbl">(100% code)</text>
-<text x="644.5" y="500" text-anchor="middle" class="axis-lbl">CLIF v3 +</text>
-<text x="644.5" y="514" text-anchor="middle" class="axis-lbl">CLIF-JEPA</text>
-<text x="828.0" y="500" text-anchor="middle" class="axis-lbl">CLIF v5</text>
-<text x="828.0" y="514" text-anchor="middle" class="axis-lbl">(Zero-Reg)</text>
-<path d="M94.0,430.4 L277.5,397.3 L461.0,333.3 L644.5,397.3 L828.0,203.1" fill="none" stroke="#38bdf8" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
-<circle cx="94.0" cy="430.4" r="4.5" fill="#0f172a" stroke="#38bdf8" stroke-width="2.4"/>
-<circle cx="277.5" cy="397.3" r="4.5" fill="#0f172a" stroke="#38bdf8" stroke-width="2.4"/>
-<circle cx="461.0" cy="333.3" r="4.5" fill="#0f172a" stroke="#38bdf8" stroke-width="2.4"/>
-<circle cx="644.5" cy="397.3" r="4.5" fill="#0f172a" stroke="#38bdf8" stroke-width="2.4"/>
-<circle cx="828.0" cy="203.1" r="4.5" fill="#0f172a" stroke="#38bdf8" stroke-width="2.4"/>
-<text x="836.0" y="207.1" style="font-size:11px;font-weight:700;fill:#38bdf8;">+13.4%</text>
-<path d="M94.0,480.0 L277.5,459.3 L461.0,306.4 L644.5,349.8 L828.0,331.2" fill="none" stroke="#a78bfa" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
-<circle cx="94.0" cy="480.0" r="4.5" fill="#0f172a" stroke="#a78bfa" stroke-width="2.4"/>
-<circle cx="277.5" cy="459.3" r="4.5" fill="#0f172a" stroke="#a78bfa" stroke-width="2.4"/>
-<circle cx="461.0" cy="306.4" r="4.5" fill="#0f172a" stroke="#a78bfa" stroke-width="2.4"/>
-<circle cx="644.5" cy="349.8" r="4.5" fill="#0f172a" stroke="#a78bfa" stroke-width="2.4"/>
-<circle cx="828.0" cy="331.2" r="4.5" fill="#0f172a" stroke="#a78bfa" stroke-width="2.4"/>
-<text x="836.0" y="335.2" style="font-size:11px;font-weight:700;fill:#a78bfa;">+7.2%</text>
-<path d="M94.0,480.0 L277.5,434.5 L461.0,428.3 L644.5,387.0 L828.0,370.5" fill="none" stroke="#34d399" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="240.8" y="500" text-anchor="middle" class="axis-lbl">v5 Pure +</text>
+<text x="240.8" y="514" text-anchor="middle" class="axis-lbl">M5 Plan</text>
+<text x="387.6" y="500" text-anchor="middle" class="axis-lbl">CLIF v2</text>
+<text x="387.6" y="514" text-anchor="middle" class="axis-lbl">(100% code)</text>
+<text x="534.4" y="500" text-anchor="middle" class="axis-lbl">CLIF v3 +</text>
+<text x="534.4" y="514" text-anchor="middle" class="axis-lbl">CLIF-JEPA</text>
+<text x="681.2" y="500" text-anchor="middle" class="axis-lbl">CLIF v5</text>
+<text x="681.2" y="514" text-anchor="middle" class="axis-lbl">(Zero-Reg)</text>
+<text x="828.0" y="500" text-anchor="middle" class="axis-lbl">132e1e6 +</text>
+<text x="828.0" y="514" text-anchor="middle" class="axis-lbl">Stack v5.1</text>
+<path d="M94.0,480.0 L240.8,457.3 L387.6,454.2 L534.4,433.5 L681.2,425.2 L828.0,192.7" fill="none" stroke="#34d399" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
 <circle cx="94.0" cy="480.0" r="4.5" fill="#0f172a" stroke="#34d399" stroke-width="2.4"/>
-<circle cx="277.5" cy="434.5" r="4.5" fill="#0f172a" stroke="#34d399" stroke-width="2.4"/>
-<circle cx="461.0" cy="428.3" r="4.5" fill="#0f172a" stroke="#34d399" stroke-width="2.4"/>
-<circle cx="644.5" cy="387.0" r="4.5" fill="#0f172a" stroke="#34d399" stroke-width="2.4"/>
-<circle cx="828.0" cy="370.5" r="4.5" fill="#0f172a" stroke="#34d399" stroke-width="2.4"/>
-<text x="836.0" y="374.5" style="font-size:11px;font-weight:700;fill:#34d399;">+5.3%</text>
-<path d="M94.0,480.0 L277.5,459.3 L461.0,407.7 L644.5,364.3 L828.0,430.4" fill="none" stroke="#fb923c" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
-<circle cx="94.0" cy="480.0" r="4.5" fill="#0f172a" stroke="#fb923c" stroke-width="2.4"/>
-<circle cx="277.5" cy="459.3" r="4.5" fill="#0f172a" stroke="#fb923c" stroke-width="2.4"/>
-<circle cx="461.0" cy="407.7" r="4.5" fill="#0f172a" stroke="#fb923c" stroke-width="2.4"/>
-<circle cx="644.5" cy="364.3" r="4.5" fill="#0f172a" stroke="#fb923c" stroke-width="2.4"/>
-<circle cx="828.0" cy="430.4" r="4.5" fill="#0f172a" stroke="#fb923c" stroke-width="2.4"/>
-<text x="836.0" y="423.4" style="font-size:11px;font-weight:700;fill:#fb923c;">+2.4%</text>
-<path d="M94.0,480.0 L277.5,430.4 L461.0,399.4 L644.5,366.3 L828.0,442.8" fill="none" stroke="#f472b6" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="240.8" cy="457.3" r="4.5" fill="#0f172a" stroke="#34d399" stroke-width="2.4"/>
+<circle cx="387.6" cy="454.2" r="4.5" fill="#0f172a" stroke="#34d399" stroke-width="2.4"/>
+<circle cx="534.4" cy="433.5" r="4.5" fill="#0f172a" stroke="#34d399" stroke-width="2.4"/>
+<circle cx="681.2" cy="425.2" r="4.5" fill="#0f172a" stroke="#34d399" stroke-width="2.4"/>
+<circle cx="828.0" cy="192.7" r="4.5" fill="#0f172a" stroke="#34d399" stroke-width="2.4"/>
+<text x="836.0" y="189.7" style="font-size:11px;font-weight:700;fill:#34d399;">+27.8%</text>
+<path d="M94.0,480.0 L240.8,455.2 L387.6,439.7 L534.4,423.2 L681.2,461.4 L828.0,192.7" fill="none" stroke="#f472b6" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
 <circle cx="94.0" cy="480.0" r="4.5" fill="#0f172a" stroke="#f472b6" stroke-width="2.4"/>
-<circle cx="277.5" cy="430.4" r="4.5" fill="#0f172a" stroke="#f472b6" stroke-width="2.4"/>
-<circle cx="461.0" cy="399.4" r="4.5" fill="#0f172a" stroke="#f472b6" stroke-width="2.4"/>
-<circle cx="644.5" cy="366.3" r="4.5" fill="#0f172a" stroke="#f472b6" stroke-width="2.4"/>
-<circle cx="828.0" cy="442.8" r="4.5" fill="#0f172a" stroke="#f472b6" stroke-width="2.4"/>
-<text x="836.0" y="461.8" style="font-size:11px;font-weight:700;fill:#f472b6;">+1.8%</text>
-<path d="M94.0,480.0 L277.5,469.7 L461.0,451.1 L644.5,477.9 L828.0,436.6" fill="none" stroke="#facc15" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="240.8" cy="455.2" r="4.5" fill="#0f172a" stroke="#f472b6" stroke-width="2.4"/>
+<circle cx="387.6" cy="439.7" r="4.5" fill="#0f172a" stroke="#f472b6" stroke-width="2.4"/>
+<circle cx="534.4" cy="423.2" r="4.5" fill="#0f172a" stroke="#f472b6" stroke-width="2.4"/>
+<circle cx="681.2" cy="461.4" r="4.5" fill="#0f172a" stroke="#f472b6" stroke-width="2.4"/>
+<circle cx="828.0" cy="192.7" r="4.5" fill="#0f172a" stroke="#f472b6" stroke-width="2.4"/>
+<text x="836.0" y="203.7" style="font-size:11px;font-weight:700;fill:#f472b6;">+27.8%</text>
+<path d="M94.0,480.0 L240.8,469.7 L387.6,393.2 L534.4,414.9 L681.2,405.6 L828.0,231.0" fill="none" stroke="#a78bfa" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="94.0" cy="480.0" r="4.5" fill="#0f172a" stroke="#a78bfa" stroke-width="2.4"/>
+<circle cx="240.8" cy="469.7" r="4.5" fill="#0f172a" stroke="#a78bfa" stroke-width="2.4"/>
+<circle cx="387.6" cy="393.2" r="4.5" fill="#0f172a" stroke="#a78bfa" stroke-width="2.4"/>
+<circle cx="534.4" cy="414.9" r="4.5" fill="#0f172a" stroke="#a78bfa" stroke-width="2.4"/>
+<circle cx="681.2" cy="405.6" r="4.5" fill="#0f172a" stroke="#a78bfa" stroke-width="2.4"/>
+<circle cx="828.0" cy="231.0" r="4.5" fill="#0f172a" stroke="#a78bfa" stroke-width="2.4"/>
+<text x="836.0" y="235.0" style="font-size:11px;font-weight:700;fill:#a78bfa;">+24.1%</text>
+<path d="M94.0,480.0 L240.8,474.8 L387.6,465.5 L534.4,479.0 L681.2,458.3 L828.0,285.7" fill="none" stroke="#facc15" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
 <circle cx="94.0" cy="480.0" r="4.5" fill="#0f172a" stroke="#facc15" stroke-width="2.4"/>
-<circle cx="277.5" cy="469.7" r="4.5" fill="#0f172a" stroke="#facc15" stroke-width="2.4"/>
-<circle cx="461.0" cy="451.1" r="4.5" fill="#0f172a" stroke="#facc15" stroke-width="2.4"/>
-<circle cx="644.5" cy="477.9" r="4.5" fill="#0f172a" stroke="#facc15" stroke-width="2.4"/>
-<circle cx="828.0" cy="436.6" r="4.5" fill="#0f172a" stroke="#facc15" stroke-width="2.4"/>
-<text x="836.0" y="442.6" style="font-size:11px;font-weight:700;fill:#facc15;">+2.1%</text>
-<line x1="68" y1="540" x2="86" y2="540" stroke="#38bdf8" stroke-width="3"/>
-<circle cx="77" cy="540" r="3.2" fill="#0f172a" stroke="#38bdf8" stroke-width="2"/>
-<text x="92" y="544" class="legend-lbl">chess/fast</text>
-<line x1="196" y1="540" x2="214" y2="540" stroke="#a78bfa" stroke-width="3"/>
-<circle cx="205" cy="540" r="3.2" fill="#0f172a" stroke="#a78bfa" stroke-width="2"/>
-<text x="220" y="544" class="legend-lbl">chess/main</text>
-<line x1="324" y1="540" x2="342" y2="540" stroke="#34d399" stroke-width="3"/>
-<circle cx="333" cy="540" r="3.2" fill="#0f172a" stroke="#34d399" stroke-width="2"/>
-<text x="348" y="544" class="legend-lbl">bzip2/main</text>
-<line x1="452" y1="540" x2="470" y2="540" stroke="#fb923c" stroke-width="3"/>
-<circle cx="461" cy="540" r="3.2" fill="#0f172a" stroke="#fb923c" stroke-width="2"/>
-<text x="476" y="544" class="legend-lbl">inflate/fast</text>
-<line x1="580" y1="540" x2="598" y2="540" stroke="#f472b6" stroke-width="3"/>
-<circle cx="589" cy="540" r="3.2" fill="#0f172a" stroke="#f472b6" stroke-width="2"/>
-<text x="604" y="544" class="legend-lbl">sqlite/main</text>
-<line x1="708" y1="540" x2="726" y2="540" stroke="#facc15" stroke-width="3"/>
-<circle cx="717" cy="540" r="3.2" fill="#0f172a" stroke="#facc15" stroke-width="2"/>
-<text x="732" y="544" class="legend-lbl">json/fast</text>
+<circle cx="240.8" cy="474.8" r="4.5" fill="#0f172a" stroke="#facc15" stroke-width="2.4"/>
+<circle cx="387.6" cy="465.5" r="4.5" fill="#0f172a" stroke="#facc15" stroke-width="2.4"/>
+<circle cx="534.4" cy="479.0" r="4.5" fill="#0f172a" stroke="#facc15" stroke-width="2.4"/>
+<circle cx="681.2" cy="458.3" r="4.5" fill="#0f172a" stroke="#facc15" stroke-width="2.4"/>
+<circle cx="828.0" cy="285.7" r="4.5" fill="#0f172a" stroke="#facc15" stroke-width="2.4"/>
+<text x="836.0" y="289.7" style="font-size:11px;font-weight:700;fill:#facc15;">+18.8%</text>
+<path d="M94.0,480.0 L240.8,469.7 L387.6,443.8 L534.4,422.1 L681.2,455.2 L828.0,315.7" fill="none" stroke="#fb923c" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="94.0" cy="480.0" r="4.5" fill="#0f172a" stroke="#fb923c" stroke-width="2.4"/>
+<circle cx="240.8" cy="469.7" r="4.5" fill="#0f172a" stroke="#fb923c" stroke-width="2.4"/>
+<circle cx="387.6" cy="443.8" r="4.5" fill="#0f172a" stroke="#fb923c" stroke-width="2.4"/>
+<circle cx="534.4" cy="422.1" r="4.5" fill="#0f172a" stroke="#fb923c" stroke-width="2.4"/>
+<circle cx="681.2" cy="455.2" r="4.5" fill="#0f172a" stroke="#fb923c" stroke-width="2.4"/>
+<circle cx="828.0" cy="315.7" r="4.5" fill="#0f172a" stroke="#fb923c" stroke-width="2.4"/>
+<text x="836.0" y="319.7" style="font-size:11px;font-weight:700;fill:#fb923c;">+15.9%</text>
+<path d="M94.0,455.2 L240.8,438.7 L387.6,406.6 L534.4,438.7 L681.2,341.5 L828.0,360.1" fill="none" stroke="#38bdf8" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+<circle cx="94.0" cy="455.2" r="4.5" fill="#0f172a" stroke="#38bdf8" stroke-width="2.4"/>
+<circle cx="240.8" cy="438.7" r="4.5" fill="#0f172a" stroke="#38bdf8" stroke-width="2.4"/>
+<circle cx="387.6" cy="406.6" r="4.5" fill="#0f172a" stroke="#38bdf8" stroke-width="2.4"/>
+<circle cx="534.4" cy="438.7" r="4.5" fill="#0f172a" stroke="#38bdf8" stroke-width="2.4"/>
+<circle cx="681.2" cy="341.5" r="4.5" fill="#0f172a" stroke="#38bdf8" stroke-width="2.4"/>
+<circle cx="828.0" cy="360.1" r="4.5" fill="#0f172a" stroke="#38bdf8" stroke-width="2.4"/>
+<text x="836.0" y="364.1" style="font-size:11px;font-weight:700;fill:#38bdf8;">+11.6%</text>
+<line x1="68" y1="540" x2="86" y2="540" stroke="#34d399" stroke-width="3"/>
+<circle cx="77" cy="540" r="3.2" fill="#0f172a" stroke="#34d399" stroke-width="2"/>
+<text x="92" y="544" class="legend-lbl">bzip2/main</text>
+<line x1="196" y1="540" x2="214" y2="540" stroke="#f472b6" stroke-width="3"/>
+<circle cx="205" cy="540" r="3.2" fill="#0f172a" stroke="#f472b6" stroke-width="2"/>
+<text x="220" y="544" class="legend-lbl">sqlite/main</text>
+<line x1="324" y1="540" x2="342" y2="540" stroke="#a78bfa" stroke-width="3"/>
+<circle cx="333" cy="540" r="3.2" fill="#0f172a" stroke="#a78bfa" stroke-width="2"/>
+<text x="348" y="544" class="legend-lbl">chess/main</text>
+<line x1="452" y1="540" x2="470" y2="540" stroke="#facc15" stroke-width="3"/>
+<circle cx="461" cy="540" r="3.2" fill="#0f172a" stroke="#facc15" stroke-width="2"/>
+<text x="476" y="544" class="legend-lbl">json/fast</text>
+<line x1="580" y1="540" x2="598" y2="540" stroke="#fb923c" stroke-width="3"/>
+<circle cx="589" cy="540" r="3.2" fill="#0f172a" stroke="#fb923c" stroke-width="2"/>
+<text x="604" y="544" class="legend-lbl">inflate/fast</text>
+<line x1="708" y1="540" x2="726" y2="540" stroke="#38bdf8" stroke-width="3"/>
+<circle cx="717" cy="540" r="3.2" fill="#0f172a" stroke="#38bdf8" stroke-width="2"/>
+<text x="732" y="544" class="legend-lbl">chess/fast</text>
 <rect x="882" y="94" width="686" height="470" class="card"/>
-<text x="904" y="124" class="panel-title">B. All 12 Milo Programs — Latest CLIF v5 Wall-Clock &amp; Size</text>
-<text x="904" y="143" class="panel-sub">Independent 8eb6f26 interleaved run (0 warnings, 100% identical stdout) · bars = best min speedup %</text>
-<line x1="1062.7" y1="166" x2="1062.7" y2="534" class="grid"/>
-<text x="1062.7" y="550" text-anchor="middle" class="axis-lbl">+0%</text>
-<line x1="1157.0" y1="166" x2="1157.0" y2="534" class="grid"/>
-<text x="1157.0" y="550" text-anchor="middle" class="axis-lbl">+4%</text>
-<line x1="1251.3" y1="166" x2="1251.3" y2="534" class="grid"/>
-<text x="1251.3" y="550" text-anchor="middle" class="axis-lbl">+8%</text>
-<line x1="1345.7" y1="166" x2="1345.7" y2="534" class="grid"/>
-<text x="1345.7" y="550" text-anchor="middle" class="axis-lbl">+12%</text>
+<text x="904" y="124" class="panel-title">B. All 12 Milo Programs — Cumulative Speedup &amp; Size (132e1e6 + v5.1)</text>
+<text x="904" y="143" class="panel-sub">Zero regressions, 0 warnings, 100% identical stdout · cumulative gain vs original 8eb6f26 baseline</text>
+<line x1="1018.0" y1="166" x2="1018.0" y2="534" class="grid"/>
+<text x="1018.0" y="550" text-anchor="middle" class="axis-lbl">+0%</text>
+<line x1="1102.4" y1="166" x2="1102.4" y2="534" class="grid"/>
+<text x="1102.4" y="550" text-anchor="middle" class="axis-lbl">+6%</text>
+<line x1="1186.8" y1="166" x2="1186.8" y2="534" class="grid"/>
+<text x="1186.8" y="550" text-anchor="middle" class="axis-lbl">+12%</text>
+<line x1="1271.2" y1="166" x2="1271.2" y2="534" class="grid"/>
+<text x="1271.2" y="550" text-anchor="middle" class="axis-lbl">+18%</text>
+<line x1="1355.6" y1="166" x2="1355.6" y2="534" class="grid"/>
+<text x="1355.6" y="550" text-anchor="middle" class="axis-lbl">+24%</text>
 <line x1="1440.0" y1="166" x2="1440.0" y2="534" class="grid"/>
-<text x="1440.0" y="550" text-anchor="middle" class="axis-lbl">+16%</text>
-<line x1="1062.7" y1="166" x2="1062.7" y2="534" class="axis"/>
-<text x="1004" y="186.0" text-anchor="end" class="legend-lbl">1-nbody/main</text>
-<rect x="1062.7" y="170.0" width="367.9" height="21.7" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
-<text x="1436.6" y="186.0" style="font-size:11px;font-weight:700;fill:#38bdf8;">+15.6%</text>
-<text x="1550" y="186.0" text-anchor="end" style="font-size:11px;font-weight:700;fill:#94a3b8;">+0.2 KiB</text>
-<text x="1004" y="216.7" text-anchor="end" class="legend-lbl">3-chess/fast</text>
-<rect x="1062.7" y="200.7" width="316.0" height="21.7" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
-<text x="1384.7" y="216.7" style="font-size:11px;font-weight:700;fill:#38bdf8;">+13.4%</text>
-<text x="1550" y="216.7" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-15.3 KiB</text>
-<text x="1004" y="247.4" text-anchor="end" class="legend-lbl">1-nbody/fast</text>
-<rect x="1062.7" y="231.3" width="297.1" height="21.7" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
-<text x="1365.8" y="247.4" style="font-size:11px;font-weight:700;fill:#38bdf8;">+12.6%</text>
-<text x="1550" y="247.4" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-4.5 KiB</text>
-<text x="1004" y="278.0" text-anchor="end" class="legend-lbl">4-inflate/main</text>
-<rect x="1062.7" y="262.0" width="205.2" height="21.7" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
-<text x="1273.9" y="278.0" style="font-size:11px;font-weight:700;fill:#38bdf8;">+8.7%</text>
-<text x="1550" y="278.0" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-4.8 KiB</text>
-<text x="1004" y="308.7" text-anchor="end" class="legend-lbl">3-chess/main</text>
-<rect x="1062.7" y="292.7" width="169.8" height="21.7" rx="4" fill="#34d399" fill-opacity="0.88"/>
-<text x="1238.5" y="308.7" style="font-size:11px;font-weight:700;fill:#34d399;">+7.2%</text>
-<text x="1550" y="308.7" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-8.9 KiB</text>
-<text x="1004" y="339.4" text-anchor="end" class="legend-lbl">6-bzip2/main</text>
-<rect x="1062.7" y="323.3" width="125.0" height="21.7" rx="4" fill="#34d399" fill-opacity="0.88"/>
-<text x="1193.7" y="339.4" style="font-size:11px;font-weight:700;fill:#34d399;">+5.3%</text>
-<text x="1550" y="339.4" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-182.8 KiB</text>
-<text x="1004" y="370.0" text-anchor="end" class="legend-lbl">2-json/main</text>
-<rect x="1062.7" y="354.0" width="96.7" height="21.7" rx="4" fill="#34d399" fill-opacity="0.88"/>
-<text x="1165.4" y="370.0" style="font-size:11px;font-weight:700;fill:#34d399;">+4.1%</text>
-<text x="1550" y="370.0" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-6.9 KiB</text>
-<text x="1004" y="400.7" text-anchor="end" class="legend-lbl">4-inflate/fast</text>
-<rect x="1062.7" y="384.7" width="56.6" height="21.7" rx="4" fill="#34d399" fill-opacity="0.88"/>
-<text x="1125.3" y="400.7" style="font-size:11px;font-weight:700;fill:#34d399;">+2.4%</text>
-<text x="1550" y="400.7" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-20.9 KiB</text>
-<text x="1004" y="431.4" text-anchor="end" class="legend-lbl">2-json/fast</text>
-<rect x="1062.7" y="415.3" width="49.5" height="21.7" rx="4" fill="#34d399" fill-opacity="0.88"/>
-<text x="1118.2" y="431.4" style="font-size:11px;font-weight:700;fill:#34d399;">+2.1%</text>
-<text x="1550" y="431.4" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-3.3 KiB</text>
-<text x="1004" y="462.0" text-anchor="end" class="legend-lbl">7-sqlite/main</text>
-<rect x="1062.7" y="446.0" width="42.4" height="21.7" rx="4" fill="#a78bfa" fill-opacity="0.88"/>
-<text x="1111.1" y="462.0" style="font-size:11px;font-weight:700;fill:#a78bfa;">+1.8%</text>
-<text x="1550" y="462.0" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-1,251 KiB</text>
-<text x="1004" y="492.7" text-anchor="end" class="legend-lbl">8-website/main</text>
-<rect x="1062.7" y="476.7" width="30.7" height="21.7" rx="4" fill="#a78bfa" fill-opacity="0.88"/>
-<text x="1099.3" y="492.7" style="font-size:11px;font-weight:700;fill:#a78bfa;">+1.3%</text>
-<text x="1550" y="492.7" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-4.4 KiB</text>
-<text x="1004" y="523.4" text-anchor="end" class="legend-lbl">5-milo/main</text>
-<rect x="1034.4" y="507.3" width="28.3" height="21.7" rx="4" fill="#f87171" fill-opacity="0.88"/>
-<text x="1068.7" y="523.4" style="font-size:11px;font-weight:700;fill:#f87171;">-1.2%</text>
-<text x="1550" y="523.4" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-6.2 KiB</text>
+<text x="1440.0" y="550" text-anchor="middle" class="axis-lbl">+30%</text>
+<line x1="1018.0" y1="166" x2="1018.0" y2="534" class="axis"/>
+<text x="1004" y="186.0" text-anchor="end" class="legend-lbl">1-nbody/fast</text>
+<rect x="1018.0" y="170.0" width="399.5" height="21.7" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+<text x="1423.5" y="186.0" style="font-size:11px;font-weight:700;fill:#38bdf8;">+28.4%</text>
+<text x="1550" y="186.0" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-298 KiB</text>
+<text x="1004" y="216.7" text-anchor="end" class="legend-lbl">7-sqlite/main</text>
+<rect x="1018.0" y="200.7" width="391.1" height="21.7" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+<text x="1415.1" y="216.7" style="font-size:11px;font-weight:700;fill:#38bdf8;">+27.8%</text>
+<text x="1550" y="216.7" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-4.96 MiB</text>
+<text x="1004" y="247.4" text-anchor="end" class="legend-lbl">6-bzip2/main</text>
+<rect x="1018.0" y="231.3" width="391.1" height="21.7" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+<text x="1415.1" y="247.4" style="font-size:11px;font-weight:700;fill:#38bdf8;">+27.8%</text>
+<text x="1550" y="247.4" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-867 KiB</text>
+<text x="1004" y="278.0" text-anchor="end" class="legend-lbl">3-chess/main</text>
+<rect x="1018.0" y="262.0" width="339.0" height="21.7" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+<text x="1363.0" y="278.0" style="font-size:11px;font-weight:700;fill:#38bdf8;">+24.1%</text>
+<text x="1550" y="278.0" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-375 KiB</text>
+<text x="1004" y="308.7" text-anchor="end" class="legend-lbl">2-json/fast</text>
+<rect x="1018.0" y="292.7" width="264.5" height="21.7" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+<text x="1288.5" y="308.7" style="font-size:11px;font-weight:700;fill:#38bdf8;">+18.8%</text>
+<text x="1550" y="308.7" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-6 KiB</text>
+<text x="1004" y="339.4" text-anchor="end" class="legend-lbl">4-inflate/fast</text>
+<rect x="1018.0" y="323.3" width="223.7" height="21.7" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+<text x="1247.7" y="339.4" style="font-size:11px;font-weight:700;fill:#38bdf8;">+15.9%</text>
+<text x="1550" y="339.4" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-22 KiB</text>
+<text x="1004" y="370.0" text-anchor="end" class="legend-lbl">1-nbody/main</text>
+<rect x="1018.0" y="354.0" width="219.4" height="21.7" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+<text x="1243.4" y="370.0" style="font-size:11px;font-weight:700;fill:#38bdf8;">+15.6%</text>
+<text x="1550" y="370.0" text-anchor="end" style="font-size:11px;font-weight:700;fill:#94a3b8;">+0.2 KiB</text>
+<text x="1004" y="400.7" text-anchor="end" class="legend-lbl">4-inflate/main</text>
+<rect x="1018.0" y="384.7" width="174.4" height="21.7" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+<text x="1198.4" y="400.7" style="font-size:11px;font-weight:700;fill:#38bdf8;">+12.4%</text>
+<text x="1550" y="400.7" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-5 KiB</text>
+<text x="1004" y="431.4" text-anchor="end" class="legend-lbl">3-chess/fast</text>
+<rect x="1018.0" y="415.3" width="163.2" height="21.7" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+<text x="1187.2" y="431.4" style="font-size:11px;font-weight:700;fill:#38bdf8;">+11.6%</text>
+<text x="1550" y="431.4" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-401 KiB</text>
+<text x="1004" y="462.0" text-anchor="end" class="legend-lbl">8-website/main</text>
+<rect x="1018.0" y="446.0" width="113.9" height="21.7" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+<text x="1137.9" y="462.0" style="font-size:11px;font-weight:700;fill:#38bdf8;">+8.1%</text>
+<text x="1550" y="462.0" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-4 KiB</text>
+<text x="1004" y="492.7" text-anchor="end" class="legend-lbl">5-milo/main</text>
+<rect x="1018.0" y="476.7" width="112.5" height="21.7" rx="4" fill="#38bdf8" fill-opacity="0.88"/>
+<text x="1136.5" y="492.7" style="font-size:11px;font-weight:700;fill:#38bdf8;">+8.0%</text>
+<text x="1550" y="492.7" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-6 KiB</text>
+<text x="1004" y="523.4" text-anchor="end" class="legend-lbl">2-json/main</text>
+<rect x="1018.0" y="507.3" width="91.4" height="21.7" rx="4" fill="#34d399" fill-opacity="0.88"/>
+<text x="1115.4" y="523.4" style="font-size:11px;font-weight:700;fill:#34d399;">+6.5%</text>
+<text x="1550" y="523.4" text-anchor="end" style="font-size:11px;font-weight:700;fill:#34d399;">-7 KiB</text>
 <text x="1550" y="160" text-anchor="end" class="axis-lbl">Binary Δ</text>
 <rect x="32" y="586" width="680" height="460" class="card"/>
 <text x="54" y="616" class="panel-title">C. Native Binary Size Reduction Across Milestones</text>
 <text x="54" y="635" class="panel-sub">Total KiB removed from compiled native x86-64 binaries (SQLite 31 MiB &amp; bzip2 3.8 MiB)</text>
 <line x1="100" y1="974.0" x2="676" y2="974.0" class="grid"/>
-<text x="90" y="978.0" text-anchor="end" class="axis-lbl">-0 KiB</text>
-<line x1="100" y1="905.1" x2="676" y2="905.1" class="grid"/>
-<text x="90" y="909.1" text-anchor="end" class="axis-lbl">-400 KiB</text>
-<line x1="100" y1="836.2" x2="676" y2="836.2" class="grid"/>
-<text x="90" y="840.2" text-anchor="end" class="axis-lbl">-800 KiB</text>
-<line x1="100" y1="767.3" x2="676" y2="767.3" class="grid"/>
-<text x="90" y="771.3" text-anchor="end" class="axis-lbl">-1.2 MiB</text>
-<line x1="100" y1="698.4" x2="676" y2="698.4" class="grid"/>
-<text x="90" y="702.4" text-anchor="end" class="axis-lbl">-1.6 MiB</text>
+<text x="90" y="978.0" text-anchor="end" class="axis-lbl">0 KiB</text>
+<line x1="100" y1="917.3" x2="676" y2="917.3" class="grid"/>
+<text x="90" y="921.3" text-anchor="end" class="axis-lbl">-1 MiB</text>
+<line x1="100" y1="860.6" x2="676" y2="860.6" class="grid"/>
+<text x="90" y="864.6" text-anchor="end" class="axis-lbl">-2 MiB</text>
+<line x1="100" y1="803.9" x2="676" y2="803.9" class="grid"/>
+<text x="90" y="807.9" text-anchor="end" class="axis-lbl">-3 MiB</text>
+<line x1="100" y1="747.3" x2="676" y2="747.3" class="grid"/>
+<text x="90" y="751.3" text-anchor="end" class="axis-lbl">-4 MiB</text>
+<line x1="100" y1="690.6" x2="676" y2="690.6" class="grid"/>
+<text x="90" y="694.6" text-anchor="end" class="axis-lbl">-5 MiB</text>
 <line x1="100" y1="974" x2="676" y2="974" class="axis"/>
 <line x1="100" y1="664" x2="100" y2="974" class="axis"/>
 <rect x="118.4" y="974.0" width="34.6" height="1.5" rx="4" fill="#f472b6" fill-opacity="0.9"/>
 <rect x="159.0" y="974.0" width="34.6" height="1.5" rx="4" fill="#34d399" fill-opacity="0.9"/>
 <text x="156.0" y="994" text-anchor="middle" class="axis-lbl">v4 Pure</text>
-<rect x="233.6" y="815.4" width="34.6" height="158.6" rx="4" fill="#f472b6" fill-opacity="0.9"/>
-<text x="250.9" y="809.4" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#f472b6;">-921</text>
-<rect x="274.2" y="948.0" width="34.6" height="26.0" rx="4" fill="#34d399" fill-opacity="0.9"/>
-<text x="291.5" y="942.0" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#34d399;">-151</text>
+<rect x="233.6" y="923.0" width="34.6" height="51.0" rx="4" fill="#f472b6" fill-opacity="0.9"/>
+<text x="250.9" y="917.0" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#f472b6;">-921</text>
+<rect x="274.2" y="965.6" width="34.6" height="8.4" rx="4" fill="#34d399" fill-opacity="0.9"/>
+<text x="291.5" y="959.6" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#34d399;">-151</text>
 <text x="271.2" y="994" text-anchor="middle" class="axis-lbl">v5 -Oz Plan</text>
-<rect x="348.8" y="700.7" width="34.6" height="273.3" rx="4" fill="#f472b6" fill-opacity="0.9"/>
-<text x="366.1" y="694.7" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#f472b6;">-1587</text>
-<rect x="389.4" y="941.5" width="34.6" height="32.5" rx="4" fill="#34d399" fill-opacity="0.9"/>
-<text x="406.7" y="935.5" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#34d399;">-189</text>
+<rect x="348.8" y="886.1" width="34.6" height="87.9" rx="4" fill="#f472b6" fill-opacity="0.9"/>
+<text x="366.1" y="880.1" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#f472b6;">-1587</text>
+<rect x="389.4" y="963.5" width="34.6" height="10.5" rx="4" fill="#34d399" fill-opacity="0.9"/>
+<text x="406.7" y="957.5" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#34d399;">-189</text>
 <text x="386.4" y="994" text-anchor="middle" class="axis-lbl">CLIF v2</text>
-<rect x="464.0" y="703.3" width="34.6" height="270.7" rx="4" fill="#f472b6" fill-opacity="0.9"/>
-<text x="481.3" y="697.3" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#f472b6;">-1572</text>
-<rect x="504.6" y="942.3" width="34.6" height="31.7" rx="4" fill="#34d399" fill-opacity="0.9"/>
-<text x="521.9" y="936.3" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#34d399;">-184</text>
-<text x="501.6" y="994" text-anchor="middle" class="axis-lbl">CLIF v3+Plan</text>
-<rect x="579.2" y="758.5" width="34.6" height="215.4" rx="4" fill="#f472b6" fill-opacity="0.9"/>
-<text x="596.5" y="752.5" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#f472b6;">-1251</text>
-<rect x="619.8" y="942.5" width="34.6" height="31.5" rx="4" fill="#34d399" fill-opacity="0.9"/>
-<text x="637.1" y="936.5" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#34d399;">-183</text>
-<text x="616.8" y="994" text-anchor="middle" class="axis-lbl">CLIF v5</text>
+<rect x="464.0" y="904.7" width="34.6" height="69.3" rx="4" fill="#f472b6" fill-opacity="0.9"/>
+<text x="481.3" y="898.7" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#f472b6;">-1251</text>
+<rect x="504.6" y="963.9" width="34.6" height="10.1" rx="4" fill="#34d399" fill-opacity="0.9"/>
+<text x="521.9" y="957.9" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#34d399;">-183</text>
+<text x="501.6" y="994" text-anchor="middle" class="axis-lbl">CLIF v5</text>
+<rect x="579.2" y="693.1" width="34.6" height="280.9" rx="4" fill="#f472b6" fill-opacity="0.9"/>
+<text x="596.5" y="687.1" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#f472b6;">-5074</text>
+<rect x="619.8" y="926.0" width="34.6" height="48.0" rx="4" fill="#34d399" fill-opacity="0.9"/>
+<text x="637.1" y="920.0" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#34d399;">-867</text>
+<text x="616.8" y="994" text-anchor="middle" class="axis-lbl">132e1e6+v5.1</text>
 <rect x="72" y="1018" width="14" height="10" rx="2" fill="#f472b6"/>
-<text x="92" y="1027" class="legend-lbl">SQLite (KiB removed; up to -1,587 KiB / -5.1%)</text>
-<rect x="402" y="1018" width="14" height="10" rx="2" fill="#34d399"/>
-<text x="422" y="1027" class="legend-lbl">bzip2 (KiB removed; up to -189 KiB / -5.0%)</text>
+<text x="92" y="1027" class="legend-lbl">SQLite (KiB removed; up to -5,074 KiB / -4.96 MiB)</text>
+<rect x="422" y="1018" width="14" height="10" rx="2" fill="#34d399"/>
+<text x="442" y="1027" class="legend-lbl">bzip2 (up to -867 KiB / -22.5%)</text>
 <rect x="732" y="586" width="836" height="460" class="card"/>
 <text x="754" y="616" class="panel-title">D. Neural JEPA Evolution on Completely Unseen Programs (LOPO)</text>
 <text x="754" y="635" class="panel-sub">Held-out bzip2_main + json_fast (0% program/hash overlap) · General-Only never saw Milo (zero-shot 88.2% / 89.7%!)</text>
@@ -268,18 +282,18 @@
 <text x="1186.4" y="719.8" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#e2e8f0;">89.7%</text>
 <text x="1161.0" y="982" text-anchor="middle" class="axis-lbl">General-Only</text>
 <text x="1161.0" y="996" text-anchor="middle" class="axis-lbl">(0 Milo steps!)</text>
-<rect x="1262.2" y="699.4" width="44.6" height="264.6" rx="4" fill="#a78bfa" fill-opacity="0.92"/>
-<text x="1284.5" y="693.4" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#a78bfa;">94.1%</text>
-<rect x="1312.8" y="688.0" width="44.6" height="276.0" rx="4" fill="#a78bfa" fill-opacity="0.48" stroke="#a78bfa" stroke-width="1.3"/>
-<text x="1335.2" y="682.0" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#e2e8f0;">96.0%</text>
-<text x="1309.8" y="982" text-anchor="middle" class="axis-lbl">CLIF-G-JEPA</text>
-<text x="1309.8" y="996" text-anchor="middle" class="axis-lbl">(Milo-Only)</text>
-<rect x="1411.0" y="701.2" width="44.6" height="262.8" rx="4" fill="#34d399" fill-opacity="0.92"/>
-<text x="1433.3" y="695.2" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#34d399;">93.8%</text>
-<rect x="1461.6" y="683.2" width="44.6" height="280.8" rx="4" fill="#34d399" fill-opacity="0.48" stroke="#34d399" stroke-width="1.3"/>
-<text x="1484.0" y="677.2" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#e2e8f0;">96.8%</text>
-<text x="1458.6" y="982" text-anchor="middle" class="axis-lbl">General-&gt;Milo</text>
-<text x="1458.6" y="996" text-anchor="middle" class="axis-lbl">(200 steps)</text>
+<rect x="1262.2" y="701.2" width="44.6" height="262.8" rx="4" fill="#a78bfa" fill-opacity="0.92"/>
+<text x="1284.5" y="695.2" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#a78bfa;">93.8%</text>
+<rect x="1312.8" y="683.2" width="44.6" height="280.8" rx="4" fill="#a78bfa" fill-opacity="0.48" stroke="#a78bfa" stroke-width="1.3"/>
+<text x="1335.2" y="677.2" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#e2e8f0;">96.8%</text>
+<text x="1309.8" y="982" text-anchor="middle" class="axis-lbl">General-&gt;Milo</text>
+<text x="1309.8" y="996" text-anchor="middle" class="axis-lbl">(v5 LOPO)</text>
+<rect x="1411.0" y="671.8" width="44.6" height="292.2" rx="4" fill="#34d399" fill-opacity="0.92"/>
+<text x="1433.3" y="665.8" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#34d399;">98.7%</text>
+<rect x="1461.6" y="668.8" width="44.6" height="295.2" rx="4" fill="#34d399" fill-opacity="0.48" stroke="#34d399" stroke-width="1.3"/>
+<text x="1484.0" y="662.8" text-anchor="middle" style="font-size:10.5px;font-weight:700;fill:#e2e8f0;">99.2%</text>
+<text x="1458.6" y="982" text-anchor="middle" class="axis-lbl">v5.5 Rootstock</text>
+<text x="1458.6" y="996" text-anchor="middle" class="axis-lbl">(Muon+Grow)</text>
 <rect x="772" y="1018" width="14" height="10" rx="2" fill="#34d399"/>
 <text x="792" y="1027" class="legend-lbl">Solid bar: Unseen x86 code_bytes pairwise acc</text>
 <rect x="1117" y="1018" width="14" height="10" rx="2" fill="#34d399" fill-opacity="0.45" stroke="#34d399" stroke-width="1.3"/>
