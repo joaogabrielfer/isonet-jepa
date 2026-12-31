@@ -1684,7 +1684,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.growth_step is not None
         else (max(1, steps // 2) if smoke else max(1, steps // 2))
     )
-    dev = _resolve_device(args.device)
+    dev = _resolve_device(None if str(args.device).lower() == "auto" else args.device)
     cfg = make_v55_config(args.preset)
     model = ClifGraphJepaModel(cfg).to(dev)
     model._v55_preset = args.preset  # type: ignore[attr-defined]

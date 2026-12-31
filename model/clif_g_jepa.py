@@ -877,12 +877,18 @@ def canonicalize_clif_v2(clif_ir: str) -> CanonicalClif:
         if last is not None and (base in _TERMINATOR_OPS or base in _BRANCH_OPS):
             refs = re.findall(r"\bblock\d+\b", last.operands)
             if base == "jump" and refs:
-                edges_i.append((raw_label_index[refs[0]], "jump"))
+                t0 = raw_label_index.get(refs[0])
+                if t0 is not None:
+                    edges_i.append((t0, "jump"))
             elif base == "brif":
                 if len(refs) >= 1:
-                    edges_i.append((raw_label_index[refs[0]], "true"))
+                    t0 = raw_label_index.get(refs[0])
+                    if t0 is not None:
+                        edges_i.append((t0, "true"))
                 if len(refs) >= 2:
-                    edges_i.append((raw_label_index[refs[1]], "false"))
+                    t1 = raw_label_index.get(refs[1])
+                    if t1 is not None:
+                        edges_i.append((t1, "false"))
             elif base == "br_table":
                 seen_t = set()
                 for r in refs:
