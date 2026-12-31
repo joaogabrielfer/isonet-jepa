@@ -1549,3 +1549,60 @@ fn test_18_verify_certs_direct_nonzero_and_submicrosecond() {
     );
     cleanup_tmp_dir(&base);
 }
+
+#[test]
+fn test_19_u2_preserve_all_void_call_barrier() {
+    let ir = r#"function u0:500(i64) -> i64, i64 tail {
+    ss0 = explicit_slot 8, align = 8
+    sig1 = (i64, i64, i64, i64, i64, i64, i64) preserve_all
+    fn1 = colocated u2:1 sig1
+
+block0(v0: i64):
+    v1 = stack_addr.i64 ss0
+    v2 = iconst.i64 0
+    store.i64 notrap aligned v2, v1
+    v3 = load.i64 notrap aligned v0
+    v4 = load.i64 notrap aligned v1
+    v5 = iconst.i64 1
+    v6 = iconst.i64 2
+    v7 = iconst.i64 3
+    v8 = iconst.i64 4
+    v9 = iconst.i64 5
+    call fn1(v5, v6, v7, v8, v9, v0, v1)
+    v10 = load.i64 notrap aligned v0
+    v11 = load.i64 notrap aligned v1
+    v12 = iadd.i64 v3, v4
+    v13 = iadd.i64 v12, v10
+    v14 = iadd.i64 v13, v11
+    return v14, v14
+}"#;
+    let cfg = cfg_with(|c| {
+        c.load_cse = true;
+        c.dead_prune = true;
+    });
+    let out = rewrite_clif_function(ir, &cfg);
+    assert!(out.clif_ir.contains("u2:1 sig1"), "{}", out.clif_ir);
+    assert!(
+        out.clif_ir.contains("preserve_all"),
+        "{}",
+        out.clif_ir
+    );
+    assert!(out.clif_ir.contains("call fn1"), "{}", out.clif_ir);
+    assert_eq!(
+        out.clif_ir.matches("load.i64").count(),
+        4,
+        "load CSE crossed a void call barrier:\n{}",
+        out.clif_ir
+    );
+    assert_cranelift_valid(&out.clif_ir, "u2_preserve_all_void_call");
+    // Default full BALANCED_V5 pipeline must also keep the call and barriers.
+    let out_default = rewrite_clif_function(ir, &ClifOptConfig::default());
+    assert!(out_default.clif_ir.contains("call fn1"));
+    assert_eq!(
+        out_default.clif_ir.matches("load.i64").count(),
+        4,
+        "load CSE crossed a void call barrier (default):\n{}",
+        out_default.clif_ir
+    );
+    assert_cranelift_valid(&out_default.clif_ir, "u2_preserve_all_void_call_default");
+}

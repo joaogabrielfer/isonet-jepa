@@ -6,10 +6,10 @@
 //! power-of-two div/rem replacement, intra-block notrap load CSE, trampoline
 //! threading + superblock merging, algebraic peepholes and dead pruning.
 //!
-//! The batch JSONL driver is parallelised with `rayon`.
+//! The batch JSONL driver is parallelised with a dynamic work-stealing queue
+//! over `std::thread` workers.
 
 use crate::clif_certs::{DomainWitness, RewriteWitness, RuleTemplateId};
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{BufWriter, Write};
@@ -8232,6 +8232,7 @@ fn pass_load_cse(
             let b0 = opb.as_bytes().first().copied().unwrap_or(0);
             if b0 == b's' || b0 == b'c' || b0 == b'a' || opb.starts_with("return_call") || opb == "fence" {
                 if opb.starts_with("store")
+                    || opb.starts_with("stack_store")
                     || opb.starts_with("call")
                     || opb.starts_with("return_call")
                     || opb.starts_with("atomic")
@@ -10854,7 +10855,7 @@ pub fn rewrite_clif_function(clif_ir: &str, config: &ClifOptConfig) -> ClifRewri
                 .any(|i| matches!(i.op_base(), "sdiv" | "srem"))
         })
     };
-    if config.pow2 && max_passes > 0 && full_dataflow_budget && has_divrem(&fn_) {
+    if config.pow2 && !config.signed_pow2 && max_passes > 0 && full_dataflow_budget && has_divrem(&fn_) {
         if facts_cache.is_none() {
             facts_cache = Some(ValueFacts::build(&fn_));
         }
@@ -11139,17 +11140,54 @@ fn process_jsonl_all(
     writer: &mut BufWriter<std::fs::File>,
     config: &ClifOptConfig,
     registry: Option<&crate::clif_certs::CertificateRegistry>,
+    nthreads: usize,
 ) -> Result<(ClifRewriteStats, u64), String> {
-    // Process largest records first (longest-processing-time-first scheduling):
-    // the multi-MB hot functions start immediately and overlap with the small
-    // tail instead of extending wall-clock at the end, while output order stays
-    // identical to input order.
+    // Process largest records first, but hand records to workers one at a time
+    // through a shared atomic cursor: a single huge function can never pin one
+    // worker while the others idle, and output stays in input order.
     let mut order: Vec<usize> = (0..line_slices.len()).collect();
     order.sort_unstable_by(|&a, &b| line_slices[b].len().cmp(&line_slices[a].len()));
-    let mut items: Vec<(usize, Result<(String, ClifRewriteStats), String>)> = order
-        .par_iter()
-        .map(|&i| (i, process_record_line(line_slices[i], config, registry)))
-        .collect();
+    let mut items: Vec<(usize, Result<(String, ClifRewriteStats), String>)> =
+        Vec::with_capacity(order.len());
+    let nworkers = nthreads.max(1);
+    if nworkers <= 1 || order.len() <= 1 {
+        for &i in &order {
+            items.push((i, process_record_line(line_slices[i], config, registry)));
+        }
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let per_thread: Vec<Vec<(usize, Result<(String, ClifRewriteStats), String>)>> =
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(nworkers);
+                for _ in 0..nworkers {
+                    let order_ref = &order;
+                    let next_ref = &next;
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let pos = next_ref
+                                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if pos >= order_ref.len() {
+                                break;
+                            }
+                            let i = order_ref[pos];
+                            local.push((
+                                i,
+                                process_record_line(line_slices[i], config, registry),
+                            ));
+                        }
+                        local
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| panic!("clif-opt worker panicked")))
+                    .collect()
+            });
+        for local in per_thread {
+            items.extend(local);
+        }
+    }
     items.sort_unstable_by_key(|(i, _)| *i);
     let mut stats = ClifRewriteStats::default();
     let mut output_bytes: u64 = 0;
@@ -11190,23 +11228,13 @@ pub fn rewrite_clif_jsonl(
     let out_file = std::fs::File::create(output_path)
         .map_err(|e| format!("create {}: {e}", output_path.display()))?;
     let mut writer = BufWriter::with_capacity(1 << 20, out_file);
-    let (mut stats, output_bytes) = match threads {
-        Some(n) if n > 1 => {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(n)
-                .build()
-                .map_err(|e| format!("thread pool: {e}"))?;
-            pool.install(|| process_jsonl_all(&line_slices, &mut writer, config, registry))?
-        }
-        Some(_) => {
-            let pool = rayon::ThreadPoolBuilder::new()
-                .num_threads(1)
-                .build()
-                .map_err(|e| format!("thread pool: {e}"))?;
-            pool.install(|| process_jsonl_all(&line_slices, &mut writer, config, registry))?
-        }
-        None => process_jsonl_all(&line_slices, &mut writer, config, registry)?,
-    };
+    let nthreads = threads.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    });
+    let (mut stats, output_bytes) =
+        process_jsonl_all(&line_slices, &mut writer, config, registry, nthreads)?;
     writer.flush().map_err(|e| format!("flush error: {e}"))?;
     stats.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     stats.input_bytes = input_bytes;
