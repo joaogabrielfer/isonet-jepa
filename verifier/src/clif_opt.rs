@@ -258,19 +258,31 @@ fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn is_value_token_full(s: &str) -> bool {
-    let s = s.trim();
+#[inline]
+fn is_value_token_raw(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() > 1 && b[0] == b'v' && b[1..].iter().all(|c| c.is_ascii_digit())
 }
 
-fn parse_v_id(s: &str) -> Option<u32> {
-    let s = s.trim();
-    let rest = s.strip_prefix('v')?;
-    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+#[inline]
+fn is_value_token_full(s: &str) -> bool {
+    is_value_token_raw(s.trim())
+}
+
+#[inline]
+pub fn parse_v_id(s: &str) -> Option<u32> {
+    let b = s.trim().as_bytes();
+    if b.len() < 2 || b[0] != b'v' {
         return None;
     }
-    rest.parse::<u32>().ok()
+    let mut v: u32 = 0;
+    for &c in &b[1..] {
+        if !c.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add((c - b'0') as u32)?;
+    }
+    Some(v)
 }
 
 fn for_each_value_token<F: FnMut(&str)>(text: &str, mut f: F) {
@@ -387,6 +399,9 @@ fn maybe_replace_values_in_raw(
     mapping: &HashMap<String, String>,
 ) -> Option<String> {
     if mapping.is_empty() || !raw.contains('v') {
+        return None;
+    }
+    if mapping.len() <= 8 && !mapping.keys().any(|k| raw.contains(k.as_str())) {
         return None;
     }
     if let Some(pos) = raw.find(';') {
@@ -533,35 +548,42 @@ impl ClifInst {
         }
         let (code_part, _comment) = code_comment_split(trimmed);
         let code = code_part.trim_end();
-        // Alias line: `v12 -> v7`
-        if let Some(apos) = code.find("->") {
-            let left = code[..apos].trim();
-            let right = code[apos + 2..].trim();
-            if is_value_token_full(left) && is_value_token_full(right) {
-                return Self {
-                    raw,
-                    results: vec![left.to_string()],
-                    opcode: "alias".to_string(),
-                    operands: String::new(),
-                    alias_target: Some(right.to_string()),
-                    is_alias: true,
-                };
-            }
-        }
         let mut results: Vec<String> = Vec::new();
         let mut rhs = code;
-        if let Some(eq) = code.find('=') {
-            let lhs = code[..eq].trim();
-            if !lhs.is_empty() && lhs.starts_with('v') {
-                if lhs.contains(',') {
-                    let parts: Vec<String> = lhs.split(',').map(|t| t.trim().to_string()).collect();
-                    if !parts.is_empty() && parts.iter().all(|t| is_value_token_full(t)) {
-                        results = parts;
+        // Value-result/alias instructions always start with `v`; terminators
+        // and comments skip the `->` and `=` scans entirely.
+        if code.as_bytes().first() == Some(&b'v') {
+            if let Some(eq) = code.find('=') {
+                let lhs = code[..eq].trim();
+                if !lhs.is_empty() && lhs.starts_with('v') {
+                    if lhs.contains(',') {
+                        let parts: Vec<String> =
+                            lhs.split(',').map(|t| t.trim().to_string()).collect();
+                        if !parts.is_empty() && parts.iter().all(|t| is_value_token_full(t)) {
+                            results = parts;
+                            rhs = code[eq + 1..].trim();
+                        }
+                    } else if is_value_token_raw(lhs) {
+                        results = vec![lhs.to_string()];
                         rhs = code[eq + 1..].trim();
                     }
-                } else if is_value_token_full(lhs) {
-                    results = vec![lhs.to_string()];
-                    rhs = code[eq + 1..].trim();
+                }
+            }
+            if results.is_empty() {
+                // Alias line: `v12 -> v7`
+                if let Some(apos) = code.find("->") {
+                    let left = code[..apos].trim();
+                    let right = code[apos + 2..].trim();
+                    if is_value_token_full(left) && is_value_token_full(right) {
+                        return Self {
+                            raw,
+                            results: vec![left.to_string()],
+                            opcode: "alias".to_string(),
+                            operands: String::new(),
+                            alias_target: Some(right.to_string()),
+                            is_alias: true,
+                        };
+                    }
                 }
             }
         }
@@ -575,7 +597,11 @@ impl ClifInst {
                 is_alias: false,
             };
         }
-        let (opcode, operands) = match rhs.find(char::is_whitespace) {
+        let (opcode, operands) = match rhs
+            .as_bytes()
+            .iter()
+            .position(|b| b.is_ascii_whitespace())
+        {
             Some(sp) => (rhs[..sp].to_string(), rhs[sp..].trim().to_string()),
             None => (rhs.to_string(), String::new()),
         };
@@ -694,6 +720,7 @@ pub struct ClifFunction {
     pub preamble: Vec<String>,
     pub blocks: Vec<ClifBlock>,
     pub max_v: u32,
+    pub versioned_headers: HashSet<String>,
 }
 
 impl ClifFunction {
@@ -790,6 +817,7 @@ impl ClifFunction {
             preamble,
             blocks,
             max_v,
+            versioned_headers: HashSet::new(),
         })
     }
 
@@ -1091,6 +1119,16 @@ fn is_pure_instance(inst: &ClifInst) -> bool {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Default)]
+pub struct BrifInfo {
+    pub bi: usize,
+    pub cc: String,
+    pub a: String,
+    pub b: String,
+    pub true_label: String,
+    pub false_label: String,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct ValueFacts {
     pub producer: Vec<Option<(u32, u32)>>,
     pub alias_next: Vec<u32>,
@@ -1100,16 +1138,23 @@ pub struct ValueFacts {
     pub param_info: HashMap<String, (usize, usize)>,
     pub param_types: HashMap<String, String>,
     pub max_v: u32,
+    pub brif_infos: Vec<BrifInfo>,
 }
 
 impl ValueFacts {
     pub fn build(fn_: &ClifFunction) -> Self {
         let max_v = fn_.max_v;
         let len = max_v as usize + 1;
+        let mut nparams = 0usize;
+        for b in &fn_.blocks {
+            nparams += b.params.len();
+        }
         let mut f = Self {
             producer: vec![None; len],
             alias_next: vec![u32::MAX; len],
             resolved_id: vec![0; len],
+            param_info: HashMap::with_capacity(nparams),
+            param_types: HashMap::with_capacity(nparams),
             max_v,
             ..Default::default()
         };
@@ -1190,6 +1235,47 @@ impl ValueFacts {
                 }
             }
         }
+        let mut brif_infos: Vec<BrifInfo> = Vec::new();
+        for (bi, blk) in fn_.blocks.iter().enumerate() {
+            let Some(term) = blk.terminator() else {
+                continue;
+            };
+            if term.op_base() != "brif" {
+                continue;
+            }
+            let Some(cpos) = term.operands.find(',') else {
+                continue;
+            };
+            let cond = term.operands[..cpos].trim();
+            let cond_leaf = f.resolve(cond);
+            let Some((pbi, pii)) = f
+                .producer_entry(cond_leaf)
+                .or_else(|| f.producer_entry(cond))
+            else {
+                continue;
+            };
+            let Some(cinst) = fn_.blocks.get(pbi).and_then(|b| b.insts.get(pii)) else {
+                continue;
+            };
+            if cinst.op_base() != "icmp" {
+                continue;
+            }
+            let Some((cc, a, b)) = parse_icmp(cinst) else {
+                continue;
+            };
+            let Some((ts, fs)) = brif_target_slices(&term.operands) else {
+                continue;
+            };
+            brif_infos.push(BrifInfo {
+                bi,
+                cc,
+                a,
+                b,
+                true_label: parse_block_spec_ref(ts).0.to_string(),
+                false_label: parse_block_spec_ref(fs).0.to_string(),
+            });
+        }
+        f.brif_infos = brif_infos;
         f
     }
 
@@ -1346,12 +1432,13 @@ pub struct Cfg {
 impl Cfg {
     pub fn build(fn_: &ClifFunction) -> Self {
         let n = fn_.blocks.len();
-        let labels: Vec<String> = fn_.blocks.iter().map(|b| b.label.clone()).collect();
+        let mut labels: Vec<String> = Vec::with_capacity(n);
         let mut idx = HashMap::with_capacity(n);
-        for (i, l) in labels.iter().enumerate() {
-            idx.insert(l.clone(), i);
+        for (i, b) in fn_.blocks.iter().enumerate() {
+            labels.push(b.label.clone());
+            idx.insert(b.label.clone(), i);
         }
-        let mut edges = Vec::new();
+        let mut edges = Vec::with_capacity(n * 2);
         let mut out_edges = vec![Vec::new(); n];
         let mut in_edges = vec![Vec::new(); n];
         if n == 0 {
@@ -1597,6 +1684,114 @@ impl Cfg {
         }
         body
     }
+}
+
+struct FreshBlockIds {
+    next: u32,
+}
+
+impl FreshBlockIds {
+    fn new(fn_: &ClifFunction) -> Self {
+        let mut max_id = 0u32;
+        for b in &fn_.blocks {
+            if let Some(rest) = b.label.strip_prefix("block") {
+                if !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_digit()) {
+                    if let Ok(n) = rest.parse::<u32>() {
+                        max_id = max_id.max(n);
+                    }
+                }
+            }
+        }
+        Self { next: max_id + 1 }
+    }
+    fn new_label(&mut self) -> String {
+        let l = format!("block{}", self.next);
+        self.next += 1;
+        l
+    }
+}
+
+fn replace_block_tokens(text: &str, mapping: &HashMap<String, String>) -> String {
+    if mapping.is_empty() || !text.contains("block") {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n + 16);
+    let mut i = 0usize;
+    while i < n {
+        if i + 5 <= n && &bytes[i..i + 5] == b"block" && (i == 0 || !is_ident_byte(bytes[i - 1]))
+        {
+            let mut j = i + 5;
+            while j < n && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 5 && (j >= n || !is_ident_byte(bytes[j])) {
+                let tok = &text[i..j];
+                if let Some(rep) = mapping.get(tok) {
+                    out.extend_from_slice(rep.as_bytes());
+                } else {
+                    out.extend_from_slice(tok.as_bytes());
+                }
+                i = j;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+fn replace_inst_tokens(
+    inst: &ClifInst,
+    val_map: Option<&HashMap<String, String>>,
+    label_map: Option<&HashMap<String, String>>,
+) -> ClifInst {
+    let raw = inst.raw.as_str();
+    let (code_raw, comment) = match raw.find(';') {
+        Some(p) => (&raw[..p], &raw[p..]),
+        None => (raw, ""),
+    };
+    let mut code = code_raw.to_string();
+    if let Some(vm) = val_map {
+        if !vm.is_empty() && code.contains('v') {
+            code = replace_value_tokens(&code, vm);
+        }
+    }
+    if let Some(lm) = label_map {
+        if !lm.is_empty() && code.contains("block") {
+            code = replace_block_tokens(&code, lm);
+        }
+    }
+    let mut full = code;
+    full.push_str(comment);
+    ClifInst::parse(&full)
+}
+
+fn reachable_avoiding(
+    fn_: &ClifFunction,
+    block_map: &HashMap<String, usize>,
+    start: &str,
+    avoid: &HashSet<&str>,
+) -> HashSet<String> {
+    let mut out: HashSet<String> = HashSet::new();
+    let mut stack: Vec<String> = vec![start.to_string()];
+    while let Some(lab) = stack.pop() {
+        if out.contains(&lab) || avoid.contains(lab.as_str()) {
+            continue;
+        }
+        let Some(&bi) = block_map.get(&lab) else {
+            continue;
+        };
+        out.insert(lab);
+        for e in block_edges(&fn_.blocks[bi]) {
+            if !out.contains(&e.dst) && !avoid.contains(e.dst.as_str()) {
+                stack.push(e.dst);
+            }
+        }
+    }
+    out
 }
 
 struct FreshIds {
@@ -2053,22 +2248,10 @@ fn pass_select_diamonds(fn_: &mut ClifFunction) -> Vec<RewriteAction> {
             .filter(|n| *n != &root)
             .cloned()
             .collect();
-        // Safety: no block outside the collapsed tree may branch into a child.
-        let mut outside_refs = false;
-        'outer: for blk in &fn_.blocks {
-            if summary.nodes.contains(&blk.label) {
-                continue;
-            }
-            for e in block_edges(blk) {
-                if children.contains(&e.dst) {
-                    outside_refs = true;
-                    break 'outer;
-                }
-            }
-        }
-        if outside_refs {
-            continue;
-        }
+        // Safety: every non-root node in the collapsed tree was verified to have
+        // exactly one incoming edge (pred_count == 1), so no outside block can
+        // branch into a child.  Checked in O(1) via the precomputed counts
+        // instead of rescanning all blocks per root (was O(roots * N)).
         let term_text = match summary.kind {
             SelectKind::Return => {
                 if summary.exprs.is_empty() {
@@ -2127,6 +2310,7 @@ fn pass_select_diamonds(fn_: &mut ClifFunction) -> Vec<RewriteAction> {
 #[derive(Clone, Debug)]
 struct CheckInfo {
     block: String,
+    cond: String,
     cc: String,
     base: String,
     const_val: i64,
@@ -2227,6 +2411,7 @@ fn extract_checks(fn_: &ClifFunction, facts: &ValueFacts) -> Vec<CheckInfo> {
         let cv = to_signed64(const_val) as i64;
         checks.push(CheckInfo {
             block: blk.label.clone(),
+            cond,
             cc: cc.clone(),
             base: base.clone(),
             const_val: cv,
@@ -2387,7 +2572,6 @@ fn pass_dominated_duplicate_checks(
     if truths.is_empty() {
         return actions;
     }
-    let bmap = fn_.block_map();
     let mut folded_blocks: HashSet<String> = HashSet::new();
     for ch in checks {
         let Some(found_key_truth) = truths.get(&ch.block) else {
@@ -2409,7 +2593,7 @@ fn pass_dominated_duplicate_checks(
         } else {
             &ch.false_label
         };
-        let Some(&bi) = bmap.get(&ch.block) else {
+        let Some(&bi) = cfg.idx.get(&ch.block) else {
             continue;
         };
         let Some(ti) = fn_.blocks[bi].terminator_idx() else {
@@ -2478,7 +2662,6 @@ struct TagAnalysis<'a> {
     fn_: &'a ClifFunction,
     facts: &'a ValueFacts,
     cfg: &'a Cfg,
-    param_def_idx: HashMap<String, usize>,
     ref_constraints: HashMap<String, Vec<(usize, i32)>>,
     edge_refine: HashMap<usize, (String, i32, bool)>,
     leaf_cache: HashMap<String, String>,
@@ -2535,13 +2718,11 @@ impl<'a> TagAnalysis<'a> {
         })
     }
     fn fact_at_leaf(&self, leaf: &str, block_idx: usize, param_fact: &HashMap<String, i32>) -> i32 {
-        let mut f = if self.facts.param_info.contains_key(leaf) {
-            let pbidx = self.param_def_idx.get(leaf).copied();
-            match pbidx {
-                Some(pb) if pb == block_idx || self.cfg.dom_i(pb, block_idx) => {
-                    param_fact.get(leaf).copied().unwrap_or(TAG_UNINIT)
-                }
-                _ => TAG_TOP,
+        let mut f = if let Some(&(pb, _)) = self.facts.param_info.get(leaf) {
+            if pb == block_idx || self.cfg.dom_i(pb, block_idx) {
+                param_fact.get(leaf).copied().unwrap_or(TAG_UNINIT)
+            } else {
+                TAG_TOP
             }
         } else if let Some(c) = self.const_of_leaf(leaf) {
             if (0..=255).contains(&c) {
@@ -2588,16 +2769,16 @@ impl<'a> TagAnalysis<'a> {
         if !self.cfg.reachable[bi] || bi == self.cfg.entry {
             return TAG_TOP;
         }
-        let edge_ids = self.cfg.in_edges[bi].clone();
+        let cfg_ref = self.cfg;
         let mut f = TAG_UNINIT;
-        for ei in edge_ids {
-            let edge = self.cfg.edges[ei].clone();
-            if !self.cfg.reachable[edge.src] {
+        for &ei in &cfg_ref.in_edges[bi] {
+            let edge = &cfg_ref.edges[ei];
+            if !cfg_ref.reachable[edge.src] {
                 continue;
             }
             let ff = if pidx < edge.args.len() {
-                let arg = edge.args[pidx].clone();
-                self.edge_arg_fact(&arg, edge.src, &edge, param_fact)
+                let arg = edge.args[pidx].as_str();
+                self.edge_arg_fact(arg, edge.src, edge, param_fact)
             } else {
                 TAG_TOP
             };
@@ -2682,28 +2863,21 @@ fn pass_global_tag_propagation(
         fact: i32,
     }
     let folds: Vec<TagFold> = {
-        let mut param_def_idx: HashMap<String, usize> = HashMap::new();
-        for (bi, blk) in fn_.blocks.iter().enumerate() {
-            for (pv, _) in &blk.params {
-                param_def_idx.insert(pv.clone(), bi);
-            }
-        }
         let mut ta = TagAnalysis {
             fn_,
             facts,
             cfg,
-            param_def_idx,
             ref_constraints: HashMap::new(),
             edge_refine: HashMap::new(),
             leaf_cache: HashMap::new(),
         };
         struct Eligible {
-            ch: CheckInfo,
+            idx: usize,
             leaf: String,
             bi: usize,
         }
         let mut eligible: Vec<Eligible> = Vec::new();
-        for ch in checks {
+        for (ci, ch) in checks.iter().enumerate() {
             let Some(&bi) = cfg.idx.get(&ch.block) else {
                 continue;
             };
@@ -2715,7 +2889,7 @@ fn pass_global_tag_propagation(
             }
             let leaf = ta.leaf_of(&ch.base);
             eligible.push(Eligible {
-                ch: ch.clone(),
+                idx: ci,
                 leaf,
                 bi,
             });
@@ -2760,15 +2934,15 @@ fn pass_global_tag_propagation(
             }
         }
         for e in &eligible {
-            if !(0..=255).contains(&e.ch.const_val) {
+            if !(0..=255).contains(&checks[e.idx].const_val) {
                 continue;
             }
-            let k = e.ch.const_val as i32;
+            let k = checks[e.idx].const_val as i32;
             let src_idx = e.bi;
-            let (target_label, want_true) = if e.ch.cc == "eq" {
-                (&e.ch.true_label, true)
+            let (target_label, want_true) = if checks[e.idx].cc == "eq" {
+                (&checks[e.idx].true_label, true)
             } else {
-                (&e.ch.false_label, false)
+                (&checks[e.idx].false_label, false)
             };
             if let Some(&target_idx) = cfg.idx.get(target_label) {
                 if cfg.reachable[target_idx] && target_idx != src_idx {
@@ -2827,45 +3001,44 @@ fn pass_global_tag_propagation(
         let mut folds = Vec::new();
         let mut folded_blocks: HashSet<String> = HashSet::new();
         for e in &eligible {
-            if folded_blocks.contains(&e.ch.block) {
+            if folded_blocks.contains(&checks[e.idx].block) {
                 continue;
             }
             let fact = ta.fact_at_leaf(&e.leaf, e.bi, &param_fact);
             if fact < 0 {
                 continue;
             }
-            let cond_true = if e.ch.cc == "eq" {
-                fact == e.ch.const_val as i32
+            let cond_true = if checks[e.idx].cc == "eq" {
+                fact == checks[e.idx].const_val as i32
             } else {
-                fact != e.ch.const_val as i32
+                fact != checks[e.idx].const_val as i32
             };
             let target_spec = if cond_true {
-                e.ch.true_spec.clone()
+                checks[e.idx].true_spec.clone()
             } else {
-                e.ch.false_spec.clone()
+                checks[e.idx].false_spec.clone()
             };
             let target_label = if cond_true {
-                e.ch.true_label.clone()
+                checks[e.idx].true_label.clone()
             } else {
-                e.ch.false_label.clone()
+                checks[e.idx].false_label.clone()
             };
-            folded_blocks.insert(e.ch.block.clone());
+            folded_blocks.insert(checks[e.idx].block.clone());
             folds.push(TagFold {
-                block: e.ch.block.clone(),
+                block: checks[e.idx].block.clone(),
                 target_spec,
                 target_label,
-                base: e.ch.base.clone(),
-                key_str: e.ch.key_str(),
-                const_val: e.ch.const_val,
-                is_tag: e.ch.is_tag,
+                base: checks[e.idx].base.clone(),
+                key_str: checks[e.idx].key_str(),
+                const_val: checks[e.idx].const_val,
+                is_tag: checks[e.idx].is_tag,
                 fact,
             });
         }
         folds
     };
-    let bmap = fn_.block_map();
     for f in folds {
-        let Some(&bi) = bmap.get(&f.block) else {
+        let Some(&bi) = cfg.idx.get(&f.block) else {
             continue;
         };
         let Some(ti) = fn_.blocks[bi].terminator_idx() else {
@@ -2890,6 +3063,1526 @@ fn pass_global_tag_propagation(
         actions.push(act);
     }
     actions
+}
+
+// ---------------------------------------------------------------------------
+// Pass I/L: bounded loop tag check hoisting + multi-param tag versioning
+// ---------------------------------------------------------------------------
+
+struct KnownTagProver<'a> {
+    fn_: &'a ClifFunction,
+    facts: &'a ValueFacts,
+    cfg: &'a Cfg,
+    memo: HashMap<String, Option<u32>>,
+    in_prog: HashSet<String>,
+}
+
+impl<'a> KnownTagProver<'a> {
+    fn known(&mut self, v: &str) -> Option<u32> {
+        let rv = self.facts.resolve(v.trim()).to_string();
+        if let Some(&m) = self.memo.get(&rv) {
+            return m;
+        }
+        if self.in_prog.contains(&rv) {
+            return None;
+        }
+        if let Some(c) = self.facts.get_const_with(&rv, self.fn_) {
+            let res = (c as u64 & 0xffff_ffff) as u32;
+            self.memo.insert(rv, Some(res));
+            return Some(res);
+        }
+        if let Some(&(pblock, pidx)) = self.facts.param_info.get(&rv) {
+            if pblock >= self.cfg.n || !self.cfg.reachable[pblock] || pblock == self.cfg.entry
+            {
+                self.memo.insert(rv, None);
+                return None;
+            }
+            let mut edge_info: Vec<(usize, Option<String>)> = Vec::new();
+            for &ei in &self.cfg.in_edges[pblock] {
+                let e = &self.cfg.edges[ei];
+                if !self.cfg.reachable[e.src] {
+                    continue;
+                }
+                let arg = if pidx < e.args.len() {
+                    Some(e.args[pidx].trim().to_string())
+                } else {
+                    None
+                };
+                edge_info.push((e.src, arg));
+            }
+            self.in_prog.insert(rv.clone());
+            let mut common: Option<u32> = None;
+            let mut ok = true;
+            for (src, arg_opt) in edge_info {
+                let Some(arg) = arg_opt else {
+                    ok = false;
+                    break;
+                };
+                if src == pblock && self.facts.resolve(&arg) == rv.as_str() {
+                    continue;
+                }
+                if self.facts.resolve(&arg) == rv.as_str() {
+                    continue;
+                }
+                match self.known(&arg) {
+                    Some(t) => {
+                        if let Some(c) = common {
+                            if c != t {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            common = Some(t);
+                        }
+                    }
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            self.in_prog.remove(&rv);
+            let res = if ok && common.is_some() { common } else { None };
+            self.memo.insert(rv, res);
+            return res;
+        }
+        let fn_ref = self.fn_;
+        let Some(inst) = self.facts.producer_inst(fn_ref, &rv) else {
+            self.memo.insert(rv, None);
+            return None;
+        };
+        let opb = inst.op_base().to_string();
+        self.in_prog.insert(rv.clone());
+        let mut res: Option<u32> = None;
+        if opb == "iconst" {
+            if let Some(c) = parse_int_imm(&inst.operands) {
+                res = Some((c as u64 & 0xffff_ffff) as u32);
+            }
+        } else if opb == "ireduce" && (inst.opcode == "ireduce.i32" || inst.opcode == "ireduce")
+        {
+            let parts = split_top_level(&inst.operands, ',');
+            if parts.len() == 1 {
+                if let Some(t) = self.known(parts[0].trim()) {
+                    res = Some(t & 0xffff_ffff);
+                }
+            }
+        } else if opb == "select" {
+            let parts = split_top_level(&inst.operands, ',');
+            if parts.len() == 3 {
+                let t1 = self.known(parts[1].trim());
+                let t2 = self.known(parts[2].trim());
+                if let (Some(a), Some(b)) = (t1, t2) {
+                    if a == b {
+                        res = Some(a);
+                    }
+                }
+            }
+        }
+        self.in_prog.remove(&rv);
+        self.memo.insert(rv, res);
+        res
+    }
+}
+
+fn prove_known_tag_value(facts: &ValueFacts, cfg: &Cfg, fn_: &ClifFunction, v: &str) -> Option<u32> {
+    let mut p = KnownTagProver {
+        fn_,
+        facts,
+        cfg,
+        memo: HashMap::new(),
+        in_prog: HashSet::new(),
+    };
+    p.known(v)
+}
+
+fn find_header_param_index(
+    val: &str,
+    val_to_hidx: &HashMap<String, usize>,
+    facts: &ValueFacts,
+    fn_: &ClifFunction,
+) -> Option<usize> {
+    let raw = val.trim();
+    if let Some(&h) = val_to_hidx.get(raw) {
+        return Some(h);
+    }
+    let mut cur = facts.resolve(raw).to_string();
+    let mut seen: HashSet<String> = HashSet::new();
+    while !cur.is_empty() && seen.insert(cur.clone()) {
+        if let Some(&hidx) = val_to_hidx.get(&cur) {
+            return Some(hidx);
+        }
+        let Some(inst) = facts.producer_inst(fn_, &cur) else {
+            break;
+        };
+        let opb = inst.op_base();
+        if matches!(opb, "ireduce" | "uextend" | "sextend") {
+            let parts = split_top_level(&inst.operands, ',');
+            if parts.len() != 1 {
+                break;
+            }
+            cur = facts.resolve(parts[0].trim()).to_string();
+            continue;
+        }
+        break;
+    }
+    None
+}
+
+fn def_block_idx(facts: &ValueFacts, v: &str) -> Option<usize> {
+    let rv = facts.resolve(v.trim());
+    if let Some(&(pb, _)) = facts.param_info.get(rv) {
+        return Some(pb);
+    }
+    facts.producer_block(rv)
+}
+
+/// Bounded loop-node discovery for a back-edge header: abort as soon as more
+/// than `max_nodes` nodes are discovered (keeps huge-function scanning O(1)).
+fn loop_nodes_bounded(cfg: &Cfg, header: usize, max_nodes: usize) -> Option<Vec<usize>> {
+    if header >= cfg.n || cfg.tin[header] == -1 {
+        return None;
+    }
+    let mut body: Vec<usize> = vec![header];
+    let mut in_body: HashSet<usize> = HashSet::new();
+    in_body.insert(header);
+    let in_edges: Vec<usize> = cfg.in_edges[header].clone();
+    for ei in in_edges {
+        let p = cfg.edges[ei].src;
+        if !cfg.dom_i(header, p) {
+            continue;
+        }
+        let mut stack = vec![p];
+        while let Some(cur) = stack.pop() {
+            if in_body.contains(&cur) || !cfg.dom_i(header, cur) {
+                continue;
+            }
+            in_body.insert(cur);
+            body.push(cur);
+            if body.len() > max_nodes {
+                return None;
+            }
+            for &pei in &cfg.in_edges[cur] {
+                let q = cfg.edges[pei].src;
+                if !in_body.contains(&q) && cfg.dom_i(header, q) {
+                    stack.push(q);
+                }
+            }
+        }
+    }
+    Some(body)
+}
+
+fn loop_code_inst_count(fn_: &ClifFunction, nodes: &[usize]) -> usize {
+    let mut n = 0usize;
+    for &bi in nodes {
+        if let Some(b) = fn_.blocks.get(bi) {
+            n += b.code_insts().count();
+        }
+    }
+    n
+}
+
+fn pass_loop_tag_hoist(
+    fn_: &mut ClifFunction,
+    facts: &ValueFacts,
+    cfg: &Cfg,
+    checks: &[CheckInfo],
+) -> Vec<RewriteAction> {
+    let mut actions = Vec::new();
+    let bmap = &cfg.idx;
+    let entry_label = cfg.labels.get(cfg.entry).cloned().unwrap_or_default();
+    let check_blocks: HashSet<&str> = checks
+        .iter()
+        .filter(|c| c.is_tag)
+        .map(|c| c.block.as_str())
+        .collect();
+    let candidates: Vec<&CheckInfo> = checks
+        .iter()
+        .filter(|ch| {
+            ch.is_tag
+                && ch.const_val == 1
+                && ch.cc == "eq"
+                && !check_blocks.contains(ch.true_label.as_str())
+                && bmap.contains_key(&ch.block)
+                && bmap
+                    .get(&ch.false_label)
+                    .map(|&bi| fn_.blocks[bi].cold)
+                    .unwrap_or(false)
+        })
+        .collect();
+    if candidates.is_empty() {
+        return actions;
+    }
+    for ch in candidates {
+        if ch.block == entry_label || fn_.versioned_headers.contains(&ch.block) {
+            continue;
+        }
+        let Some(&hi) = bmap.get(&ch.block) else {
+            continue;
+        };
+        let bedges = cfg.backedges_into(hi);
+        if bedges.is_empty() {
+            continue;
+        }
+        let h_params: Vec<(String, String)> = fn_.blocks[hi].params.clone();
+        let param_idx = h_params.iter().position(|(pv, _)| {
+            facts.resolve(pv) == ch.base.as_str()
+                || pv == &ch.base
+                || facts.resolve(&ch.base) == facts.resolve(pv)
+        });
+        let Some(param_idx) = param_idx else { continue };
+        let mut ok_all = true;
+        for &be in &bedges {
+            let e = &cfg.edges[be];
+            if param_idx >= e.args.len() {
+                ok_all = false;
+                break;
+            }
+            let arg = e.args[param_idx].trim();
+            let cval = facts.get_const_with(arg, fn_);
+            let rarg = facts.resolve(arg);
+            let same = rarg == ch.base.as_str() || rarg == facts.resolve(&ch.base);
+            if !(cval == Some(1) || same) {
+                ok_all = false;
+                break;
+            }
+        }
+        if !ok_all {
+            continue;
+        }
+        let orig_insts: Vec<ClifInst> = fn_.blocks[hi].insts.clone();
+        let Some(term_idx) = fn_.blocks[hi].terminator_idx() else {
+            continue;
+        };
+        let term = &orig_insts[term_idx];
+        if term.op_base() != "brif" || term.opcode != "brif" {
+            continue;
+        }
+        let mut chain_inst_ids: HashSet<usize> = HashSet::new();
+        let mut res_to_idx: HashMap<String, usize> = HashMap::new();
+        for (idx, inst) in orig_insts.iter().enumerate() {
+            for r in &inst.results {
+                res_to_idx.insert(r.clone(), idx);
+            }
+        }
+        let mut work: Vec<String> = vec![ch.cond.clone()];
+        while let Some(val) = work.pop() {
+            let rv = facts.resolve(&val).to_string();
+            for cand_v in [val, rv] {
+                if cand_v.is_empty() {
+                    continue;
+                }
+                if let Some(&idx) = res_to_idx.get(&cand_v) {
+                    if chain_inst_ids.insert(idx) {
+                        for u in orig_insts[idx].uses_values() {
+                            work.push(u);
+                        }
+                    }
+                }
+            }
+        }
+        let alias_indices: Vec<usize> = orig_insts
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| i.is_alias && !i.opcode.is_empty())
+            .map(|(i, _)| i)
+            .collect();
+        let mut safe_header = true;
+        for (idx, inst) in orig_insts.iter().enumerate() {
+            if inst.opcode.is_empty() || idx == term_idx {
+                continue;
+            }
+            if inst.is_alias || chain_inst_ids.contains(&idx) {
+                continue;
+            }
+            if !matches!(
+                inst.op_base(),
+                "iconst" | "f32const" | "f64const" | "bconst" | "null" | "true" | "false"
+            ) {
+                safe_header = false;
+                break;
+            }
+        }
+        if !safe_header {
+            continue;
+        }
+        let parts = split_top_level(&term.operands, ',');
+        if parts.len() != 3 {
+            continue;
+        }
+        let true_spec = parts[1].trim().to_string();
+        let false_spec = parts[2].trim().to_string();
+        let (true_label, true_args) = parse_block_spec(&true_spec);
+        if true_label == ch.block {
+            continue;
+        }
+        let Some(loop_nodes) = loop_nodes_bounded(cfg, hi, 25) else {
+            continue;
+        };
+        if loop_nodes.len() <= 1 || loop_nodes.len() > 25 {
+            continue;
+        }
+        if loop_code_inst_count(fn_, &loop_nodes) > 250 {
+            continue;
+        }
+        let mut avoid: HashSet<&str> = HashSet::new();
+        avoid.insert(ch.block.as_str());
+        let rename_blocks = reachable_avoiding(fn_, bmap, &true_label, &avoid);
+        let false_reach = reachable_avoiding(fn_, bmap, &ch.false_label, &avoid);
+        let old_params: Vec<String> = h_params.iter().map(|(v, _)| v.clone()).collect();
+        let old_aliases: Vec<String> = alias_indices
+            .iter()
+            .filter_map(|&i| orig_insts[i].results.first().cloned())
+            .collect();
+        let old_names: HashSet<String> = old_params
+            .iter()
+            .chain(old_aliases.iter())
+            .cloned()
+            .collect();
+        let shared: HashSet<&String> = rename_blocks.intersection(&false_reach).collect();
+        let mut ambiguous = false;
+        for blk in &fn_.blocks {
+            if !shared.contains(&blk.label) {
+                continue;
+            }
+            for inst in &blk.insts {
+                if inst
+                    .uses_values()
+                    .iter()
+                    .any(|v| old_names.contains(v))
+                {
+                    ambiguous = true;
+                    break;
+                }
+            }
+            if ambiguous {
+                break;
+            }
+        }
+        if ambiguous {
+            continue;
+        }
+        let mut bad_use = false;
+        for blk in &fn_.blocks {
+            if blk.label == ch.block
+                || rename_blocks.contains(&blk.label)
+                || false_reach.contains(&blk.label)
+            {
+                continue;
+            }
+            for inst in &blk.insts {
+                if inst
+                    .uses_values()
+                    .iter()
+                    .any(|v| old_names.contains(v))
+                {
+                    bad_use = true;
+                    break;
+                }
+            }
+            if bad_use {
+                break;
+            }
+        }
+        if bad_use {
+            continue;
+        }
+        let mut fblocks = FreshBlockIds::new(fn_);
+        let fast_label = fblocks.new_label();
+        let mut fresh = FreshIds::new(facts.max_v);
+        let new_params: Vec<(String, String)> = h_params
+            .iter()
+            .map(|(_, ty)| (fresh.new_v(), ty.clone()))
+            .collect();
+        let fresh_alias_names: Vec<String> =
+            old_aliases.iter().map(|_| fresh.new_v()).collect();
+        let mut rename_map: HashMap<String, String> = HashMap::new();
+        for ((pv, _), (np, _)) in h_params.iter().zip(new_params.iter()) {
+            rename_map.insert(pv.clone(), np.clone());
+        }
+        for (old_a, new_a) in old_aliases.iter().zip(fresh_alias_names.iter()) {
+            rename_map.insert(old_a.clone(), new_a.clone());
+        }
+        let mut guard_insts: Vec<ClifInst> = Vec::new();
+        for (idx, inst) in orig_insts.iter().enumerate() {
+            if inst.opcode.is_empty() || idx == term_idx {
+                continue;
+            }
+            guard_insts.push(ClifInst::parse(&inst.raw));
+        }
+        let old_param_arg_str = old_params.join(", ");
+        let new_true_spec = if old_param_arg_str.is_empty() {
+            fast_label.clone()
+        } else {
+            format!("{fast_label}({old_param_arg_str})")
+        };
+        guard_insts.push(ClifInst::parse(&format!(
+            "brif {}, {}, {}",
+            ch.cond, new_true_spec, false_spec
+        )));
+        let mut fast_lines: Vec<String> = Vec::new();
+        for (old_a, new_a) in old_aliases.iter().zip(fresh_alias_names.iter()) {
+            let mut target = facts.resolve(old_a).to_string();
+            if target == *old_a {
+                for &i in &alias_indices {
+                    if orig_insts[i].results.first().map(|s| s.as_str()) == Some(old_a.as_str())
+                    {
+                        if let Some(t) = orig_insts[i].alias_target.as_ref() {
+                            target = t.clone();
+                        }
+                        break;
+                    }
+                }
+            }
+            let mapped_target = rename_map.get(&target).cloned().unwrap_or(target);
+            fast_lines.push(format!("{new_a} -> {mapped_target}"));
+        }
+        if fast_lines.is_empty() && !old_aliases.is_empty() {
+            continue;
+        }
+        let mapped_true_args: Vec<String> = true_args
+            .iter()
+            .map(|a| replace_value_tokens(a.trim(), &rename_map))
+            .collect();
+        let mapped_true_spec = if mapped_true_args.is_empty() {
+            true_label.clone()
+        } else {
+            format!("{true_label}({})", mapped_true_args.join(", "))
+        };
+        fast_lines.push(format!("jump {mapped_true_spec}"));
+        let fast_header = format!(
+            "{fast_label}({}):",
+            new_params
+                .iter()
+                .map(|(np, ty)| format!("{np}: {ty}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let fast_blk = ClifBlock {
+            label: fast_label.clone(),
+            params: new_params.clone(),
+            cold: false,
+            header_raw: fast_header,
+            insts: fast_lines.iter().map(|l| ClifInst::parse(l)).collect(),
+        };
+        // Apply renames/backedge retargeting in true-reachable region.
+        for bi in 0..fn_.blocks.len() {
+            if !rename_blocks.contains(&fn_.blocks[bi].label) {
+                continue;
+            }
+            let n_insts = fn_.blocks[bi].insts.len();
+            for ii in 0..n_insts {
+                let inst = &fn_.blocks[bi].insts[ii];
+                if inst.opcode.is_empty() {
+                    continue;
+                }
+                if inst.uses_values().iter().any(|v| rename_map.contains_key(v)) {
+                    let ni = replace_inst_tokens(inst, Some(&rename_map), None);
+                    fn_.blocks[bi].insts[ii] = ni;
+                }
+            }
+            let term_edges_cur = block_edges(&fn_.blocks[bi]);
+            if term_edges_cur.iter().any(|e| e.dst == ch.block) {
+                if let Some(ti) = fn_.blocks[bi].terminator_idx() {
+                    let mut lm: HashMap<String, String> = HashMap::new();
+                    lm.insert(ch.block.clone(), fast_label.clone());
+                    let raw_new = replace_block_tokens(&fn_.blocks[bi].insts[ti].raw, &lm);
+                    fn_.blocks[bi].insts[ti] = ClifInst::parse(&raw_new);
+                }
+            }
+        }
+        // Guard keeps original header label/params/aliases/check chain.
+        fn_.blocks[hi].insts = guard_insts;
+        fn_.blocks.insert(hi + 1, fast_blk);
+        fn_.versioned_headers.insert(ch.block.clone());
+        if fresh.next > 1 {
+            fn_.max_v = fn_.max_v.max(fresh.next - 1);
+        }
+        let mut act = RewriteAction::new("loop_tag_check_hoist")
+            .rule("loop_invariant_tag_check_hoisting")
+            .block(&ch.block)
+            .description(format!(
+                "hoisted loop-invariant tag check {} in {} into pre-header guard; fast header {} has 0 tag checks on loop back-edges",
+                ch.key_str(), ch.block, fast_label
+            ))
+            .extra("fast_header", serde_json::json!(fast_label))
+            .extra("check", serde_json::json!(ch.key_str()))
+            .extra("tag_checks_hoisted", serde_json::json!(1));
+        act.tag_checks_removed = 0;
+        actions.push(act);
+        return actions;
+    }
+    actions
+}
+
+struct UsesIndex {
+    uses: Vec<Vec<(u32, u32)>>,
+}
+
+impl UsesIndex {
+    fn build(fn_: &ClifFunction) -> Self {
+        let len = fn_.max_v as usize + 1;
+        let mut uses: Vec<Vec<(u32, u32)>> = vec![Vec::new(); len];
+        for (bi, blk) in fn_.blocks.iter().enumerate() {
+            for (ii, inst) in blk.insts.iter().enumerate() {
+                if inst.opcode.is_empty() {
+                    continue;
+                }
+                for u in inst.uses_values() {
+                    if let Some(id) = parse_v_id(&u) {
+                        if (id as usize) < len {
+                            uses[id as usize].push((bi as u32, ii as u32));
+                        }
+                    }
+                }
+            }
+        }
+        Self { uses }
+    }
+    fn get(&self, v: &str) -> &[(u32, u32)] {
+        parse_v_id(v)
+            .and_then(|id| self.uses.get(id as usize).map(|v| v.as_slice()))
+            .unwrap_or(&[])
+    }
+}
+
+struct ChainRec {
+    block: String,
+    ch: CheckInfo,
+    hidx: usize,
+    k: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_version_loop_tag(
+    fn_: &mut ClifFunction,
+    facts: &ValueFacts,
+    cfg: &Cfg,
+    checks_by_block: &HashMap<&str, &CheckInfo>,
+    header_label: &str,
+    bedges: &[usize],
+    actions: &mut Vec<RewriteAction>,
+    uses_idx: &UsesIndex,
+) -> bool {
+    let bmap = &cfg.idx;
+    let Some(&hi) = bmap.get(header_label) else {
+        return false;
+    };
+    let h_params: Vec<(String, String)> = fn_.blocks[hi].params.clone();
+    if h_params.is_empty() || hi == cfg.entry {
+        return false;
+    }
+    // Quick necessary-condition prefilter: header (or its unconditional jump
+    // target) must contain a tag-eq check, otherwise chain_records is empty.
+    let header_has_check = checks_by_block
+        .get(header_label)
+        .map(|c| c.is_tag && c.cc == "eq")
+        .unwrap_or(false);
+    if !header_has_check {
+        let term = fn_.blocks[hi].terminator();
+        let mut ok = false;
+        if let Some(t) = term {
+            if t.op_base() == "jump" {
+                let (nxt, _) = parse_block_spec_ref(&t.operands);
+                if let Some(&ni) = bmap.get(nxt) {
+                    if checks_by_block
+                        .get(nxt)
+                        .map(|c| c.is_tag && c.cc == "eq")
+                        .unwrap_or(false)
+                    {
+                        let preds: Vec<usize> = cfg.in_edges[ni]
+                            .iter()
+                            .map(|&e| cfg.edges[e].src)
+                            .filter(|&s| cfg.reachable[s])
+                            .collect();
+                        ok = preds.len() == 1 && preds[0] == hi;
+                    }
+                }
+            }
+        }
+        if !ok {
+            return false;
+        }
+    }
+    let Some(loop_nodes_vec) = loop_nodes_bounded(cfg, hi, 25) else {
+        return false;
+    };
+    if loop_nodes_vec.len() <= 1 || loop_nodes_vec.len() > 25 {
+        return false;
+    }
+    if loop_code_inst_count(fn_, &loop_nodes_vec) > 250 {
+        return false;
+    }
+    let loop_nodes: HashSet<usize> = loop_nodes_vec.iter().copied().collect();
+    let nparams = h_params.len();
+    let pre_edges: Vec<usize> = cfg.in_edges[hi]
+        .iter()
+        .copied()
+        .filter(|&ei| {
+            let e = &cfg.edges[ei];
+            !loop_nodes.contains(&e.src) && cfg.reachable[e.src]
+        })
+        .collect();
+    if pre_edges.is_empty() {
+        return false;
+    }
+    for &ei in &pre_edges {
+        if cfg.edges[ei].args.len() != nparams {
+            return false;
+        }
+    }
+
+    let mut block_maps: HashMap<String, HashMap<String, usize>> = HashMap::new();
+    let mut cur_map: HashMap<String, usize> = h_params
+        .iter()
+        .enumerate()
+        .map(|(i, (pv, _))| (pv.clone(), i))
+        .collect();
+    block_maps.insert(header_label.to_string(), cur_map.clone());
+    let mut chain_records: Vec<ChainRec> = Vec::new();
+    let mut cur = header_label.to_string();
+    let mut seen_chain: HashSet<String> = HashSet::new();
+    seen_chain.insert(header_label.to_string());
+    let mut guard_source_blocks: Vec<String> = vec![header_label.to_string()];
+
+    loop {
+        let Some(&ci) = bmap.get(&cur) else {
+            break;
+        };
+        let ch_opt = checks_by_block.get(cur.as_str()).copied();
+        let mut check_ok = false;
+        if let Some(ch) = ch_opt {
+            if ch.is_tag && ch.cc == "eq" {
+                let false_is_cold = bmap
+                    .get(&ch.false_label)
+                    .map(|&bi| fn_.blocks[bi].cold)
+                    .unwrap_or(false)
+                    || !bmap
+                        .get(&ch.false_label)
+                        .map(|&bi| loop_nodes.contains(&bi))
+                        .unwrap_or(false);
+                if false_is_cold {
+                    if let Some(hidx) = find_header_param_index(&ch.base, &cur_map, facts, fn_) {
+                        if hidx < nparams {
+                            check_ok = true;
+                        }
+                    }
+                }
+            }
+        }
+        if check_ok {
+            let ch = ch_opt.unwrap();
+            let Some(term) = fn_.blocks[ci].terminator() else {
+                return false;
+            };
+            if term.op_base() != "brif" {
+                return false;
+            }
+            block_maps.insert(cur.clone(), cur_map.clone());
+            let hidx = find_header_param_index(&ch.base, &cur_map, facts, fn_).unwrap();
+            chain_records.push(ChainRec {
+                block: cur.clone(),
+                ch: ch.clone(),
+                hidx,
+                k: ch.const_val,
+            });
+            if !guard_source_blocks.iter().any(|s| s == &cur) {
+                guard_source_blocks.push(cur.clone());
+            }
+            let (fast_label, fast_args) = parse_block_spec(&ch.true_spec);
+            let cont = loop_nodes.contains(&bmap_fast_opt(bmap, &fast_label).unwrap_or(usize::MAX))
+                && checks_by_block
+                    .get(fast_label.as_str())
+                    .map(|c| c.is_tag && c.cc == "eq")
+                    .unwrap_or(false)
+                && !seen_chain.contains(&fast_label)
+                && fast_label != header_label;
+            if cont {
+                let ni = bmap.get(&fast_label).copied();
+                let preds: Vec<usize> = match ni {
+                    Some(ni) => cfg.in_edges[ni]
+                        .iter()
+                        .map(|&e| cfg.edges[e].src)
+                        .filter(|&s| cfg.reachable[s])
+                        .collect(),
+                    None => Vec::new(),
+                };
+                if preds.len() == 1 && cfg.labels[preds[0]] == cur {
+                    let fb_ok = bmap
+                        .get(&fast_label)
+                        .map(|&bi| fn_.blocks[bi].params.len() == fast_args.len())
+                        .unwrap_or(false);
+                    if fb_ok {
+                        let fi = bmap[&fast_label];
+                        let fb_params: Vec<String> = fn_.blocks[fi]
+                            .params
+                            .iter()
+                            .map(|(pv, _)| pv.clone())
+                            .collect();
+                        let mut next_map = cur_map.clone();
+                        for (pv, arg) in fb_params.iter().zip(fast_args.iter()) {
+                            if let Some(h_arg) =
+                                find_header_param_index(arg, &cur_map, facts, fn_)
+                            {
+                                next_map.insert(pv.clone(), h_arg);
+                            }
+                        }
+                        seen_chain.insert(fast_label.clone());
+                        cur = fast_label;
+                        cur_map = next_map;
+                        continue;
+                    }
+                }
+            }
+            break;
+        } else if cur == header_label && chain_records.is_empty() {
+            let term = fn_.blocks[ci].terminator();
+            let mut advanced = false;
+            if let Some(t) = term {
+                if t.op_base() == "jump" {
+                    let (nxt, nargs) = parse_block_spec_ref(&t.operands);
+                    let nxt_s = nxt.to_string();
+                    if bmap
+                        .get(&nxt_s)
+                        .map(|&ni| loop_nodes.contains(&ni))
+                        .unwrap_or(false)
+                        && nxt_s != header_label
+                        && checks_by_block
+                            .get(nxt_s.as_str())
+                            .map(|c| c.is_tag && c.cc == "eq")
+                            .unwrap_or(false)
+                    {
+                        if let Some(&ni) = bmap.get(&nxt_s) {
+                            let preds: Vec<usize> = cfg.in_edges[ni]
+                                .iter()
+                                .map(|&e| cfg.edges[e].src)
+                                .filter(|&s| cfg.reachable[s])
+                                .collect();
+                            if preds.len() == 1
+                                && cfg.labels[preds[0]] == cur
+                                && fn_.blocks[ni].params.len() == nargs.len()
+                            {
+                                let nb_params: Vec<String> = fn_.blocks[ni]
+                                    .params
+                                    .iter()
+                                    .map(|(pv, _)| pv.clone())
+                                    .collect();
+                                let mut next_map = cur_map.clone();
+                                for (pv, arg) in nb_params.iter().zip(nargs.iter()) {
+                                    if let Some(h_arg) =
+                                        find_header_param_index(arg, &cur_map, facts, fn_)
+                                    {
+                                        next_map.insert(pv.clone(), h_arg);
+                                    }
+                                }
+                                block_maps.insert(nxt_s.clone(), next_map.clone());
+                                cur = nxt_s.clone();
+                                cur_map = next_map;
+                                guard_source_blocks.push(nxt_s);
+                                advanced = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if advanced {
+                continue;
+            }
+            break;
+        } else {
+            break;
+        }
+    }
+    if chain_records.is_empty() {
+        return false;
+    }
+    // Every backedge into the header must preserve every checked tag invariant.
+    for crec in &chain_records {
+        let pi = crec.hidx;
+        let k = crec.k;
+        if pi >= nparams {
+            return false;
+        }
+        let pv = h_params[pi].0.clone();
+        let rpv = facts.resolve(&pv).to_string();
+        for &be in bedges {
+            let e = &cfg.edges[be];
+            if pi >= e.args.len() {
+                return false;
+            }
+            let arg = e.args[pi].trim();
+            let rarg = facts.resolve(arg);
+            let preserved = rarg == rpv || arg == pv;
+            if !preserved {
+                match prove_known_tag_value(facts, cfg, fn_, arg) {
+                    Some(t) if (t as i64 & 0xffff_ffff) == (k & 0xffff_ffff) => {}
+                    _ => return false,
+                }
+            }
+        }
+    }
+    // Backward-close check-chain instruction dependencies.
+    let mut def_map: HashMap<String, (usize, usize)> = HashMap::new();
+    for lab in &guard_source_blocks {
+        let Some(&bi) = bmap.get(lab) else { continue };
+        for (ii, inst) in fn_.blocks[bi].insts.iter().enumerate() {
+            if inst.opcode.is_empty() {
+                continue;
+            }
+            for r in &inst.results {
+                def_map.insert(r.clone(), (bi, ii));
+            }
+        }
+    }
+    let mut global_chain_ids: HashSet<(usize, usize)> = HashSet::new();
+    for crec in &chain_records {
+        let mut ids_here: HashSet<(usize, usize)> = HashSet::new();
+        let mut work: Vec<String> = vec![crec.ch.cond.clone()];
+        while let Some(tok) = work.pop() {
+            let rt = facts.resolve(&tok).to_string();
+            for cv in [tok, rt] {
+                if cv.is_empty() {
+                    continue;
+                }
+                let Some(&(bi, ii)) = def_map.get(&cv) else {
+                    continue;
+                };
+                if ids_here.contains(&(bi, ii)) {
+                    continue;
+                }
+                let inst = &fn_.blocks[bi].insts[ii];
+                if !is_pure_instance(inst) {
+                    return false;
+                }
+                ids_here.insert((bi, ii));
+                global_chain_ids.insert((bi, ii));
+                for u in inst.uses_values() {
+                    work.push(u);
+                }
+            }
+        }
+    }
+    // Map check-terminator locations -> true/false target specs.
+    let mut check_terms: HashMap<(usize, usize), (String, String)> = HashMap::new();
+    for crec in &chain_records {
+        let Some(&bi) = bmap.get(&crec.block) else { continue };
+        if let Some(ti) = fn_.blocks[bi].terminator_idx() {
+            let term = &fn_.blocks[bi].insts[ti];
+            let parts = split_top_level(&term.operands, ',');
+            if parts.len() >= 3 {
+                check_terms.insert(
+                    (bi, ti),
+                    (parts[1].trim().to_string(), parts[2].trim().to_string()),
+                );
+            }
+        }
+    }
+    let mut droppable_ids: HashSet<(usize, usize)> = global_chain_ids.clone();
+    let mut changed_drop = true;
+    while changed_drop {
+        changed_drop = false;
+        let current: Vec<(usize, usize)> = droppable_ids.iter().copied().collect();
+        for oid in current {
+            if !droppable_ids.contains(&oid) {
+                continue;
+            }
+            let inst = &fn_.blocks[oid.0].insts[oid.1];
+            let mut keep = false;
+            for r in &inst.results {
+                for &(ub, uii) in uses_idx.get(r) {
+                    let uid = (ub as usize, uii as usize);
+                    if let Some((tspec, _)) = check_terms.get(&uid) {
+                        if tspec.contains('v')
+                            && value_tokens(tspec).iter().any(|t| t == r)
+                        {
+                            keep = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if global_chain_ids.contains(&uid) {
+                        if !droppable_ids.contains(&uid) {
+                            keep = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    keep = true;
+                    break;
+                }
+                if keep {
+                    break;
+                }
+            }
+            if keep {
+                droppable_ids.remove(&oid);
+                changed_drop = true;
+            }
+        }
+    }
+    // Taint closure for fast-reachable exit blocks touching loop values.
+    let mut loop_def_vals: HashSet<String> = HashSet::new();
+    for &bi in &loop_nodes {
+        for (pv, _) in &fn_.blocks[bi].params {
+            loop_def_vals.insert(pv.clone());
+        }
+        for inst in &fn_.blocks[bi].insts {
+            for r in &inst.results {
+                loop_def_vals.insert(r.clone());
+            }
+        }
+    }
+    let check_block_set: HashSet<String> =
+        chain_records.iter().map(|c| c.block.clone()).collect();
+    let mut out_stack: Vec<String> = Vec::new();
+    for &bi in &loop_nodes {
+        let edges = block_edges(&fn_.blocks[bi]);
+        let edges_eff: Vec<TermEdge> = if check_block_set.contains(&fn_.blocks[bi].label) {
+            edges.into_iter().take(1).collect()
+        } else {
+            edges
+        };
+        for e in edges_eff {
+            if let Some(&dst_i) = bmap.get(&e.dst) {
+                if !loop_nodes.contains(&dst_i) {
+                    out_stack.push(e.dst);
+                }
+            }
+        }
+    }
+    let mut fast_out: HashSet<String> = HashSet::new();
+    while let Some(x) = out_stack.pop() {
+        if fast_out.contains(&x) {
+            continue;
+        }
+        let Some(&xi) = bmap.get(&x) else {
+            continue;
+        };
+        if loop_nodes.contains(&xi) {
+            continue;
+        }
+        fast_out.insert(x.clone());
+        for e in block_edges(&fn_.blocks[xi]) {
+            if let Some(&di) = bmap.get(&e.dst) {
+                if loop_nodes.contains(&di) {
+                    return false;
+                }
+                if !fast_out.contains(&e.dst) && !loop_nodes.contains(&di) {
+                    out_stack.push(e.dst);
+                }
+            }
+        }
+    }
+    let mut tainted_set: HashSet<String> = HashSet::new();
+    let mut tainted_list: Vec<String> = Vec::new();
+    let mut fast_out_sorted: Vec<String> = fast_out.iter().cloned().collect();
+    fast_out_sorted.sort();
+    for x in &fast_out_sorted {
+        let Some(&xi) = bmap.get(x) else { continue };
+        let mut used = false;
+        for inst in &fn_.blocks[xi].insts {
+            if inst.is_alias && inst.opcode.is_empty() {
+                continue;
+            }
+            if inst.opcode.is_empty() {
+                continue;
+            }
+            if inst
+                .uses_values()
+                .iter()
+                .any(|v| loop_def_vals.contains(v))
+            {
+                used = true;
+                break;
+            }
+        }
+        if used && tainted_set.insert(x.clone()) {
+            tainted_list.push(x.clone());
+        }
+    }
+    let mut qi = 0usize;
+    while qi < tainted_list.len() {
+        let xlab = tainted_list[qi].clone();
+        qi += 1;
+        let Some(&xi) = bmap.get(&xlab) else {
+            continue;
+        };
+        for &pei in &cfg.in_edges[xi] {
+            let plab = &cfg.labels[cfg.edges[pei].src];
+            if fast_out.contains(plab)
+                && !loop_nodes.contains(&cfg.edges[pei].src)
+                && !tainted_set.contains(plab)
+            {
+                tainted_set.insert(plab.clone());
+                tainted_list.push(plab.clone());
+            }
+        }
+        let mut xvals: Vec<String> = fn_.blocks[xi]
+            .params
+            .iter()
+            .map(|(pv, _)| pv.clone())
+            .collect();
+        for inst in &fn_.blocks[xi].insts {
+            for r in &inst.results {
+                xvals.push(r.clone());
+            }
+        }
+        for v in xvals {
+            for &(ub, _uii) in uses_idx.get(&v) {
+                let ulab = &cfg.labels[ub as usize];
+                if fast_out.contains(ulab)
+                    && !loop_nodes.contains(&(ub as usize))
+                    && !tainted_set.contains(ulab)
+                {
+                    tainted_set.insert(ulab.clone());
+                    tainted_list.push(ulab.clone());
+                }
+            }
+        }
+        if tainted_set.len() > 25 {
+            return false;
+        }
+    }
+    let mut clone_region: Vec<String> = Vec::new();
+    let mut loop_nodes_sorted: Vec<usize> = loop_nodes_vec.clone();
+    loop_nodes_sorted.sort_unstable();
+    for &bi in &loop_nodes_sorted {
+        clone_region.push(fn_.blocks[bi].label.clone());
+    }
+    for lab in &tainted_list {
+        if !clone_region.contains(lab) {
+            clone_region.push(lab.clone());
+        }
+    }
+    if clone_region.len() > 25 {
+        return false;
+    }
+    let mut total_clone_insts = 0usize;
+    for lab in &clone_region {
+        if let Some(&bi) = bmap.get(lab) {
+            total_clone_insts += fn_.blocks[bi].code_insts().count();
+        }
+    }
+    if total_clone_insts > 250 {
+        return false;
+    }
+
+    let mut fresh = FreshIds::new(facts.max_v.max(fn_.max_v));
+    let gparams: Vec<String> = (0..nparams).map(|_| fresh.new_v()).collect();
+    let mut guard_val_map: HashMap<String, String> = h_params
+        .iter()
+        .enumerate()
+        .map(|(i, (pv, _))| (pv.clone(), gparams[i].clone()))
+        .collect();
+    let mut guard_insts: Vec<ClifInst> = Vec::new();
+    for lab in &guard_source_blocks {
+        let Some(&bi) = bmap.get(lab) else { continue };
+        if let Some(bmap_here) = block_maps.get(lab) {
+            let params_here: Vec<String> = fn_.blocks[bi]
+                .params
+                .iter()
+                .map(|(pv, _)| pv.clone())
+                .collect();
+            for pv in params_here {
+                if let Some(&pidx) = bmap_here.get(&pv) {
+                    guard_val_map.insert(pv, gparams[pidx].clone());
+                }
+            }
+        }
+        let n_insts = fn_.blocks[bi].insts.len();
+        for ii in 0..n_insts {
+            if !global_chain_ids.contains(&(bi, ii)) {
+                continue;
+            }
+            let inst = fn_.blocks[bi].insts[ii].clone();
+            for u in inst.uses_values() {
+                if guard_val_map.contains_key(&u) {
+                    continue;
+                }
+                let ru = facts.resolve(&u).to_string();
+                if let Some(mapped) = guard_val_map.get(&ru).cloned() {
+                    guard_val_map.insert(u, mapped);
+                    continue;
+                }
+                let db = def_block_idx(facts, &ru).or_else(|| def_block_idx(facts, &u));
+                let Some(db) = db else {
+                    return false;
+                };
+                if loop_nodes.contains(&db) {
+                    return false;
+                }
+                for &pei in &pre_edges {
+                    let psrc = cfg.edges[pei].src;
+                    if !cfg.dom_i(db, psrc) {
+                        return false;
+                    }
+                }
+                guard_val_map.insert(u.clone(), u);
+            }
+            let mut local_map = guard_val_map.clone();
+            let mut new_results: Vec<String> = Vec::new();
+            for r in &inst.results {
+                let nr = fresh.new_v();
+                new_results.push(nr.clone());
+                local_map.insert(r.clone(), nr);
+            }
+            let new_inst = replace_inst_tokens(&inst, Some(&local_map), None);
+            guard_insts.push(new_inst);
+            for (r, nr) in inst.results.iter().zip(new_results.iter()) {
+                guard_val_map.insert(r.clone(), nr.clone());
+            }
+        }
+    }
+    let mut cond_tokens: Vec<String> = Vec::new();
+    for crec in &chain_records {
+        let cond = &crec.ch.cond;
+        let mapped = guard_val_map.get(cond).cloned().or_else(|| {
+            guard_val_map
+                .get(facts.resolve(cond))
+                .cloned()
+        });
+        let Some(m) = mapped else {
+            return false;
+        };
+        cond_tokens.push(m);
+    }
+    let mut fblocks = FreshBlockIds::new(fn_);
+    let guard_labels: Vec<String> = (0..chain_records.len())
+        .map(|_| fblocks.new_label())
+        .collect();
+    let mut clone_label_map: HashMap<String, String> = HashMap::new();
+    for lab in &clone_region {
+        if bmap.contains_key(lab) {
+            clone_label_map.insert(lab.clone(), fblocks.new_label());
+        }
+    }
+    let Some(fast_h) = clone_label_map.get(header_label).cloned() else {
+        return false;
+    };
+    let mut fast_val_map: HashMap<String, String> = HashMap::new();
+    for lab in &clone_region {
+        let Some(&bi) = bmap.get(lab) else { continue };
+        for (pv, _) in &fn_.blocks[bi].params {
+            fast_val_map.insert(pv.clone(), fresh.new_v());
+        }
+        for inst in &fn_.blocks[bi].insts {
+            for r in &inst.results {
+                fast_val_map.insert(r.clone(), fresh.new_v());
+            }
+        }
+    }
+    let gparams_spec = gparams.join(", ");
+    let fast_arg_spec = if gparams.is_empty() {
+        fast_h.clone()
+    } else {
+        format!("{fast_h}({gparams_spec})")
+    };
+    let fallback_spec = if gparams.is_empty() {
+        header_label.to_string()
+    } else {
+        format!("{header_label}({gparams_spec})")
+    };
+    let mut guard_blocks: Vec<ClifBlock> = Vec::new();
+    for k in 0..guard_labels.len() {
+        let glabel = &guard_labels[k];
+        let true_spec = if k + 1 < guard_labels.len() {
+            guard_labels[k + 1].clone()
+        } else {
+            fast_arg_spec.clone()
+        };
+        let br = ClifInst::parse(&format!(
+            "brif {}, {}, {}",
+            cond_tokens[k], true_spec, fallback_spec
+        ));
+        if k == 0 {
+            let raw_params: Vec<String> = gparams
+                .iter()
+                .enumerate()
+                .map(|(i, gp)| format!("{gp}: {}", h_params[i].1))
+                .collect();
+            let hdr = if gparams.is_empty() {
+                format!("{glabel}:")
+            } else {
+                format!("{glabel}({}):", raw_params.join(", "))
+            };
+            let mut ginsts = guard_insts.clone();
+            ginsts.push(br);
+            let gparams_list: Vec<(String, String)> = gparams
+                .iter()
+                .enumerate()
+                .map(|(i, gp)| (gp.clone(), h_params[i].1.clone()))
+                .collect();
+            guard_blocks.push(ClifBlock {
+                label: glabel.clone(),
+                params: gparams_list,
+                cold: false,
+                header_raw: hdr,
+                insts: ginsts,
+            });
+        } else {
+            guard_blocks.push(ClifBlock {
+                label: glabel.clone(),
+                params: Vec::new(),
+                cold: false,
+                header_raw: format!("{glabel}:"),
+                insts: vec![br],
+            });
+        }
+    }
+    let mut crec_by_block: HashMap<String, usize> = HashMap::new();
+    for (i, cr) in chain_records.iter().enumerate() {
+        crec_by_block.insert(cr.block.clone(), i);
+    }
+    let order_pos: HashMap<String, usize> = fn_
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| (b.label.clone(), i))
+        .collect();
+    let mut ordered_clone_region = clone_region.clone();
+    ordered_clone_region.sort_by_key(|lab| {
+        let tin = bmap
+            .get(lab)
+            .map(|&i| cfg.tin[i])
+            .unwrap_or(-1);
+        if tin != -1 {
+            (tin as i64, 0usize)
+        } else {
+            (1i64 << 30, order_pos.get(lab).copied().unwrap_or(1 << 20))
+        }
+    });
+    let mut clone_blocks: Vec<ClifBlock> = Vec::new();
+    for old_lab in &ordered_clone_region {
+        let Some(&bi) = bmap.get(old_lab) else {
+            continue;
+        };
+        let new_lab = clone_label_map[old_lab].clone();
+        let new_params: Vec<(String, String)> = fn_.blocks[bi]
+            .params
+            .iter()
+            .map(|(pv, ty)| (fast_val_map[pv].clone(), ty.clone()))
+            .collect();
+        let hdr = if new_params.is_empty() {
+            format!("{new_lab}:")
+        } else {
+            format!(
+                "{new_lab}({}):",
+                new_params
+                    .iter()
+                    .map(|(pv, ty)| format!("{pv}: {ty}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
+        let term_idx = fn_.blocks[bi].terminator_idx();
+        let mut new_insts: Vec<ClifInst> = Vec::new();
+        for (ii, inst) in fn_.blocks[bi].insts.iter().enumerate() {
+            if Some(ii) == term_idx {
+                continue;
+            }
+            if inst.opcode.is_empty() {
+                continue;
+            }
+            if droppable_ids.contains(&(bi, ii)) {
+                continue;
+            }
+            new_insts.push(replace_inst_tokens(
+                inst,
+                Some(&fast_val_map),
+                Some(&clone_label_map),
+            ));
+        }
+        if let Some(ti) = term_idx {
+            let term = &fn_.blocks[bi].insts[ti];
+            if let Some(&cr_i) = crec_by_block.get(old_lab) {
+                let ch = &chain_records[cr_i].ch;
+                let (tlab, targs) = parse_block_spec(&ch.true_spec);
+                let mapped_lab = clone_label_map
+                    .get(&tlab)
+                    .cloned()
+                    .unwrap_or(tlab);
+                let mapped_args: Vec<String> = targs
+                    .iter()
+                    .map(|a| replace_value_tokens(a, &fast_val_map))
+                    .collect();
+                let raw = if mapped_args.is_empty() {
+                    format!("jump {mapped_lab}")
+                } else {
+                    format!("jump {mapped_lab}({})", mapped_args.join(", "))
+                };
+                new_insts.push(ClifInst::parse(&raw));
+            } else {
+                new_insts.push(replace_inst_tokens(
+                    term,
+                    Some(&fast_val_map),
+                    Some(&clone_label_map),
+                ));
+            }
+        }
+        clone_blocks.push(ClifBlock {
+            label: new_lab,
+            params: new_params,
+            cold: false,
+            header_raw: hdr,
+            insts: new_insts,
+        });
+    }
+    // Retarget non-backedge (pre-header) edges into H to the new guard block.
+    let mut pre_src: Vec<usize> = pre_edges
+        .iter()
+        .map(|&ei| cfg.edges[ei].src)
+        .collect();
+    pre_src.sort_unstable();
+    pre_src.dedup();
+    let mut guard0_map: HashMap<String, String> = HashMap::new();
+    guard0_map.insert(header_label.to_string(), guard_labels[0].clone());
+    let mut pre_updates: Vec<(usize, usize, ClifInst)> = Vec::new();
+    for &src_bi in &pre_src {
+        let Some(ti) = fn_.blocks[src_bi].terminator_idx() else {
+            return false;
+        };
+        let term = &fn_.blocks[src_bi].insts[ti];
+        if !matches!(term.op_base(), "jump" | "brif") {
+            return false;
+        }
+        let new_term = replace_inst_tokens(term, None, Some(&guard0_map));
+        pre_updates.push((src_bi, ti, new_term));
+    }
+    for (src_bi, ti, new_term) in pre_updates {
+        fn_.blocks[src_bi].insts[ti] = new_term;
+    }
+    let h_pos = fn_
+        .blocks
+        .iter()
+        .position(|b| b.label == header_label)
+        .unwrap_or(fn_.blocks.len());
+    fn_.blocks.splice(h_pos..h_pos, guard_blocks);
+    fn_.blocks.extend(clone_blocks);
+    if fresh.next > 1 {
+        fn_.max_v = fn_.max_v.max(fresh.next - 1);
+    }
+    let checks_json: Vec<serde_json::Value> = chain_records
+        .iter()
+        .map(|cr| {
+            serde_json::json!({
+                "block": cr.block,
+                "check": cr.ch.key_str(),
+                "param_index": cr.hidx,
+                "tag": cr.k,
+            })
+        })
+        .collect();
+    let mut act = RewriteAction::new("loop_tag_versioning")
+        .rule("multi_param_loop_header_tag_versioning")
+        .block(header_label)
+        .description(format!(
+            "versioned loop header {} for {} invariant tag check(s); guard {} -> fast loop {} (fallback {})",
+            header_label,
+            chain_records.len(),
+            guard_labels[0],
+            fast_h,
+            header_label
+        ))
+        .extra("header", serde_json::json!(header_label))
+        .extra("fast_header", serde_json::json!(fast_h))
+        .extra("guard_blocks", serde_json::json!(guard_labels))
+        .extra("checks", serde_json::Value::Array(checks_json))
+        .extra("tag_checks_hoisted", serde_json::json!(chain_records.len()))
+        .extra("loop_blocks", serde_json::json!(loop_nodes.len()))
+        .extra("cloned_blocks", serde_json::json!(clone_region.len()))
+        .extra("cloned_exit_blocks", serde_json::json!(tainted_set))
+        .extra("loop_versions", serde_json::json!(1));
+    act.tag_checks_removed = 0;
+    actions.push(act);
+    true
+}
+
+fn bmap_fast_opt(bmap: &HashMap<String, usize>, label: &str) -> Option<usize> {
+    bmap.get(label).copied()
+}
+
+fn pass_loop_tag_versioning(
+    fn_: &mut ClifFunction,
+    facts: &ValueFacts,
+    cfg: &Cfg,
+    checks: &[CheckInfo],
+    actions: &mut Vec<RewriteAction>,
+) -> bool {
+    if checks.is_empty() {
+        return false;
+    }
+    let checks_by_block: HashMap<&str, &CheckInfo> =
+        checks.iter().map(|c| (c.block.as_str(), c)).collect();
+    // Cheap prefilter before building the O(N) uses index: only tag-eq check
+    // blocks and their unique jump predecessors can be loop versioning headers.
+    let mut header_idxs: Vec<usize> = Vec::new();
+    let mut seen_headers: HashSet<usize> = HashSet::new();
+    for ch in checks {
+        if !ch.is_tag || ch.cc != "eq" {
+            continue;
+        }
+        if let Some(&bi) = cfg.idx.get(ch.block.as_str()) {
+            if seen_headers.insert(bi) {
+                header_idxs.push(bi);
+            }
+        }
+        if let Some(&ci) = cfg.idx.get(ch.block.as_str()) {
+            let preds: Vec<usize> = cfg.in_edges[ci]
+                .iter()
+                .map(|&e| cfg.edges[e].src)
+                .filter(|&s| cfg.reachable[s])
+                .collect();
+            if preds.len() == 1 {
+                let hi = preds[0];
+                if let Some(t) = fn_.blocks.get(hi).and_then(|b| b.terminator()) {
+                    if t.op_base() == "jump" {
+                        let (nxt, _) = parse_block_spec_ref(&t.operands);
+                        if nxt == ch.block.as_str() && seen_headers.insert(hi) {
+                            header_idxs.push(hi);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut candidates: Vec<(String, Vec<usize>)> = Vec::new();
+    for bi in header_idxs {
+        if bi >= cfg.n || !cfg.reachable.get(bi).copied().unwrap_or(false) {
+            continue;
+        }
+        let h = cfg.labels[bi].clone();
+        if fn_.versioned_headers.contains(&h) {
+            continue;
+        }
+        if fn_.blocks[bi].params.is_empty() || bi == cfg.entry {
+            continue;
+        }
+        let bedges = cfg.backedges_into(bi);
+        if bedges.is_empty() {
+            continue;
+        }
+        candidates.push((h, bedges));
+    }
+    if candidates.is_empty() {
+        return false;
+    }
+    let uses_idx = UsesIndex::build(fn_);
+    for (h, bedges) in candidates {
+        if try_version_loop_tag(
+            fn_,
+            facts,
+            cfg,
+            &checks_by_block,
+            &h,
+            &bedges,
+            actions,
+            &uses_idx,
+        ) {
+            fn_.versioned_headers.insert(h);
+            return true;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -3639,23 +5332,22 @@ enum EdgeCond {
     },
 }
 
-fn brif_cond_and_inst(
+fn brif_cond_and_loc(
     fn_: &ClifFunction,
     facts: &ValueFacts,
     bi: usize,
-) -> Option<(String, ClifInst)> {
+) -> Option<(String, usize, usize)> {
     let term = fn_.blocks.get(bi)?.terminator()?;
     if term.op_base() != "brif" {
         return None;
     }
     let cpos = term.operands.find(',')?;
     let cond = term.operands[..cpos].trim().to_string();
-    let cond_leaf = facts.resolve(&cond).to_string();
-    let cond_inst = facts
-        .producer_inst(fn_, &cond_leaf)
-        .or_else(|| facts.producer_inst(fn_, &cond))?
-        .clone();
-    Some((cond, cond_inst))
+    let cond_leaf = facts.resolve(&cond);
+    let loc = facts
+        .producer_entry(cond_leaf)
+        .or_else(|| facts.producer_entry(&cond))?;
+    Some((cond, loc.0, loc.1))
 }
 
 struct TnumAnalysis<'a> {
@@ -3669,7 +5361,7 @@ struct TnumAnalysis<'a> {
     edge_conds: HashMap<usize, EdgeCond>,
     seen_vals: HashSet<String>,
     relevant_params: HashSet<String>,
-    cache: HashMap<(usize, String), TnumDom>,
+    cache: HashMap<usize, HashMap<String, TnumDom>>,
     cache_enabled: bool,
 }
 
@@ -3699,15 +5391,15 @@ impl<'a> TnumAnalysis<'a> {
     }
 
     fn const_of_token(&mut self, tok: &str) -> Option<i128> {
-        let t = tok.trim().to_string();
-        if let Some(c) = self.const_cache.get(&t) {
+        let t = tok.trim();
+        if let Some(c) = self.const_cache.get(t) {
             return *c;
         }
         let val = self
             .facts
-            .get_const_with(&t, self.fn_)
-            .or_else(|| parse_int_imm(&t));
-        self.const_cache.insert(t, val);
+            .get_const_with(t, self.fn_)
+            .or_else(|| parse_int_imm(t));
+        self.const_cache.insert(t.to_string(), val);
         val
     }
 
@@ -3726,10 +5418,12 @@ impl<'a> TnumAnalysis<'a> {
         if t.is_empty() || !is_value_token_full(t) {
             return 0;
         }
-        let rv = self.facts.resolve(t).to_string();
-        if let Some(&b) = self.bits_memo.get(&rv) {
+        let facts_ref = self.facts;
+        let rv_ref = facts_ref.resolve(t);
+        if let Some(&b) = self.bits_memo.get(rv_ref) {
             return b;
         }
+        let rv = rv_ref.to_string();
         let bits: u8;
         if let Some(ty) = self.facts.param_types.get(&rv) {
             bits = match ty.as_str() {
@@ -3740,7 +5434,8 @@ impl<'a> TnumAnalysis<'a> {
             self.bits_memo.insert(rv, bits);
             return bits;
         }
-        let Some(inst) = self.facts.producer_inst(self.fn_, &rv).cloned() else {
+        let fn_ref = self.fn_;
+        let Some(inst) = self.facts.producer_inst(fn_ref, &rv) else {
             self.bits_memo.insert(rv, 64);
             return 64;
         };
@@ -3913,21 +5608,25 @@ impl<'a> TnumAnalysis<'a> {
         deps: &mut HashSet<String>,
         depth: usize,
     ) -> TnumDom {
-        let tok = v.trim().to_string();
+        let tok = v.trim();
         if tok.is_empty() {
             return dom_top();
         }
-        let rv = self.facts.resolve(&tok).to_string();
+        let facts_ref = self.facts;
+        let rv_ref = facts_ref.resolve(tok);
         if self.cache_enabled {
-            if let Some(d) = self.cache.get(&(block_idx, rv.clone())) {
-                return *d;
+            if let Some(m) = self.cache.get(&block_idx) {
+                if let Some(d) = m.get(rv_ref) {
+                    return *d;
+                }
             }
-        } else if let Some(d) = local.get(&rv) {
+        } else if let Some(d) = local.get(rv_ref) {
             return *d;
         }
         if depth > 24 {
             return dom_top();
         }
+        let rv = rv_ref.to_string();
         if let Some(&(pblock, _pidx)) = self.facts.param_info.get(&rv) {
             let mut d = if !self.relevant_params.contains(&rv) {
                 dom_top()
@@ -3944,21 +5643,22 @@ impl<'a> TnumAnalysis<'a> {
             };
             d = self.apply_constraints(&rv, block_idx, d);
             if self.cache_enabled {
-                self.cache.insert((block_idx, rv), d);
+                self.cache.entry(block_idx).or_default().insert(rv, d);
             } else {
                 local.insert(rv, d);
             }
             return d;
         }
-        let Some(inst) = self.facts.producer_inst(self.fn_, &rv).cloned() else {
-            let d = if let Some(imm) = parse_int_imm(&tok) {
+        let fn_ref = self.fn_;
+        let Some(inst) = self.facts.producer_inst(fn_ref, &rv) else {
+            let d = if let Some(imm) = parse_int_imm(tok) {
                 dom_const_pattern((imm as u64) & U64MAX, 64)
             } else {
                 dom_top()
             };
             let d = self.apply_constraints(&rv, block_idx, d);
             if self.cache_enabled {
-                self.cache.insert((block_idx, rv), d);
+                self.cache.entry(block_idx).or_default().insert(rv, d);
             } else {
                 local.insert(rv, d);
             }
@@ -3967,12 +5667,10 @@ impl<'a> TnumAnalysis<'a> {
         let opb = inst.op_base();
         let results = &inst.results;
         let is_first = results.first().map(|s| s.as_str()) == Some(rv.as_str());
-        let bits = self.inst_result_bits(&inst);
-        let mut out: Vec<(String, TnumDom)> = Vec::new();
+        let bits = self.inst_result_bits(inst);
+        let first_dom: TnumDom;
         if bits == 0 {
-            for r in results {
-                out.push((r.clone(), dom_top()));
-            }
+            first_dom = dom_top();
         } else {
             match opb {
                 "iconst" => {
@@ -3981,15 +5679,9 @@ impl<'a> TnumAnalysis<'a> {
                         Some(imm) => dom_const_pattern((imm as u64) & U64MAX, bits),
                         None => top,
                     };
-                    if let Some(r) = results.first() {
-                        out.push((r.clone(), d));
-                    }
-                    for r in results.iter().skip(1) {
-                        out.push((r.clone(), top));
-                    }
+                    first_dom = d;
                 }
                 "icmp" => {
-                    let top = dom_top();
                     let d = if let Some((cc, a, b)) = parse_icmp(&inst) {
                         let cbits = {
                             let ba = self.value_type_bits(&a);
@@ -4014,12 +5706,7 @@ impl<'a> TnumAnalysis<'a> {
                     } else {
                         dom_top_bool()
                     };
-                    if let Some(r) = results.first() {
-                        out.push((r.clone(), d));
-                    }
-                    for r in results.iter().skip(1) {
-                        out.push((r.clone(), top));
-                    }
+                    first_dom = d;
                 }
                 "band" | "bor" | "bxor" | "iadd" | "isub" | "imul" | "ishl" | "ushr"
                 | "sshr" => {
@@ -4135,12 +5822,7 @@ impl<'a> TnumAnalysis<'a> {
                         }
                         d
                     };
-                    if let Some(r) = results.first() {
-                        out.push((r.clone(), d));
-                    }
-                    for r in results.iter().skip(1) {
-                        out.push((r.clone(), top));
-                    }
+                    first_dom = d;
                 }
                 "ireduce" => {
                     let top = dom_top();
@@ -4155,12 +5837,7 @@ impl<'a> TnumAnalysis<'a> {
                     } else {
                         top
                     };
-                    if let Some(r) = results.first() {
-                        out.push((r.clone(), d));
-                    }
-                    for r in results.iter().skip(1) {
-                        out.push((r.clone(), top));
-                    }
+                    first_dom = d;
                 }
                 "uextend" => {
                     let top = dom_top();
@@ -4177,12 +5854,7 @@ impl<'a> TnumAnalysis<'a> {
                     } else {
                         top
                     };
-                    if let Some(r) = results.first() {
-                        out.push((r.clone(), d));
-                    }
-                    for r in results.iter().skip(1) {
-                        out.push((r.clone(), top));
-                    }
+                    first_dom = d;
                 }
                 "sextend" => {
                     let top = dom_top();
@@ -4197,12 +5869,7 @@ impl<'a> TnumAnalysis<'a> {
                     } else {
                         top
                     };
-                    if let Some(r) = results.first() {
-                        out.push((r.clone(), d));
-                    }
-                    for r in results.iter().skip(1) {
-                        out.push((r.clone(), top));
-                    }
+                    first_dom = d;
                 }
                 "select" => {
                     let top = dom_top();
@@ -4227,31 +5894,17 @@ impl<'a> TnumAnalysis<'a> {
                     } else {
                         top
                     };
-                    if let Some(r) = results.first() {
-                        out.push((r.clone(), d));
-                    }
-                    for r in results.iter().skip(1) {
-                        out.push((r.clone(), top));
-                    }
+                    first_dom = d;
                 }
                 _ => {
-                    for r in results {
-                        out.push((r.clone(), dom_top()));
-                    }
+                    first_dom = dom_top();
                 }
             }
         }
-        let mut d = dom_top();
-        for (rname, rdom) in &out {
-            if rname == &rv {
-                d = *rdom;
-                break;
-            }
-        }
-        let _ = is_first;
+        let d = if is_first { first_dom } else { dom_top() };
         let d = self.apply_constraints(&rv, block_idx, d);
         if self.cache_enabled {
-            self.cache.insert((block_idx, rv), d);
+            self.cache.entry(block_idx).or_default().insert(rv, d);
         } else {
             local.insert(rv, d);
         }
@@ -4310,32 +5963,34 @@ impl<'a> TnumAnalysis<'a> {
         pv: &str,
         deps: &mut HashSet<String>,
     ) -> TnumDom {
-        let Some(&(pblock, pidx)) = self.facts.param_info.get(pv) else {
+        let fn_ref = self.fn_;
+        let facts_ref = self.facts;
+        let cfg_ref = self.cfg;
+        let Some(&(pblock, pidx)) = facts_ref.param_info.get(pv) else {
             return dom_top();
         };
-        let Some(&pbi) = self.cfg.idx.get(&self.fn_.blocks[pblock].label) else {
+        let Some(&pbi) = cfg_ref.idx.get(&fn_ref.blocks[pblock].label) else {
             return dom_top();
         };
-        if !self.cfg.reachable[pbi] || pbi == self.cfg.entry {
+        if !cfg_ref.reachable[pbi] || pbi == cfg_ref.entry {
             return dom_top();
         }
         let mut hull: Option<TnumDom> = None;
-        let in_edges = self.cfg.in_edges[pbi].clone();
-        for ei in in_edges {
-            let edge = self.cfg.edges[ei].clone();
+        for &ei in &cfg_ref.in_edges[pbi] {
+            let edge = &cfg_ref.edges[ei];
             let pi = edge.src;
-            if !self.cfg.reachable[pi] {
+            if !cfg_ref.reachable[pi] {
                 continue;
             }
             let d = if pidx < edge.args.len() {
-                let arg = edge.args[pidx].trim().to_string();
-                let arg_leaf = self.facts.resolve(&arg).to_string();
+                let arg = edge.args[pidx].trim();
+                let arg_leaf = facts_ref.resolve(arg);
                 if arg_leaf == pv {
                     continue;
                 }
                 let mut local = HashMap::new();
-                let d = self.tnum_of(&arg, pi, &mut local, deps, 0);
-                self.refine_edge(d, pi, &arg, edge.kind)
+                let d = self.tnum_of(arg, pi, &mut local, deps, 0);
+                self.refine_edge(d, pi, arg, edge.kind)
             } else {
                 dom_top()
             };
@@ -4386,33 +6041,28 @@ impl<'a> TnumAnalysis<'a> {
             }
         }
         // Branch edge conditions + unique-entry constraints.
-        let nblocks = self.fn_.blocks.len();
-        for bi in 0..nblocks {
+        let facts_ref = self.facts;
+        for info in &facts_ref.brif_infos {
+            let bi = info.bi;
             if !self.cfg.reachable.get(bi).copied().unwrap_or(false) {
                 continue;
             }
-            let Some((_cond, cond_inst)) = brif_cond_and_inst(self.fn_, self.facts, bi) else {
-                continue;
-            };
-            if cond_inst.op_base() != "icmp" {
-                continue;
-            }
-            let Some((mut cc, a, b)) = parse_icmp(&cond_inst) else {
-                continue;
-            };
+            let mut cc = info.cc.clone();
             if !matches!(
                 cc.as_str(),
                 "eq" | "ne" | "slt" | "sle" | "sgt" | "sge" | "ult" | "ule" | "ugt" | "uge"
             ) {
                 continue;
             }
-            let ra_seen = self.facts.resolve(&a).to_string();
-            let rb_seen = self.facts.resolve(&b).to_string();
+            let a = &info.a;
+            let b = &info.b;
+            let ra_seen = self.facts.resolve(a).to_string();
+            let rb_seen = self.facts.resolve(b).to_string();
             if !self.seen_vals.contains(&ra_seen) && !self.seen_vals.contains(&rb_seen) {
                 continue;
             }
-            let cbits_a = self.value_type_bits(&a);
-            let cbits_b = self.value_type_bits(&b);
+            let cbits_a = self.value_type_bits(a);
+            let cbits_b = self.value_type_bits(b);
             let cbits = if cbits_b == 32 || cbits_b == 64 {
                 cbits_b
             } else {
@@ -4421,8 +6071,8 @@ impl<'a> TnumAnalysis<'a> {
             if cbits != 32 && cbits != 64 {
                 continue;
             }
-            let ca = self.const_pattern(&a, cbits);
-            let cb = self.const_pattern(&b, cbits);
+            let ca = self.const_pattern(a, cbits);
+            let cb = self.const_pattern(b, cbits);
             let (var_tok, cpat) = match (ca, cb) {
                 (None, Some(cb_)) => (a.clone(), cb_),
                 (Some(ca_), None) => {
@@ -4431,17 +6081,11 @@ impl<'a> TnumAnalysis<'a> {
                 }
                 _ => continue,
             };
-            let Some(term_now) = self.fn_.blocks[bi].terminator() else {
-                continue;
-            };
-            let Some((true_spec, false_spec)) = brif_target_slices(&term_now.operands) else {
-                continue;
-            };
-            let true_label = parse_block_spec_ref(true_spec).0.to_string();
-            let false_label = parse_block_spec_ref(false_spec).0.to_string();
+            let true_label = &info.true_label;
+            let false_label = &info.false_label;
             let var_leaf = self.facts.resolve(&var_tok).to_string();
             let mut band_spec: Option<(String, u64, u64)> = None;
-            if let Some(vprod) = self.facts.producer_inst(self.fn_, &var_leaf).cloned() {
+            if let Some(vprod) = self.facts.producer_inst(self.fn_, &var_leaf) {
                 if vprod.op_base() == "band" {
                     let parts = split_top_level(&vprod.operands, ',');
                     if parts.len() == 2 {
@@ -4475,8 +6119,8 @@ impl<'a> TnumAnalysis<'a> {
                         },
                     );
                     for (target_label, is_true) in [
-                        (true_label.clone(), true),
-                        (false_label.clone(), false),
+                        (true_label.as_str(), true),
+                        (false_label.as_str(), false),
                     ] {
                         if true_label == false_label {
                             continue;
@@ -4484,7 +6128,7 @@ impl<'a> TnumAnalysis<'a> {
                         if is_true != eq_on_true {
                             continue;
                         }
-                        let Some(&target_idx) = self.cfg.idx.get(&target_label) else {
+                        let Some(&target_idx) = self.cfg.idx.get(target_label) else {
                             continue;
                         };
                         if !self.cfg.reachable[target_idx] || target_idx == bi {
@@ -4626,6 +6270,24 @@ impl<'a> TnumAnalysis<'a> {
         let mut deps = HashSet::new();
         self.tnum_of(v, block_idx, &mut local, &mut deps, 0)
     }
+
+    fn domain_of_with_overrides(
+        &mut self,
+        v: &str,
+        block_idx: usize,
+        overrides: &HashMap<String, TnumDom>,
+    ) -> TnumDom {
+        let old_cache = self.cache_enabled;
+        self.cache_enabled = false;
+        let mut local: HashMap<String, TnumDom> = HashMap::with_capacity(overrides.len() + 8);
+        for (k, d) in overrides {
+            local.insert(self.facts.resolve(k).to_string(), *d);
+        }
+        let mut deps = HashSet::new();
+        let d = self.tnum_of(v, block_idx, &mut local, &mut deps, 0);
+        self.cache_enabled = old_cache;
+        d
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4641,7 +6303,7 @@ struct IntervalAnalysis<'a> {
     edge_cons: HashMap<usize, (String, Option<(i64, i64)>, Option<(i64, i64)>)>,
     seen_vals: HashSet<String>,
     relevant_params: HashSet<String>,
-    cache: HashMap<(usize, String), (i64, i64)>,
+    cache: HashMap<usize, HashMap<String, (i64, i64)>>,
     cache_enabled: bool,
 }
 
@@ -4694,21 +6356,25 @@ impl<'a> IntervalAnalysis<'a> {
         deps: &mut HashSet<String>,
         depth: usize,
     ) -> (i64, i64) {
-        let tok = v.trim().to_string();
+        let tok = v.trim();
         if tok.is_empty() {
             return IV_FULL;
         }
-        let rv = self.facts.resolve(&tok).to_string();
+        let facts_ref = self.facts;
+        let rv_ref = facts_ref.resolve(tok);
         if self.cache_enabled {
-            if let Some(iv) = self.cache.get(&(block_idx, rv.clone())) {
-                return *iv;
+            if let Some(m) = self.cache.get(&block_idx) {
+                if let Some(iv) = m.get(rv_ref) {
+                    return *iv;
+                }
             }
-        } else if let Some(iv) = local.get(&rv) {
+        } else if let Some(iv) = local.get(rv_ref) {
             return *iv;
         }
         if depth > 24 {
             return IV_FULL;
         }
+        let rv = rv_ref.to_string();
         if let Some(&(pblock, _pidx)) = self.facts.param_info.get(&rv) {
             if !self.relevant_params.contains(&rv) {
                 return IV_FULL;
@@ -4724,14 +6390,14 @@ impl<'a> IntervalAnalysis<'a> {
             };
             let iv = self.apply_constraints(&rv, block_idx, iv);
             if self.cache_enabled {
-                self.cache.insert((block_idx, rv), iv);
+                self.cache.entry(block_idx).or_default().insert(rv, iv);
             } else {
                 local.insert(rv, iv);
             }
             return iv;
         }
         let mut iv = IV_FULL;
-        if let Some(inst) = self.facts.producer_inst(self.fn_, &rv).cloned() {
+        if let Some(inst) = self.facts.producer_inst(self.fn_, &rv) {
             let opb = inst.op_base();
             match opb {
                 "iconst" => {
@@ -4789,13 +6455,13 @@ impl<'a> IntervalAnalysis<'a> {
                 }
                 _ => {}
             }
-        } else if let Some(c) = parse_int_imm(&tok) {
+        } else if let Some(c) = parse_int_imm(tok) {
             let s = to_signed64(c);
             iv = (s, s);
         }
         let iv = self.apply_constraints(&rv, block_idx, iv);
         if self.cache_enabled {
-            self.cache.insert((block_idx, rv), iv);
+            self.cache.entry(block_idx).or_default().insert(rv, iv);
         } else {
             local.insert(rv, iv);
         }
@@ -4803,38 +6469,40 @@ impl<'a> IntervalAnalysis<'a> {
     }
 
     fn eval_param(&mut self, pv: &str, deps: &mut HashSet<String>) -> (i64, i64) {
-        let Some(&(pblock, pidx)) = self.facts.param_info.get(pv) else {
+        let fn_ref = self.fn_;
+        let facts_ref = self.facts;
+        let cfg_ref = self.cfg;
+        let Some(&(pblock, pidx)) = facts_ref.param_info.get(pv) else {
             return IV_FULL;
         };
-        let Some(&pbi) = self.cfg.idx.get(&self.fn_.blocks[pblock].label) else {
+        let Some(&pbi) = cfg_ref.idx.get(&fn_ref.blocks[pblock].label) else {
             return IV_FULL;
         };
-        if !self.cfg.reachable[pbi] || pbi == self.cfg.entry {
+        if !cfg_ref.reachable[pbi] || pbi == cfg_ref.entry {
             return IV_FULL;
         }
         let mut hull: Option<(i64, i64)> = None;
-        let in_edges = self.cfg.in_edges[pbi].clone();
-        for ei in in_edges {
-            let edge = self.cfg.edges[ei].clone();
+        for &ei in &cfg_ref.in_edges[pbi] {
+            let edge = &cfg_ref.edges[ei];
             let pi = edge.src;
-            if !self.cfg.reachable[pi] {
+            if !cfg_ref.reachable[pi] {
                 continue;
             }
             let mut iv = if pidx < edge.args.len() {
-                let arg = edge.args[pidx].trim().to_string();
-                let arg_leaf = self.facts.resolve(&arg).to_string();
+                let arg = edge.args[pidx].trim();
+                let arg_leaf = facts_ref.resolve(arg);
                 if arg_leaf == pv {
                     continue;
                 }
                 let mut local = HashMap::new();
-                let mut iv = self.interval_of(&arg, pi, &mut local, deps, 0);
+                let mut iv = self.interval_of(arg, pi, &mut local, deps, 0);
                 if let Some((var_leaf, true_iv, false_iv)) = self.edge_cons.get(&pi) {
                     let arm = match edge.kind {
                         EdgeKind::True => *true_iv,
                         EdgeKind::False => *false_iv,
                         _ => None,
                     };
-                    if var_leaf == &arg_leaf {
+                    if var_leaf == arg_leaf {
                         if let Some(arm) = arm {
                             iv = iv_meet(iv, arm);
                         }
@@ -4884,7 +6552,7 @@ impl<'a> IntervalAnalysis<'a> {
                 }
                 continue;
             }
-            if let Some(inst) = self.facts.producer_inst(self.fn_, &v).cloned() {
+            if let Some(inst) = self.facts.producer_inst(self.fn_, &v) {
                 let opb = inst.op_base();
                 if matches!(opb, "band" | "ushr" | "uextend" | "iconst") {
                     continue;
@@ -4904,27 +6572,22 @@ impl<'a> IntervalAnalysis<'a> {
                 }
             }
         }
-        let nblocks = self.fn_.blocks.len();
-        for bi in 0..nblocks {
+        let facts_ref = self.facts;
+        for info in &facts_ref.brif_infos {
+            let bi = info.bi;
             if !self.cfg.reachable.get(bi).copied().unwrap_or(false) {
                 continue;
             }
-            let Some((_cond, cond_inst)) = brif_cond_and_inst(self.fn_, self.facts, bi) else {
-                continue;
-            };
-            if cond_inst.op_base() != "icmp" {
-                continue;
-            }
-            let Some((mut cc, a, b)) = parse_icmp(&cond_inst) else {
-                continue;
-            };
-            let ra = self.facts.resolve(&a).to_string();
-            let rb = self.facts.resolve(&b).to_string();
+            let mut cc = info.cc.clone();
+            let a = &info.a;
+            let b = &info.b;
+            let ra = self.facts.resolve(a).to_string();
+            let rb = self.facts.resolve(b).to_string();
             if !self.seen_vals.contains(&ra) && !self.seen_vals.contains(&rb) {
                 continue;
             }
-            let ca = self.const_token(&a);
-            let cb = self.const_token(&b);
+            let ca = self.const_token(a);
+            let cb = self.const_token(b);
             let (var_tok, ch_const) = match (ca, cb) {
                 (None, Some(cb_)) => (a.clone(), cb_),
                 (Some(ca_), None) => {
@@ -4941,23 +6604,17 @@ impl<'a> IntervalAnalysis<'a> {
             if true_iv.is_none() && false_iv.is_none() {
                 continue;
             }
-            let Some(term_now) = self.fn_.blocks[bi].terminator() else {
-                continue;
-            };
-            let Some((true_spec, false_spec)) = brif_target_slices(&term_now.operands) else {
-                continue;
-            };
-            let true_label = parse_block_spec_ref(true_spec).0.to_string();
-            let false_label = parse_block_spec_ref(false_spec).0.to_string();
+            let true_label = &info.true_label;
+            let false_label = &info.false_label;
             self.edge_cons
                 .insert(bi, (var_leaf.clone(), true_iv, false_iv));
             for (target_label, arm_iv) in
-                [(&true_label, true_iv), (&false_label, false_iv)]
+                [(true_label, true_iv), (false_label, false_iv)]
             {
                 let Some(arm_iv) = arm_iv else {
                     continue;
                 };
-                let Some(&target_idx) = self.cfg.idx.get(target_label) else {
+                let Some(&target_idx) = self.cfg.idx.get(target_label.as_str()) else {
                     continue;
                 };
                 if !self.cfg.reachable[target_idx] || target_idx == bi {
@@ -5057,11 +6714,12 @@ fn tnum_value_interesting(
     if !is_value_token_full(t) {
         return parse_int_imm(t).is_some();
     }
-    let rv = facts.resolve(t).to_string();
-    if let Some(&b) = memo.get(&rv) {
+    let rv_ref = facts.resolve(t);
+    if let Some(&b) = memo.get(rv_ref) {
         return b;
     }
-    let Some(inst) = facts.producer_inst(fn_, &rv).cloned() else {
+    let rv = rv_ref.to_string();
+    let Some(inst) = facts.producer_inst(fn_, &rv) else {
         // Raw block params carry no known bits by themselves; treating them as
         // uninteresting avoids seeding sparse analyses on every param compare.
         memo.insert(rv, false);
@@ -5273,14 +6931,16 @@ fn pass_tnum(
     let mut interest_memo: HashMap<String, bool> = HashMap::new();
     let mut branch_folds: Vec<BranchFold> = Vec::new();
     let mut mask_candidates: Vec<MaskCandidate> = Vec::new();
+    let mut icmp_locs: Vec<(usize, usize)> = Vec::new();
     let mut seeds: Vec<String> = Vec::new();
     for (bi, blk) in fn_.blocks.iter().enumerate() {
         if !cfg.reachable.get(bi).copied().unwrap_or(false) {
             continue;
         }
-        if let Some((cond, cond_inst)) = brif_cond_and_inst(fn_, facts, bi) {
+        if let Some((cond, cbi, cii)) = brif_cond_and_loc(fn_, facts, bi) {
+            let cond_inst = &fn_.blocks[cbi].insts[cii];
             if cond_inst.op_base() == "icmp" {
-                if let Some((_cc, a, b)) = parse_icmp(&cond_inst) {
+                if let Some((_cc, a, b)) = parse_icmp(cond_inst) {
                     let mut visiting = HashSet::new();
                     let ia = tnum_value_interesting(
                         &a,
@@ -5303,7 +6963,7 @@ fn pass_tnum(
                         branch_folds.push(BranchFold {
                             block_idx: bi,
                             cond,
-                            parsed: Some(parse_icmp(&cond_inst).unwrap()),
+                            parsed: Some(parse_icmp(cond_inst).unwrap()),
                         });
                     }
                 }
@@ -5331,6 +6991,10 @@ fn pass_tnum(
                 continue;
             }
             let opb = inst.op_base();
+            if opb == "icmp" && inst.results.len() == 1 {
+                icmp_locs.push((bi, ii));
+                continue;
+            }
             if (opb == "band" || opb == "bor" || opb == "bxor") && inst.results.len() == 1 {
                 let parts = split_top_level(&inst.operands, ',');
                 if parts.len() == 2 {
@@ -5475,56 +7139,51 @@ fn pass_tnum(
         new_inst: ClifInst,
     }
     let mut icmp_decisions: Vec<IcmpDecision> = Vec::new();
-    for bi in 0..fn_.blocks.len() {
+    for (bi, ii) in icmp_locs {
         if !cfg.reachable.get(bi).copied().unwrap_or(false) {
             continue;
         }
         let block_label = fn_.blocks[bi].label.clone();
-        let n_insts = fn_.blocks[bi].insts.len();
-        for ii in 0..n_insts {
-            let inst = fn_.blocks[bi].insts[ii].clone();
-            if inst.is_alias || inst.op_base() != "icmp" || inst.results.len() != 1 {
-                continue;
-            }
-            let Some((cc, a, b)) = parse_icmp(&inst) else {
-                continue;
-            };
-            let ba = analysis.value_type_bits(&a);
-            let bb = analysis.value_type_bits(&b);
-            let cbits = if bb == 32 || bb == 64 { bb } else { ba };
-            if cbits != 32 && cbits != 64 {
-                continue;
-            }
-            let mut visiting = HashSet::new();
-            if !tnum_value_interesting(&a, fn_, facts, &mut interest_memo, &mut visiting, 0)
-                || !tnum_value_interesting(&b, fn_, facts, &mut interest_memo, &mut visiting, 0)
-            {
-                continue;
-            }
-            let da = if is_value_token_full(&a) {
-                analysis.domain_of(&a, bi)
-            } else {
-                literal_domain(&a, cbits)
-            };
-            let db = if is_value_token_full(&b) {
-                analysis.domain_of(&b, bi)
-            } else {
-                literal_domain(&b, cbits)
-            };
-            let Some(truth) = tnum_prove_cmp(da, db, &cc, cbits) else {
-                continue;
-            };
-            let res = inst.results[0].clone();
-            let comment = inst.comment().to_string();
-            let mut raw = format!("{} = iconst.i8 {}", res, truth as u8);
-            if !comment.is_empty() {
-                raw.push_str(&comment);
-            }
-            icmp_decisions.push(IcmpDecision {
-                block_idx: bi,
-                inst_idx: ii,
-                new_inst: ClifInst::parse(&raw),
-            });
+        let inst = &fn_.blocks[bi].insts[ii];
+        let Some((cc, a, b)) = parse_icmp(inst) else {
+            continue;
+        };
+        let ba = analysis.value_type_bits(&a);
+        let bb = analysis.value_type_bits(&b);
+        let cbits = if bb == 32 || bb == 64 { bb } else { ba };
+        if cbits != 32 && cbits != 64 {
+            continue;
+        }
+        let mut visiting = HashSet::new();
+        if !tnum_value_interesting(&a, fn_, facts, &mut interest_memo, &mut visiting, 0)
+            || !tnum_value_interesting(&b, fn_, facts, &mut interest_memo, &mut visiting, 0)
+        {
+            continue;
+        }
+        let da = if is_value_token_full(&a) {
+            analysis.domain_of(&a, bi)
+        } else {
+            literal_domain(&a, cbits)
+        };
+        let db = if is_value_token_full(&b) {
+            analysis.domain_of(&b, bi)
+        } else {
+            literal_domain(&b, cbits)
+        };
+        let Some(truth) = tnum_prove_cmp(da, db, &cc, cbits) else {
+            continue;
+        };
+        let res = inst.results[0].clone();
+        let comment = inst.comment().to_string();
+        let mut raw = format!("{} = iconst.i8 {}", res, truth as u8);
+        if !comment.is_empty() {
+            raw.push_str(&comment);
+        }
+        icmp_decisions.push(IcmpDecision {
+            block_idx: bi,
+            inst_idx: ii,
+            new_inst: ClifInst::parse(&raw),
+        });
             let mut act = RewriteAction::new("tnum_fold")
                 .rule("tnum_known_bits_icmp_fold")
                 .block(&block_label)
@@ -5548,7 +7207,6 @@ fn pass_tnum(
                 witnesses.push(w);
             }
         }
-    }
     // 3) Redundant mask elimination / zero folds.
     struct MaskDecision {
         block_idx: usize,
@@ -5793,6 +7451,13 @@ fn any_tnum_relevant(
     false
 }
 
+fn all_const_tokens(seeds: &[String], fn_: &ClifFunction, facts: &ValueFacts) -> bool {
+    !seeds.is_empty()
+        && seeds
+            .iter()
+            .all(|t| parse_int_imm(t).is_some() || facts.get_const_with(t, fn_).is_some())
+}
+
 fn pass_pow2_nonneg(
     fn_: &mut ClifFunction,
     facts: &ValueFacts,
@@ -5807,39 +7472,53 @@ fn pass_pow2_nonneg(
     }
     let seeds: Vec<String> = cands.iter().map(|c| c.a_tok.clone()).collect();
     let mut iv_prov = IntervalAnalysis::new(fn_, facts, cfg, &seeds);
-    let mut tn_prov = if use_tnum && any_tnum_relevant(&seeds, fn_, facts) {
-        Some(TnumAnalysis::new(fn_, facts, cfg, &seeds))
-    } else {
-        None
-    };
-    let mut decisions: HashMap<(usize, usize), Option<(i64, i64)>> = HashMap::new();
+    let mut intervals: HashMap<(usize, usize), (i64, i64)> = HashMap::new();
+    let mut need_tnum = false;
     for c in &cands {
-        let mut iv = iv_prov.interval_of_query(&c.a_tok, c.block_idx);
-        if let Some(tn) = tn_prov.as_mut() {
-            let td = tn.domain_of(&c.a_tok, c.block_idx);
-            iv = iv_meet(iv, (td.lo, td.hi));
-        }
+        let iv = iv_prov.interval_of_query(&c.a_tok, c.block_idx);
         if iv.0 < 0 {
-            decisions.insert((c.block_idx, c.inst_idx), None);
-        } else {
-            decisions.insert((c.block_idx, c.inst_idx), Some(iv));
+            need_tnum = true;
+        }
+        intervals.insert((c.block_idx, c.inst_idx), iv);
+    }
+    if need_tnum && use_tnum && !all_const_tokens(&seeds, fn_, facts) && any_tnum_relevant(&seeds, fn_, facts)
+    {
+        let mut tn = TnumAnalysis::new(fn_, facts, cfg, &seeds);
+        for c in &cands {
+            let key = (c.block_idx, c.inst_idx);
+            let iv = *intervals.get(&key).unwrap();
+            if iv.0 < 0 {
+                let td = tn.domain_of(&c.a_tok, c.block_idx);
+                intervals.insert(key, iv_meet(iv, (td.lo, td.hi)));
+            }
         }
     }
+    let decisions: HashMap<(usize, usize), Option<(i64, i64)>> = intervals
+        .into_iter()
+        .map(|(k, iv)| (k, if iv.0 >= 0 { Some(iv) } else { None }))
+        .collect();
     drop(iv_prov);
-    drop(tn_prov);
     let mut fresh = FreshIds::new(facts.max_v);
+    let mut by_block: HashMap<usize, HashMap<usize, usize>> = HashMap::new();
+    for (ci, c) in cands.iter().enumerate() {
+        by_block
+            .entry(c.block_idx)
+            .or_default()
+            .insert(c.inst_idx, ci);
+    }
     for bi in 0..fn_.blocks.len() {
+        let Some(bmap) = by_block.get(&bi) else {
+            continue;
+        };
         let old_insts = std::mem::take(&mut fn_.blocks[bi].insts);
         let block_label = fn_.blocks[bi].label.clone();
         let mut new_insts = Vec::with_capacity(old_insts.len());
         for (ii, inst) in old_insts.into_iter().enumerate() {
-            let Some(cand) = cands
-                .iter()
-                .find(|c| c.block_idx == bi && c.inst_idx == ii)
-            else {
+            let Some(&ci) = bmap.get(&ii) else {
                 new_insts.push(inst);
                 continue;
             };
+            let cand = &cands[ci];
             let Some(Some(iv)) = decisions.get(&(bi, ii)) else {
                 new_insts.push(inst);
                 continue;
@@ -5978,25 +7657,32 @@ fn pass_signed_pow2(
     }
     let seeds: Vec<String> = cands.iter().map(|c| c.a_tok.clone()).collect();
     let mut iv_prov = IntervalAnalysis::new(fn_, facts, cfg, &seeds);
-    let mut tn_prov = if use_tnum && any_tnum_relevant(&seeds, fn_, facts) {
-        Some(TnumAnalysis::new(fn_, facts, cfg, &seeds))
-    } else {
-        None
-    };
-    let mut decisions: HashMap<(usize, usize), Option<(i64, i64)>> = HashMap::new();
+    let mut intervals: HashMap<(usize, usize), (i64, i64)> = HashMap::new();
+    let mut need_tnum = false;
     for c in &cands {
-        let mut iv = iv_prov.interval_of_query(&c.a_tok, c.block_idx);
-        if let Some(tn) = tn_prov.as_mut() {
-            let td = tn.domain_of(&c.a_tok, c.block_idx);
-            iv = iv_meet(iv, (td.lo, td.hi));
+        let iv = iv_prov.interval_of_query(&c.a_tok, c.block_idx);
+        if iv.0 < 0 {
+            need_tnum = true;
         }
-        decisions.insert(
-            (c.block_idx, c.inst_idx),
-            if iv.0 >= 0 { Some(iv) } else { None },
-        );
+        intervals.insert((c.block_idx, c.inst_idx), iv);
     }
+    if need_tnum && use_tnum && !all_const_tokens(&seeds, fn_, facts) && any_tnum_relevant(&seeds, fn_, facts)
+    {
+        let mut tn = TnumAnalysis::new(fn_, facts, cfg, &seeds);
+        for c in &cands {
+            let key = (c.block_idx, c.inst_idx);
+            let iv = *intervals.get(&key).unwrap();
+            if iv.0 < 0 {
+                let td = tn.domain_of(&c.a_tok, c.block_idx);
+                intervals.insert(key, iv_meet(iv, (td.lo, td.hi)));
+            }
+        }
+    }
+    let decisions: HashMap<(usize, usize), Option<(i64, i64)>> = intervals
+        .into_iter()
+        .map(|(k, iv)| (k, if iv.0 >= 0 { Some(iv) } else { None }))
+        .collect();
     drop(iv_prov);
-    drop(tn_prov);
     let mut fresh = FreshIds::new(facts.max_v);
     let mut by_block: HashMap<usize, HashMap<usize, usize>> = HashMap::new();
     for (ci, c) in cands.iter().enumerate() {
@@ -6107,6 +7793,24 @@ struct OvfCand {
     ovf_result: String,
 }
 
+fn ovf_ranges_safe(op_base: &str, ia: (i64, i64), ib: (i64, i64)) -> bool {
+    let (lo, hi): (i128, i128) = match op_base {
+        "sadd_overflow" => (ia.0 as i128 + ib.0 as i128, ia.1 as i128 + ib.1 as i128),
+        "ssub_overflow" => (ia.0 as i128 - ib.1 as i128, ia.1 as i128 - ib.0 as i128),
+        _ => {
+            let p1 = ia.0 as i128 * ib.0 as i128;
+            let p2 = ia.0 as i128 * ib.1 as i128;
+            let p3 = ia.1 as i128 * ib.0 as i128;
+            let p4 = ia.1 as i128 * ib.1 as i128;
+            (
+                p1.min(p2).min(p3).min(p4),
+                p1.max(p2).max(p3).max(p4),
+            )
+        }
+    };
+    lo >= i64::MIN as i128 && hi <= i64::MAX as i128
+}
+
 fn pass_overflow_elim(
     fn_: &mut ClifFunction,
     facts: &ValueFacts,
@@ -6155,40 +7859,39 @@ fn pass_overflow_elim(
         return actions;
     }
     let mut iv_prov = IntervalAnalysis::new(fn_, facts, cfg, &seeds);
-    let mut tn_prov = if use_tnum && any_tnum_relevant(&seeds, fn_, facts) {
-        Some(TnumAnalysis::new(fn_, facts, cfg, &seeds))
-    } else {
-        None
-    };
     struct OvfDecision {
         ia: (i64, i64),
         ib: (i64, i64),
     }
-    let mut decisions: HashMap<(usize, usize), Option<OvfDecision>> = HashMap::new();
+    let mut intervals: Vec<((i64, i64), (i64, i64))> = Vec::with_capacity(cands.len());
+    let mut need_tnum = false;
     for c in &cands {
-        let mut ia = iv_prov.interval_of_query(&c.a_tok, c.block_idx);
-        let mut ib = iv_prov.interval_of_query(&c.b_tok, c.block_idx);
-        if let Some(tn) = tn_prov.as_mut() {
+        let ia = iv_prov.interval_of_query(&c.a_tok, c.block_idx);
+        let ib = iv_prov.interval_of_query(&c.b_tok, c.block_idx);
+        if !ovf_ranges_safe(&c.op_base, ia, ib) {
+            need_tnum = true;
+        }
+        intervals.push((ia, ib));
+    }
+    if need_tnum && use_tnum && !all_const_tokens(&seeds, fn_, facts) && any_tnum_relevant(&seeds, fn_, facts)
+    {
+        let mut tn = TnumAnalysis::new(fn_, facts, cfg, &seeds);
+        for (ci, c) in cands.iter().enumerate() {
+            let (ia0, ib0) = intervals[ci];
+            if ovf_ranges_safe(&c.op_base, ia0, ib0) {
+                continue;
+            }
             let ta = tn.domain_of(&c.a_tok, c.block_idx);
             let tb = tn.domain_of(&c.b_tok, c.block_idx);
-            ia = iv_meet(ia, (ta.lo, ta.hi));
-            ib = iv_meet(ib, (tb.lo, tb.hi));
+            let ia = iv_meet(ia0, (ta.lo, ta.hi));
+            let ib = iv_meet(ib0, (tb.lo, tb.hi));
+            intervals[ci] = (ia, ib);
         }
-        let (lo, hi): (i128, i128) = match c.op_base.as_str() {
-            "sadd_overflow" => (ia.0 as i128 + ib.0 as i128, ia.1 as i128 + ib.1 as i128),
-            "ssub_overflow" => (ia.0 as i128 - ib.1 as i128, ia.1 as i128 - ib.0 as i128),
-            _ => {
-                let p1 = ia.0 as i128 * ib.0 as i128;
-                let p2 = ia.0 as i128 * ib.1 as i128;
-                let p3 = ia.1 as i128 * ib.0 as i128;
-                let p4 = ia.1 as i128 * ib.1 as i128;
-                (
-                    p1.min(p2).min(p3).min(p4),
-                    p1.max(p2).max(p3).max(p4),
-                )
-            }
-        };
-        let ok = lo >= i64::MIN as i128 && hi <= i64::MAX as i128;
+    }
+    let mut decisions: HashMap<(usize, usize), Option<OvfDecision>> = HashMap::new();
+    for (ci, c) in cands.iter().enumerate() {
+        let (ia, ib) = intervals[ci];
+        let ok = ovf_ranges_safe(&c.op_base, ia, ib);
         decisions.insert(
             (c.block_idx, c.inst_idx),
             if ok {
@@ -6199,7 +7902,6 @@ fn pass_overflow_elim(
         );
     }
     drop(iv_prov);
-    drop(tn_prov);
     let mut known_zero: HashSet<String> = HashSet::new();
     let mut by_block: HashMap<usize, HashMap<usize, usize>> = HashMap::new();
     for (ci, c) in cands.iter().enumerate() {
@@ -6310,9 +8012,12 @@ fn pass_overflow_elim(
     actions
 }
 
+#[derive(Clone, Debug)]
 struct AliasResolver {
     resolved_id: Vec<u32>,
     canon_strings: HashMap<u32, String>,
+    pairs: Vec<(u32, u32)>,
+    len: usize,
 }
 
 impl AliasResolver {
@@ -6331,25 +8036,66 @@ impl AliasResolver {
                 }
             }
         }
-        if pairs.is_empty() {
-            return Self {
-                resolved_id: Vec::new(),
-                canon_strings: HashMap::new(),
-            };
-        }
         let len = fn_.max_v as usize + 1;
+        let mut r = Self {
+            resolved_id: Vec::new(),
+            canon_strings: HashMap::new(),
+            pairs,
+            len,
+        };
+        r.rebuild();
+        r
+    }
+
+    fn add_pairs_from_blocks(&mut self, fn_: &ClifFunction, blocks: &HashSet<String>) {
+        let len = fn_.max_v as usize + 1;
+        if len > self.len {
+            self.len = len;
+        }
+        let mut added = false;
+        for blk in &fn_.blocks {
+            if !blocks.contains(&blk.label) {
+                continue;
+            }
+            for inst in &blk.insts {
+                if inst.is_alias {
+                    if let (Some(r), Some(t)) =
+                        (inst.results.first(), inst.alias_target.as_ref())
+                    {
+                        if let (Some(a), Some(b)) = (parse_v_id(r), parse_v_id(t)) {
+                            self.pairs.push((a, b));
+                            added = true;
+                        }
+                    }
+                }
+            }
+        }
+        if added {
+            self.rebuild();
+        }
+    }
+
+    fn rebuild(&mut self) {
+        let pairs = std::mem::take(&mut self.pairs);
+        let len = self.len;
+        if pairs.is_empty() {
+            self.resolved_id.clear();
+            self.canon_strings.clear();
+            self.pairs = pairs;
+            return;
+        }
         let mut next = vec![u32::MAX; len];
-        for (a, b) in &pairs {
-            if (*a as usize) < len && (*b as usize) < len {
-                next[*a as usize] = *b;
+        for &(a, b) in &pairs {
+            if (a as usize) < len && (b as usize) < len {
+                next[a as usize] = b;
             }
         }
         let mut resolved_id: Vec<u32> = vec![0; len];
         for i in 0..len {
             resolved_id[i] = if next[i] == u32::MAX { i as u32 } else { u32::MAX };
         }
-        for (a, _) in &pairs {
-            let i = *a as usize;
+        for &(a, _) in &pairs {
+            let i = a as usize;
             if i >= len || next[i] == u32::MAX || resolved_id[i] != u32::MAX {
                 continue;
             }
@@ -6384,8 +8130,8 @@ impl AliasResolver {
             }
         }
         let mut canon_strings: HashMap<u32, String> = HashMap::new();
-        for (a, _) in &pairs {
-            let i = *a as usize;
+        for &(a, _) in &pairs {
+            let i = a as usize;
             if i < len && resolved_id[i] != i as u32 {
                 let cid = resolved_id[i];
                 if !canon_strings.contains_key(&cid) {
@@ -6393,11 +8139,11 @@ impl AliasResolver {
                 }
             }
         }
-        Self {
-            resolved_id,
-            canon_strings,
-        }
+        self.resolved_id = resolved_id;
+        self.canon_strings = canon_strings;
+        self.pairs = pairs;
     }
+
     #[inline]
     fn resolve<'a>(&'a self, v: &'a str) -> &'a str {
         let t = v.trim();
@@ -6451,8 +8197,11 @@ fn parse_load_addr_ref<'a>(
 fn pass_load_cse(
     fn_: &mut ClifFunction,
     witnesses: &mut Vec<RewriteWitness>,
-) -> Vec<RewriteAction> {
+    only_blocks: Option<&HashSet<String>>,
+    cached_aliases: Option<&AliasResolver>,
+) -> (Vec<RewriteAction>, bool, Option<AliasResolver>) {
     let mut actions = Vec::new();
+    let mut term_changed = false;
     struct LoadChange {
         canonical: String,
         duplicate: String,
@@ -6461,13 +8210,20 @@ fn pass_load_cse(
         block_label: String,
     }
     // Avoid building full ValueFacts: only aliases are needed for base resolution.
-    let aliases = AliasResolver::build(fn_);
+    // Built lazily on the first eligible notrap load; keys own their base token
+    // so no borrow of the lazy resolver escapes the current iteration.
+    let mut aliases_opt: Option<AliasResolver> = None;
     let mut mapping: HashMap<String, String> = HashMap::new();
     let mut removals: HashSet<(usize, usize)> = HashSet::new();
     let mut changes: Vec<LoadChange> = Vec::new();
     for (bi, blk) in fn_.blocks.iter().enumerate() {
+        if let Some(filt) = only_blocks {
+            if !filt.contains(&blk.label) {
+                continue;
+            }
+        }
         // Walk in memory order, clearing at store/call/atomic/fence barriers.
-        let mut avail: HashMap<(&str, &str, &str, i64), &str> = HashMap::new();
+        let mut avail: HashMap<(String, String, String, i64), &str> = HashMap::new();
         for (ii, inst) in blk.insts.iter().enumerate() {
             if inst.is_alias || inst.opcode.is_empty() {
                 continue;
@@ -6491,14 +8247,29 @@ fn pass_load_cse(
             if inst.results.is_empty() {
                 continue;
             }
-            let Some((flags, base, off)) = parse_load_addr_ref(&inst.operands, &aliases) else {
+            if !inst.operands.contains("notrap") {
                 continue;
+            }
+            if aliases_opt.is_none() && cached_aliases.is_none() {
+                aliases_opt = Some(AliasResolver::build(fn_));
+            }
+            let resolver = aliases_opt.as_ref().or(cached_aliases).unwrap();
+            let (flags_s, base_s, off) = {
+                let Some((flags, base, off)) = parse_load_addr_ref(&inst.operands, resolver) else {
+                    continue;
+                };
+                (flags.to_string(), base.to_string(), off)
             };
-            if !flags.split_whitespace().any(|f| f == "notrap") {
+            if !flags_s.split_whitespace().any(|f| f == "notrap") {
                 continue;
             }
             let rv = inst.results[0].as_str();
-            let key = (inst.opcode.as_str(), flags, base, off);
+            let key = (
+                inst.opcode.clone(),
+                flags_s.clone(),
+                base_s,
+                off,
+            );
             if let Some(&canon) = avail.get(&key) {
                 if canon != rv {
                     mapping.insert(rv.to_string(), canon.to_string());
@@ -6507,7 +8278,7 @@ fn pass_load_cse(
                         canonical: canon.to_string(),
                         duplicate: rv.to_string(),
                         opcode: inst.opcode.clone(),
-                        flags: flags.to_string(),
+                        flags: flags_s,
                         block_label: blk.label.clone(),
                     });
                     continue;
@@ -6517,7 +8288,7 @@ fn pass_load_cse(
         }
     }
     if changes.is_empty() {
-        return actions;
+        return (actions, false, aliases_opt);
     }
     if !mapping.is_empty() {
         let keys: Vec<String> = mapping.keys().cloned().collect();
@@ -6534,18 +8305,26 @@ fn pass_load_cse(
             mapping.insert(k, cur);
         }
         for blk in &mut fn_.blocks {
-            for inst in &mut blk.insts {
+            let term_idx = blk.terminator_idx();
+            for (ii, inst) in blk.insts.iter_mut().enumerate() {
                 if let Some(nr) = maybe_replace_values_in_raw(&inst.raw, &mapping) {
                     *inst = ClifInst::parse(&nr);
+                    if Some(ii) == term_idx {
+                        term_changed = true;
+                    }
                 }
             }
         }
     }
-    for blk_idx in 0..fn_.blocks.len() {
+    let mut removals_by_block: HashMap<usize, HashSet<usize>> = HashMap::new();
+    for &(bi, ii) in &removals {
+        removals_by_block.entry(bi).or_default().insert(ii);
+    }
+    for (blk_idx, rset) in removals_by_block {
         let old = std::mem::take(&mut fn_.blocks[blk_idx].insts);
         let mut new_insts = Vec::with_capacity(old.len());
         for (ii, inst) in old.into_iter().enumerate() {
-            if removals.contains(&(blk_idx, ii)) {
+            if rset.contains(&ii) {
                 continue;
             }
             new_insts.push(inst);
@@ -6574,7 +8353,7 @@ fn pass_load_cse(
         w.replacement_ops = vec!["replace_uses".to_string()];
         witnesses.push(w);
     }
-    actions
+    (actions, term_changed, aliases_opt)
 }
 
 // ---------------------------------------------------------------------------
@@ -6724,32 +8503,29 @@ fn pass_peepholes(
     ];
     let mut pending_updates: Vec<(usize, Vec<ClifInst>)> = Vec::new();
     for bi in 0..fn_.blocks.len() {
-        let has_cand = fn_.blocks[bi].insts.iter().any(|inst| {
-            !inst.is_alias
-                && !inst.opcode.is_empty()
-                && inst.results.len() == 1
-                && !inst.operands.is_empty()
-                && cand_ops.contains(&inst.op_base())
-        });
-        if !has_cand {
+        let cand_indices: Vec<usize> = fn_.blocks[bi]
+            .insts
+            .iter()
+            .enumerate()
+            .filter(|(_, inst)| {
+                !inst.is_alias
+                    && !inst.opcode.is_empty()
+                    && inst.results.len() == 1
+                    && !inst.operands.is_empty()
+                    && cand_ops.contains(&inst.op_base())
+            })
+            .map(|(ii, _)| ii)
+            .collect();
+        if cand_indices.is_empty() {
             continue;
         }
         let mut local_alias: HashMap<String, String> = HashMap::new();
         let mut local_const: HashMap<String, i128> = HashMap::new();
         let block_label = fn_.blocks[bi].label.clone();
         let mut edits: Vec<(usize, Vec<ClifInst>)> = Vec::new();
-        for (ii, inst) in fn_.blocks[bi].insts.iter().enumerate() {
-            if inst.is_alias
-                || inst.opcode.is_empty()
-                || inst.results.len() != 1
-                || inst.operands.is_empty()
-            {
-                continue;
-            }
+        for ii in cand_indices {
+            let inst = &fn_.blocks[bi].insts[ii];
             let opb = inst.op_base();
-            if !cand_ops.contains(&opb) {
-                continue;
-            }
             // Fast eligibility prefilter: avoid splitting/cloning operands for the
             // overwhelmingly common non-reducible instructions.
             let ops_str = inst.operands.trim();
@@ -7218,6 +8994,851 @@ fn pass_peepholes(
 }
 
 // ---------------------------------------------------------------------------
+// Pass P: Bounded SBBV-Lite (Static Basic Block Versioning)
+// ---------------------------------------------------------------------------
+
+fn sbbv_retarget_target_spec(spec: &str, old_label: &str, new_label: &str) -> String {
+    let s = spec.trim();
+    if s == old_label {
+        return new_label.to_string();
+    }
+    if s.starts_with(old_label)
+        && s.len() > old_label.len()
+        && s.as_bytes()[old_label.len()] == b'('
+    {
+        return format!("{}{}", new_label, &s[old_label.len()..]);
+    }
+    s.to_string()
+}
+
+fn sbbv_redirect_edge_to_label(
+    fn_: &mut ClifFunction,
+    pred_bi: usize,
+    old_label: &str,
+    edge_kind: EdgeKind,
+    new_label: &str,
+) -> bool {
+    let Some(ti) = fn_.blocks.get(pred_bi).and_then(|b| b.terminator_idx()) else {
+        return false;
+    };
+    let term = fn_.blocks[pred_bi].insts[ti].clone();
+    let comment = term.comment().to_string();
+    let raw = match term.op_base() {
+        "jump" => {
+            let edges = term_edges(&term);
+            if edges.is_empty() || edges[0].dst != old_label {
+                return false;
+            }
+            let spec = term.operands.trim().to_string();
+            let new_spec = sbbv_retarget_target_spec(&spec, old_label, new_label);
+            let mut r = format!("{} {}", term.opcode, new_spec);
+            if !comment.is_empty() {
+                r.push_str(&comment);
+            }
+            r
+        }
+        "brif" => {
+            let parts = split_top_level(&term.operands, ',');
+            if parts.len() != 3 {
+                return false;
+            }
+            let cond = parts[0].trim().to_string();
+            let mut tspec = parts[1].trim().to_string();
+            let mut fspec = parts[2].trim().to_string();
+            match edge_kind {
+                EdgeKind::True => {
+                    if parse_block_spec_ref(&tspec).0 != old_label {
+                        return false;
+                    }
+                    tspec = sbbv_retarget_target_spec(&tspec, old_label, new_label);
+                }
+                EdgeKind::False => {
+                    if parse_block_spec_ref(&fspec).0 != old_label {
+                        return false;
+                    }
+                    fspec = sbbv_retarget_target_spec(&fspec, old_label, new_label);
+                }
+                _ => return false,
+            }
+            let mut r = format!("{} {}, {}, {}", term.opcode, cond, tspec, fspec);
+            if !comment.is_empty() {
+                r.push_str(&comment);
+            }
+            r
+        }
+        _ => return false,
+    };
+    fn_.blocks[pred_bi].insts[ti] = ClifInst::parse(&raw);
+    true
+}
+
+fn sbbv_local_dce(blk: &mut ClifBlock, defined_results: &HashSet<String>) -> u64 {
+    let mut removed = 0u64;
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let mut uses: HashSet<String> = HashSet::new();
+        for inst in &blk.insts {
+            if inst.opcode.is_empty() {
+                continue;
+            }
+            for u in inst.uses_values() {
+                uses.insert(u);
+            }
+        }
+        let mut keep: Vec<ClifInst> = Vec::with_capacity(blk.insts.len());
+        for inst in blk.insts.drain(..) {
+            if inst.opcode.is_empty() {
+                keep.push(inst);
+                continue;
+            }
+            if inst.is_alias {
+                if let Some(r) = inst.results.first() {
+                    if defined_results.contains(r) && !uses.contains(r) {
+                        removed += 1;
+                        changed = true;
+                        continue;
+                    }
+                }
+                keep.push(inst);
+                continue;
+            }
+            if !inst.results.is_empty()
+                && inst
+                    .results
+                    .iter()
+                    .all(|r| defined_results.contains(r) && !uses.contains(r))
+                && is_pure_instance(&inst)
+            {
+                removed += 1;
+                changed = true;
+                continue;
+            }
+            keep.push(inst);
+        }
+        blk.insts = keep;
+    }
+    removed
+}
+
+fn sbbv_trace_used_params(
+    tok: &str,
+    depth: usize,
+    seen: &mut HashSet<String>,
+    pnames: &HashSet<String>,
+    used_params: &mut Vec<String>,
+    facts: &ValueFacts,
+    fn_: &ClifFunction,
+) {
+    if depth > 8 {
+        return;
+    }
+    let rv = facts.resolve(tok.trim()).to_string();
+    if pnames.contains(&rv) {
+        if !used_params.contains(&rv) {
+            used_params.push(rv);
+        }
+        return;
+    }
+    if rv.is_empty() || !seen.insert(rv.clone()) {
+        return;
+    }
+    let Some(p) = facts.producer_inst(fn_, &rv) else {
+        return;
+    };
+    if matches!(
+        p.op_base(),
+        "ireduce" | "uextend" | "sextend" | "band" | "bor" | "bxor"
+    ) {
+        let uses = p.uses_values();
+        for u in uses {
+            sbbv_trace_used_params(&u, depth + 1, seen, pnames, used_params, facts, fn_);
+        }
+    }
+}
+
+fn sbbv_trace_tok_local(
+    tok: &str,
+    defs: &HashMap<&str, &ClifInst>,
+    params: &HashSet<&str>,
+    depth: usize,
+) -> bool {
+    if depth > 8 {
+        return false;
+    }
+    let t = tok.trim();
+    if t.is_empty() {
+        return false;
+    }
+    if params.contains(t) {
+        return true;
+    }
+    let Some(inst) = defs.get(t) else {
+        return false;
+    };
+    if inst.is_alias {
+        return inst
+            .alias_target
+            .as_deref()
+            .map(|x| sbbv_trace_tok_local(x, defs, params, depth + 1))
+            .unwrap_or(false);
+    }
+    if matches!(
+        inst.op_base(),
+        "ireduce" | "uextend" | "sextend" | "band" | "bor" | "bxor"
+    ) {
+        for u in inst.uses_values() {
+            if sbbv_trace_tok_local(&u, defs, params, depth + 1) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn sbbv_quick_precheck(fn_: &ClifFunction) -> bool {
+    let mut cand_map: HashMap<&str, usize> = HashMap::new();
+    let mut cand_bis: Vec<usize> = Vec::new();
+    for (bi, blk) in fn_.blocks.iter().enumerate() {
+        if blk.params.is_empty() || blk.insts.len() > 16 {
+            continue;
+        }
+        let mut code_count = 0usize;
+        let mut has_icmp = false;
+        let mut bad = false;
+        for inst in &blk.insts {
+            if inst.is_alias || inst.opcode.is_empty() {
+                continue;
+            }
+            code_count += 1;
+            let ob = inst.op_base();
+            if ob == "br_table" {
+                bad = true;
+                break;
+            }
+            if ob == "icmp" {
+                has_icmp = true;
+            }
+        }
+        if bad || code_count > 14 || !has_icmp {
+            continue;
+        }
+        let Some(term) = blk.terminator() else {
+            continue;
+        };
+        if term.op_base() != "brif" {
+            continue;
+        }
+        if cand_map.insert(blk.label.as_str(), cand_bis.len()).is_none() {
+            cand_bis.push(bi);
+        }
+    }
+    if cand_bis.is_empty() {
+        return false;
+    }
+    let mut pred_srcs: Vec<Vec<usize>> = vec![Vec::new(); cand_bis.len()];
+    for (src, blk) in fn_.blocks.iter().enumerate() {
+        let Some(term) = blk.terminator() else {
+            continue;
+        };
+        let mut push_tgt = |lab: &str| {
+            if let Some(&ci) = cand_map.get(lab) {
+                let v = &mut pred_srcs[ci];
+                if !v.contains(&src) {
+                    v.push(src);
+                }
+            }
+        };
+        match term.op_base() {
+            "jump" => {
+                let (lab, _) = parse_block_spec_ref(&term.operands);
+                push_tgt(lab);
+            }
+            "brif" => {
+                if let Some((tl, fl)) = brif_target_labels(term) {
+                    push_tgt(tl);
+                    push_tgt(fl);
+                }
+            }
+            "return" | "return_call" | "return_call_indirect" | "trap" | "trapz" => {}
+            _ => {
+                for spec in scan_block_specs(&term.operands) {
+                    let (lab, _) = parse_block_spec_ref(&spec);
+                    push_tgt(lab);
+                }
+            }
+        }
+    }
+    // Local cond-param trace + strict SSA external-use gate.
+    let max_v = fn_.max_v as usize;
+    let mut total_uses: Vec<u32> = vec![0; max_v + 1];
+    let mut any_pred_ok = false;
+    for (ci, _) in cand_bis.iter().enumerate() {
+        if pred_srcs[ci].len() >= 2 {
+            any_pred_ok = true;
+        }
+    }
+    if !any_pred_ok {
+        return false;
+    }
+    for blk in &fn_.blocks {
+        for inst in &blk.insts {
+            if inst.opcode.is_empty() {
+                continue;
+            }
+            for u in inst.uses_values() {
+                if let Some(id) = parse_v_id(&u) {
+                    if (id as usize) <= max_v {
+                        total_uses[id as usize] += 1;
+                    }
+                }
+            }
+        }
+    }
+    for (ci, &bi) in cand_bis.iter().enumerate() {
+        if pred_srcs[ci].len() < 2 {
+            continue;
+        }
+        let blk = &fn_.blocks[bi];
+        let params: HashSet<&str> =
+            blk.params.iter().map(|(pv, _)| pv.as_str()).collect();
+        let mut defs: HashMap<&str, &ClifInst> = HashMap::new();
+        for inst in &blk.insts {
+            if inst.opcode.is_empty() {
+                continue;
+            }
+            for r in &inst.results {
+                defs.insert(r.as_str(), inst);
+            }
+        }
+        let cond = blk
+            .terminator()
+            .and_then(|t| {
+                let cpos = t.operands.find(',')?;
+                Some(t.operands[..cpos].trim().to_string())
+            })
+            .unwrap_or_default();
+        let cond_inst = defs.get(cond.as_str()).copied().or_else(|| {
+            let mut cur = cond.as_str();
+            for _ in 0..8 {
+                let Some(i) = defs.get(cur) else { return None };
+                if !i.is_alias {
+                    return Some(*i);
+                }
+                cur = i.alias_target.as_deref()?.trim();
+            }
+            None
+        });
+        let Some(cond_inst) = cond_inst else { continue };
+        if cond_inst.op_base() != "icmp" {
+            continue;
+        }
+        let Some((_cc, a, b)) = parse_icmp(cond_inst) else {
+            continue;
+        };
+        if !(sbbv_trace_tok_local(&a, &defs, &params, 0)
+            || sbbv_trace_tok_local(&b, &defs, &params, 0))
+        {
+            continue;
+        }
+        let mut defined: HashSet<&str> = params.clone();
+        for inst in &blk.insts {
+            if inst.opcode.is_empty() {
+                continue;
+            }
+            for r in &inst.results {
+                defined.insert(r.as_str());
+            }
+        }
+        let mut local_uses: HashMap<String, u32> = HashMap::new();
+        for inst in &blk.insts {
+            if inst.opcode.is_empty() {
+                continue;
+            }
+            for u in inst.uses_values() {
+                if defined.contains(u.as_str()) {
+                    *local_uses.entry(u).or_insert(0) += 1;
+                }
+            }
+        }
+        let mut ssa_ok = true;
+        for nm in &defined {
+            let total = parse_v_id(nm)
+                .and_then(|id| total_uses.get(id as usize).copied())
+                .unwrap_or(0);
+            if total > local_uses.get(*nm).copied().unwrap_or(0) {
+                ssa_ok = false;
+                break;
+            }
+        }
+        if ssa_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn pass_sbbv(
+    fn_: &mut ClifFunction,
+    actions: &mut Vec<RewriteAction>,
+    mut cached_facts: Option<&ValueFacts>,
+    mut cached_cfg: Option<&Cfg>,
+) -> bool {
+    if !sbbv_quick_precheck(fn_) {
+        return false;
+    }
+    const MAX_VERSIONS: usize = 4;
+    let mut versions_done = 0usize;
+    let mut any_changed = false;
+    while versions_done < MAX_VERSIONS {
+        let owned_facts = if cached_facts.is_none() {
+            Some(ValueFacts::build(fn_))
+        } else {
+            None
+        };
+        let owned_cfg = if cached_cfg.is_none() {
+            Some(Cfg::build(fn_))
+        } else {
+            None
+        };
+        let facts: &ValueFacts = match cached_facts.take() {
+            Some(f) => f,
+            None => owned_facts.as_ref().unwrap(),
+        };
+        let cfg: &Cfg = match cached_cfg.take() {
+            Some(c) => c,
+            None => owned_cfg.as_ref().unwrap(),
+        };
+        let reachable = &cfg.reachable;
+        struct SbbvCand {
+            bi: usize,
+            pedges: [usize; 2],
+            bp: String,
+        }
+        let mut pre_candidates: Vec<SbbvCand> = Vec::new();
+        let mut seeds: Vec<String> = Vec::new();
+        for bi in 0..fn_.blocks.len() {
+            if !reachable.get(bi).copied().unwrap_or(false) {
+                continue;
+            }
+            let blk = &fn_.blocks[bi];
+            let code_count = blk.code_insts().count();
+            if code_count > 14 || blk.insts.len() > 16 {
+                continue;
+            }
+            if blk.params.is_empty() {
+                continue;
+            }
+            if blk.code_insts().any(|i| i.op_base() == "br_table") {
+                continue;
+            }
+            let pedges: Vec<usize> = cfg.in_edges[bi]
+                .iter()
+                .copied()
+                .filter(|&ei| reachable.get(cfg.edges[ei].src).copied().unwrap_or(false))
+                .collect();
+            if pedges.len() != 2 || cfg.edges[pedges[0]].src == cfg.edges[pedges[1]].src {
+                continue;
+            }
+            if pedges.iter().any(|&ei| cfg.dom_i(bi, cfg.edges[ei].src)) {
+                continue;
+            }
+            if pedges.iter().any(|&ei| cfg.edges[ei].dst != bi) {
+                continue;
+            }
+            let Some(term) = blk.terminator() else {
+                continue;
+            };
+            if term.op_base() != "brif" {
+                continue;
+            }
+            let edges = term_edges(term);
+            if edges.len() < 2 {
+                continue;
+            }
+            let cond = edges[0].cond.clone().unwrap_or_default();
+            let cond_leaf = facts.resolve(&cond).to_string();
+            let Some(cond_inst) = facts.producer_inst(fn_, &cond_leaf) else {
+                continue;
+            };
+            if cond_inst.op_base() != "icmp" {
+                continue;
+            }
+            if facts.producer_block(&cond_leaf) != Some(bi) {
+                continue;
+            }
+            let Some((_cc, a, b)) = parse_icmp(cond_inst) else {
+                continue;
+            };
+            let pnames_vec: Vec<String> = blk
+                .params
+                .iter()
+                .map(|(pv, _)| pv.clone())
+                .collect();
+            let pnames: HashSet<String> = pnames_vec.iter().cloned().collect();
+            let mut used_params: Vec<String> = Vec::new();
+            for tok in [a, b] {
+                let mut seen_trace = HashSet::new();
+                sbbv_trace_used_params(
+                    &tok,
+                    0,
+                    &mut seen_trace,
+                    &pnames,
+                    &mut used_params,
+                    &facts,
+                    fn_,
+                );
+            }
+            if used_params.is_empty() {
+                continue;
+            }
+            // Strict SSA external-use rule: all values defined in B must be
+            // used only inside B (checked later with total use counts).
+            let mut arg_seeds: Vec<String> = Vec::new();
+            let mut interesting_memo: HashMap<String, bool> = HashMap::new();
+            let mut any_interesting_arg = false;
+            for &pei in &pedges {
+                let e = &cfg.edges[pei];
+                for pv in &used_params {
+                    if let Some(pidx) = pnames_vec.iter().position(|p| p == pv) {
+                        if pidx < e.args.len() {
+                            let tok = e.args[pidx].trim().to_string();
+                            let mut visiting = HashSet::new();
+                            if tnum_value_interesting(
+                                &tok,
+                                fn_,
+                                &facts,
+                                &mut interesting_memo,
+                                &mut visiting,
+                                0,
+                            ) {
+                                any_interesting_arg = true;
+                            }
+                            arg_seeds.push(tok);
+                        }
+                    }
+                }
+            }
+            if arg_seeds.is_empty() || !any_interesting_arg {
+                continue;
+            }
+            for tok in &arg_seeds {
+                seeds.push(tok.clone());
+            }
+            for inst in &blk.insts {
+                if inst.opcode.is_empty() {
+                    continue;
+                }
+                for u in inst.uses_values() {
+                    if is_value_token_full(&u) {
+                        seeds.push(u);
+                    }
+                }
+            }
+            pre_candidates.push(SbbvCand {
+                bi,
+                pedges: [pedges[0], pedges[1]],
+                bp: used_params[0].clone(),
+            });
+        }
+        if pre_candidates.is_empty() {
+            break;
+        }
+        // Global use counts for the strict SSA external-use rule.
+        let max_v = facts.max_v as usize;
+        let mut total_uses: Vec<u32> = vec![0; max_v + 1];
+        for blk in &fn_.blocks {
+            for inst in &blk.insts {
+                if inst.opcode.is_empty() {
+                    continue;
+                }
+                for u in inst.uses_values() {
+                    if let Some(id) = parse_v_id(&u) {
+                        if (id as usize) <= max_v {
+                            total_uses[id as usize] += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let mut candidates: Vec<SbbvCand> = Vec::new();
+        for cand in pre_candidates {
+            let blk = &fn_.blocks[cand.bi];
+            let mut defined: HashSet<String> = blk
+                .params
+                .iter()
+                .map(|(pv, _)| pv.clone())
+                .collect();
+            for inst in &blk.insts {
+                if inst.opcode.is_empty() {
+                    continue;
+                }
+                for r in &inst.results {
+                    defined.insert(r.clone());
+                }
+            }
+            let mut local_uses: HashMap<String, u32> = HashMap::new();
+            for inst in &blk.insts {
+                if inst.opcode.is_empty() {
+                    continue;
+                }
+                for u in inst.uses_values() {
+                    if defined.contains(&u) {
+                        *local_uses.entry(u).or_insert(0) += 1;
+                    }
+                }
+            }
+            let mut ok = true;
+            for nm in &defined {
+                let total = parse_v_id(nm)
+                    .and_then(|id| total_uses.get(id as usize).copied())
+                    .unwrap_or(0);
+                if total > local_uses.get(nm).copied().unwrap_or(0) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                candidates.push(cand);
+            }
+        }
+        if candidates.is_empty() {
+            break;
+        }
+        let mut prov = Some(TnumAnalysis::new(fn_, facts, cfg, &seeds));
+        let mut applied_this_round = false;
+        for cand in &candidates {
+            if versions_done >= MAX_VERSIONS {
+                break;
+            }
+            let bi = cand.bi;
+            let blk_params: Vec<(String, String)> = fn_.blocks[bi].params.clone();
+            let pnames_vec: Vec<String> = blk_params.iter().map(|(pv, _)| pv.clone()).collect();
+            let Some(bp_idx) = pnames_vec.iter().position(|p| p == &cand.bp) else {
+                continue;
+            };
+            let mut pred_doms: Vec<Option<TnumDom>> = Vec::with_capacity(2);
+            for &pei in &cand.pedges {
+                let e = &cfg.edges[pei];
+                if bp_idx >= e.args.len() {
+                    pred_doms.push(None);
+                    continue;
+                }
+                let arg = e.args[bp_idx].trim();
+                if is_value_token_full(arg) {
+                    let d = prov.as_mut().unwrap().domain_of(arg, e.src);
+                    let d = prov.as_mut().unwrap().refine_edge(d, e.src, arg, e.kind);
+                    pred_doms.push(Some(d));
+                } else if let Some(imm) = parse_int_imm(arg) {
+                    pred_doms.push(Some(dom_const_pattern((imm as u64) & U64MAX, 64)));
+                } else {
+                    pred_doms.push(None);
+                }
+            }
+            if pred_doms[0].is_none() || pred_doms[1].is_none() {
+                continue;
+            }
+            if pred_doms[0] == pred_doms[1] {
+                continue;
+            }
+            let mut chosen: Option<(usize, usize, bool, TnumDom)> = None;
+            for pi in 0..2usize {
+                let pei = cand.pedges[pi];
+                let pe_src = cfg.edges[pei].src;
+                let mut penv: HashMap<String, TnumDom> = HashMap::new();
+                let blk_cur = &fn_.blocks[bi];
+                let term = match blk_cur.terminator() {
+                    Some(t) => t,
+                    None => continue,
+                };
+                let edges_cur = term_edges(term);
+                if edges_cur.len() < 2 {
+                    continue;
+                }
+                let cond = edges_cur[0].cond.clone().unwrap_or_default();
+                let e = &cfg.edges[pei];
+                for (k, (pv, _)) in blk_cur.params.iter().enumerate() {
+                    if k >= e.args.len() {
+                        continue;
+                    }
+                    let arg = e.args[k].trim();
+                    let d_arg = if is_value_token_full(arg) {
+                        let d = prov.as_mut().unwrap().domain_of(arg, pe_src);
+                        Some(prov.as_mut().unwrap().refine_edge(d, pe_src, arg, e.kind))
+                    } else {
+                        parse_int_imm(arg)
+                            .map(|imm| dom_const_pattern((imm as u64) & U64MAX, 64))
+                    };
+                    if let Some(da) = d_arg {
+                        penv.insert(pv.clone(), da);
+                    }
+                }
+                let cdom = prov.as_mut().unwrap().domain_of_with_overrides(&cond, pe_src, &penv);
+                let truth = if cdom.t.mask == 0 {
+                    let val = cdom.t.value;
+                    if val == 0 || val == 1 {
+                        Some(val == 1)
+                    } else if cdom.lo == cdom.hi {
+                        Some(val != 0)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(truth) = truth {
+                    chosen = Some((pi, pei, truth, pred_doms[pi].unwrap()));
+                    break;
+                }
+            }
+            let Some((_pi, pei, truth, _chosen_dom)) = chosen else {
+                continue;
+            };
+            // Clone block with fresh label + value names.
+            let mut fblocks = FreshBlockIds::new(fn_);
+            let new_label = fblocks.new_label();
+            let mut fvals = FreshIds::new(facts.max_v.max(fn_.max_v));
+            let blk = &fn_.blocks[bi];
+            let old_label = blk.label.clone();
+            let codes = blk.code_insts().count();
+            let mut val_map: HashMap<String, String> = HashMap::new();
+            for (pv, _) in &blk.params {
+                val_map.insert(pv.clone(), fvals.new_v());
+            }
+            for inst in &blk.insts {
+                if inst.opcode.is_empty() {
+                    continue;
+                }
+                for r in &inst.results {
+                    if !val_map.contains_key(r) {
+                        val_map.insert(r.clone(), fvals.new_v());
+                    }
+                }
+            }
+            let defined_names: HashSet<String> = val_map.keys().cloned().collect();
+            let mut ssa_ok = true;
+            let mut local_uses2: HashMap<String, u32> = HashMap::new();
+            for inst in &blk.insts {
+                if inst.opcode.is_empty() {
+                    continue;
+                }
+                for u in inst.uses_values() {
+                    if defined_names.contains(&u) {
+                        *local_uses2.entry(u).or_insert(0) += 1;
+                    }
+                }
+            }
+            for nm in &defined_names {
+                let total = parse_v_id(nm)
+                    .and_then(|id| total_uses.get(id as usize).copied())
+                    .unwrap_or(0);
+                if total > local_uses2.get(nm).copied().unwrap_or(0) {
+                    ssa_ok = false;
+                    break;
+                }
+            }
+            if !ssa_ok {
+                continue;
+            }
+            let new_params: Vec<(String, String)> = blk
+                .params
+                .iter()
+                .map(|(pv, ty)| (val_map[pv].clone(), ty.clone()))
+                .collect();
+            let hdr = if new_params.is_empty() {
+                format!("{new_label}:")
+            } else {
+                format!(
+                    "{new_label}({}){}:",
+                    new_params
+                        .iter()
+                        .map(|(pv, ty)| format!("{pv}: {ty}"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    if blk.cold { " cold" } else { "" }
+                )
+            };
+            let mut new_insts: Vec<ClifInst> = Vec::with_capacity(blk.insts.len());
+            for inst in &blk.insts {
+                if inst.opcode.is_empty() {
+                    if !inst.raw.is_empty() {
+                        new_insts.push(ClifInst::parse(&inst.raw));
+                    }
+                    continue;
+                }
+                new_insts.push(replace_inst_tokens(inst, Some(&val_map), None));
+            }
+            let mut new_blk = ClifBlock {
+                label: new_label.clone(),
+                params: new_params,
+                cold: blk.cold,
+                header_raw: hdr,
+                insts: new_insts,
+            };
+            // Fold the clone's branch using the proven truth.
+            let Some(nti) = new_blk.terminator_idx() else {
+                continue;
+            };
+            let nterm = new_blk.insts[nti].clone();
+            if nterm.op_base() != "brif" {
+                continue;
+            }
+            let nedges = term_edges(&nterm);
+            if nedges.len() < 2 {
+                continue;
+            }
+            let chosen_edge = if truth { &nedges[0] } else { &nedges[1] };
+            let mut fold_raw = format!("jump {}", chosen_edge.target_spec);
+            let c = nterm.comment();
+            if !c.is_empty() {
+                fold_raw.push_str(c);
+            }
+            new_blk.insts[nti] = ClifInst::parse(&fold_raw);
+            let defined_results: HashSet<String> = val_map.values().cloned().collect();
+            let dead_removed = sbbv_local_dce(&mut new_blk, &defined_results);
+            let pe_src = cfg.edges[pei].src;
+            let pe_kind = cfg.edges[pei].kind;
+            let fold_to = chosen_edge.dst.clone();
+            let bp = cand.bp.clone();
+            prov = None;
+            if !sbbv_redirect_edge_to_label(fn_, pe_src, &old_label, pe_kind, &new_label) {
+                continue;
+            }
+            fn_.blocks.push(new_blk);
+            if fvals.next > 1 {
+                fn_.max_v = fn_.max_v.max(fvals.next - 1);
+            }
+            versions_done += 1;
+            any_changed = true;
+            applied_this_round = true;
+            let pred_label = cfg.labels[pe_src].clone();
+            let mut act = RewriteAction::new("sbbv_version")
+                .rule("bounded_static_basic_block_versioning")
+                .block(&old_label)
+                .description(format!(
+                    "SBBV-Lite specialized merge {} for pred {} (param {} tnum/range known); cloned as {}, folded check to jump {}",
+                    old_label, pred_label, bp, new_label, fold_to
+                ))
+                .extra("versioned_block", serde_json::json!(new_label))
+                .extra("predecessor", serde_json::json!(pred_label))
+                .extra("param", serde_json::json!(bp))
+                .extra("fold_to", serde_json::json!(fold_to))
+                .extra("sbbv_versions", serde_json::json!(1))
+                .extra("cloned_instructions", serde_json::json!(codes))
+                .extra("dead_instructions_removed", serde_json::json!(dead_removed));
+            act.branches_removed = 1;
+            act.dead_instructions_removed = dead_removed;
+            actions.push(act);
+            break;
+        }
+        if !applied_this_round {
+            break;
+        }
+    }
+    any_changed
+}
+
+// ---------------------------------------------------------------------------
 // Pass N2/N3: empty trampoline threading + single-predecessor superblocks
 // ---------------------------------------------------------------------------
 
@@ -7239,7 +9860,7 @@ fn subst_value_tokens(text: &str, mapping: &HashMap<String, String>) -> String {
 fn block_term_edges_idx(
     fn_: &ClifFunction,
     bi: usize,
-    label_map: &HashMap<String, usize>,
+    label_map: &HashMap<&str, usize>,
 ) -> Vec<(usize, Vec<String>)> {
     let Some(blk) = fn_.blocks.get(bi) else {
         return Vec::new();
@@ -7280,29 +9901,72 @@ fn block_term_edges_idx(
     out
 }
 
+fn block_term_targets_idx(
+    fn_: &ClifFunction,
+    bi: usize,
+    label_map: &HashMap<&str, usize>,
+) -> Vec<usize> {
+    let Some(blk) = fn_.blocks.get(bi) else {
+        return Vec::new();
+    };
+    let Some(term) = blk.terminator() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(2);
+    match term.op_base() {
+        "jump" => {
+            let (label, _) = parse_block_spec_ref(&term.operands);
+            if let Some(&j) = label_map.get(label) {
+                out.push(j);
+            }
+        }
+        "brif" => {
+            if let Some((tl, fl)) = brif_target_labels(term) {
+                if let Some(&j) = label_map.get(tl) {
+                    out.push(j);
+                }
+                if let Some(&j) = label_map.get(fl) {
+                    out.push(j);
+                }
+            }
+        }
+        "return" | "return_call" | "return_call_indirect" | "trap" | "trapz" => {}
+        _ => {
+            for spec in scan_block_specs(&term.operands) {
+                let (label, _) = parse_block_spec_ref(&spec);
+                if let Some(&j) = label_map.get(label) {
+                    out.push(j);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn remove_one<T: PartialEq>(lst: &mut Vec<T>, item: &T) {
     if let Some(pos) = lst.iter().position(|x| x == item) {
         lst.remove(pos);
     }
 }
 
-fn pass_superblock_merge(fn_: &mut ClifFunction) -> Vec<RewriteAction> {
+fn pass_superblock_merge(fn_: &mut ClifFunction) -> (Vec<RewriteAction>, HashSet<String>) {
     let mut actions = Vec::new();
+    let mut merged_blocks: HashSet<String> = HashSet::new();
     let n0 = fn_.blocks.len();
     if n0 == 0 {
-        return actions;
+        return (actions, merged_blocks);
     }
     let labels: Vec<String> = fn_.blocks.iter().map(|b| b.label.clone()).collect();
-    let mut label_map: HashMap<String, usize> = HashMap::with_capacity(n0);
+    let mut label_map: HashMap<&str, usize> = HashMap::with_capacity(n0);
     for (i, l) in labels.iter().enumerate() {
-        label_map.insert(l.clone(), i);
+        label_map.insert(l.as_str(), i);
     }
     let entry_idx = label_map.get("block0").copied().unwrap_or(0);
     let mut alive = vec![true; n0];
     let mut out_targets: Vec<Vec<usize>> = vec![Vec::new(); n0];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n0];
     for bi in 0..n0 {
-        for (dst, _e) in block_term_edges_idx(fn_, bi, &label_map) {
+        for dst in block_term_targets_idx(fn_, bi, &label_map) {
             out_targets[bi].push(dst);
             preds[dst].push(bi);
         }
@@ -7456,7 +10120,7 @@ fn pass_superblock_merge(fn_: &mut ClifFunction) -> Vec<RewriteAction> {
                 break;
             }
             for e in term_edges(pterm) {
-                if label_map.get(&e.dst) == Some(&b_idx) && e.args.len() != blk_b.params.len() {
+                if label_map.get(e.dst.as_str()) == Some(&b_idx) && e.args.len() != blk_b.params.len() {
                     bad = true;
                     break;
                 }
@@ -7599,10 +10263,7 @@ fn pass_superblock_merge(fn_: &mut ClifFunction) -> Vec<RewriteAction> {
             for t in &item.old_targets {
                 remove_one(&mut preds[*t], &p);
             }
-            let new_targets: Vec<usize> = block_term_edges_idx(fn_, p, &label_map)
-                .into_iter()
-                .map(|(j, _)| j)
-                .collect();
+            let new_targets: Vec<usize> = block_term_targets_idx(fn_, p, &label_map);
             out_targets[p] = new_targets.clone();
             for t in new_targets {
                 preds[t].push(p);
@@ -7633,11 +10294,10 @@ fn pass_superblock_merge(fn_: &mut ClifFunction) -> Vec<RewriteAction> {
         if b_idx == entry_idx || labels[b_idx] == "block0" {
             continue;
         }
-        let plist = preds[b_idx].clone();
-        if plist.len() != 1 {
+        if preds[b_idx].len() != 1 {
             continue;
         }
-        let a_idx = plist[0];
+        let a_idx = preds[b_idx][0];
         if a_idx == b_idx || !alive[a_idx] {
             continue;
         }
@@ -7686,10 +10346,7 @@ fn pass_superblock_merge(fn_: &mut ClifFunction) -> Vec<RewriteAction> {
                 lst[pos] = a_idx;
             }
         }
-        let new_targets: Vec<usize> = block_term_edges_idx(fn_, a_idx, &label_map)
-            .into_iter()
-            .map(|(j, _)| j)
-            .collect();
+        let new_targets: Vec<usize> = block_term_targets_idx(fn_, a_idx, &label_map);
         if b_targets.is_empty() && !new_targets.is_empty() {
             for t in &new_targets {
                 preds[*t].push(a_idx);
@@ -7700,13 +10357,14 @@ fn pass_superblock_merge(fn_: &mut ClifFunction) -> Vec<RewriteAction> {
         preds[b_idx].clear();
         alive[b_idx] = false;
         superblock_merges += 1;
+        merged_blocks.insert(labels[a_idx].clone());
         push_work!(work, in_queue, alive, a_idx);
         for t in new_targets {
             push_work!(work, in_queue, alive, t);
         }
     }
     if superblock_merges == 0 && trampolines_threaded == 0 {
-        return actions;
+        return (actions, merged_blocks);
     }
     let old_blocks = std::mem::take(&mut fn_.blocks);
     fn_.blocks = old_blocks
@@ -7729,7 +10387,7 @@ fn pass_superblock_merge(fn_: &mut ClifFunction) -> Vec<RewriteAction> {
         serde_json::json!(trampoline_edges),
     );
     actions.push(act);
-    actions
+    (actions, merged_blocks)
 }
 
 // ---------------------------------------------------------------------------
@@ -7845,34 +10503,34 @@ fn pass_dead_instruction_prune(fn_: &mut ClifFunction) -> Vec<RewriteAction> {
     }
     let max_v = compute_max_v(fn_);
     let mut use_count: Vec<i64> = vec![0; max_v as usize + 1];
-    for blk in &fn_.blocks {
-        for inst in &blk.insts {
-            if inst.is_alias || inst.opcode.is_empty() {
+    let mut producer: Vec<Option<(usize, usize)>> = vec![None; max_v as usize + 1];
+    for (bi, blk) in fn_.blocks.iter().enumerate() {
+        for (ii, inst) in blk.insts.iter().enumerate() {
+            if inst.opcode.is_empty() {
+                continue;
+            }
+            if inst.is_alias {
+                if let Some(t) = &inst.alias_target {
+                    if let Some(id) = parse_v_id(t) {
+                        if (id as usize) <= max_v as usize {
+                            use_count[id as usize] += 1;
+                        }
+                    }
+                }
                 continue;
             }
             for_each_value_token(&inst.operands, |tok| {
                 if let Some(id) = parse_v_id(tok) {
-                    use_count[id as usize] += 1;
+                    if (id as usize) <= max_v as usize {
+                        use_count[id as usize] += 1;
+                    }
                 }
             });
-        }
-        for inst in blk.insts.iter().filter(|i| i.is_alias) {
-            if let Some(t) = &inst.alias_target {
-                if let Some(id) = parse_v_id(t) {
-                    use_count[id as usize] += 1;
-                }
-            }
-        }
-    }
-    let mut producer: Vec<Option<(usize, usize)>> = vec![None; max_v as usize + 1];
-    for (bi, blk) in fn_.blocks.iter().enumerate() {
-        for (ii, inst) in blk.insts.iter().enumerate() {
-            if inst.is_alias || inst.opcode.is_empty() {
-                continue;
-            }
             for r in &inst.results {
                 if let Some(id) = parse_v_id(r) {
-                    producer[id as usize] = Some((bi, ii));
+                    if (id as usize) <= max_v as usize {
+                        producer[id as usize] = Some((bi, ii));
+                    }
                 }
             }
         }
@@ -7885,8 +10543,17 @@ fn pass_dead_instruction_prune(fn_: &mut ClifFunction) -> Vec<RewriteAction> {
         })
     };
     let mut queue: VecDeque<(usize, usize)> = VecDeque::new();
-    let mut in_queue: HashSet<(usize, usize)> = HashSet::new();
-    let mut removed: HashSet<(usize, usize)> = HashSet::new();
+    let mut in_queue_flags: Vec<Vec<bool>> = fn_
+        .blocks
+        .iter()
+        .map(|b| vec![false; b.insts.len()])
+        .collect();
+    let mut removed_flags: Vec<Vec<bool>> = fn_
+        .blocks
+        .iter()
+        .map(|b| vec![false; b.insts.len()])
+        .collect();
+    let mut changed_blocks: Vec<bool> = vec![false; fn_.blocks.len()];
     for (bi, blk) in fn_.blocks.iter().enumerate() {
         for (ii, inst) in blk.insts.iter().enumerate() {
             if inst.is_alias || inst.opcode.is_empty() || inst.results.is_empty() {
@@ -7895,73 +10562,77 @@ fn pass_dead_instruction_prune(fn_: &mut ClifFunction) -> Vec<RewriteAction> {
             if !is_pure_instance(inst) {
                 continue;
             }
-            if results_all_zero(inst, &use_count) && in_queue.insert((bi, ii)) {
+            if results_all_zero(inst, &use_count) {
+                in_queue_flags[bi][ii] = true;
                 queue.push_back((bi, ii));
             }
         }
     }
+    let mut removed_count: u64 = 0;
     while let Some((bi, ii)) = queue.pop_front() {
-        in_queue.remove(&(bi, ii));
-        if removed.contains(&(bi, ii)) {
+        in_queue_flags[bi][ii] = false;
+        if removed_flags[bi][ii] {
             continue;
         }
-        let inst = fn_.blocks[bi].insts[ii].clone();
-        if inst.is_alias || inst.opcode.is_empty() || inst.results.is_empty() {
-            continue;
-        }
-        if !is_pure_instance(&inst) || !results_all_zero(&inst, &use_count) {
-            continue;
-        }
-        removed.insert((bi, ii));
-        let mut operand_ids: Vec<u32> = Vec::new();
-        for_each_value_token(&inst.operands, |tok| {
-            if let Some(id) = parse_v_id(tok) {
-                operand_ids.push(id);
-            }
-        });
-        for id in operand_ids {
-            let idx = id as usize;
-            let cur = use_count.get(idx).copied().unwrap_or(0);
-            if cur <= 0 {
+        {
+            let inst = &fn_.blocks[bi].insts[ii];
+            if inst.is_alias || inst.opcode.is_empty() || inst.results.is_empty() {
                 continue;
             }
-            let newc = cur - 1;
-            if newc > 0 {
-                use_count[idx] = newc;
+            if !is_pure_instance(inst) || !results_all_zero(inst, &use_count) {
                 continue;
             }
-            use_count[idx] = 0;
-            let Some((pbi, pii)) = producer.get(idx).copied().flatten() else {
-                continue;
-            };
-            if removed.contains(&(pbi, pii)) || in_queue.contains(&(pbi, pii)) {
-                continue;
-            }
-            let pinst = &fn_.blocks[pbi].insts[pii];
-            if pinst.is_alias || pinst.opcode.is_empty() || pinst.results.is_empty() {
-                continue;
-            }
-            if !is_pure_instance(pinst) {
-                continue;
-            }
-            if results_all_zero(pinst, &use_count) && in_queue.insert((pbi, pii)) {
-                queue.push_back((pbi, pii));
-            }
+            removed_flags[bi][ii] = true;
+            changed_blocks[bi] = true;
+            removed_count += 1;
+            for_each_value_token(&inst.operands, |tok| {
+                let Some(id) = parse_v_id(tok) else {
+                    return;
+                };
+                let idx = id as usize;
+                let cur = use_count.get(idx).copied().unwrap_or(0);
+                if cur <= 0 {
+                    return;
+                }
+                let newc = cur - 1;
+                if newc > 0 {
+                    use_count[idx] = newc;
+                    return;
+                }
+                use_count[idx] = 0;
+                let Some((pbi, pii)) = producer.get(idx).copied().flatten() else {
+                    return;
+                };
+                if removed_flags[pbi][pii] || in_queue_flags[pbi][pii] {
+                    return;
+                }
+                let pinst = &fn_.blocks[pbi].insts[pii];
+                if pinst.is_alias || pinst.opcode.is_empty() || pinst.results.is_empty() {
+                    return;
+                }
+                if !is_pure_instance(pinst) {
+                    return;
+                }
+                if results_all_zero(pinst, &use_count) {
+                    in_queue_flags[pbi][pii] = true;
+                    queue.push_back((pbi, pii));
+                }
+            });
         }
     }
-    if removed.is_empty() {
+    if removed_count == 0 {
         return actions;
     }
-    let removed_count = removed.len() as u64;
     for (bi, blk) in fn_.blocks.iter_mut().enumerate() {
-        if blk.insts.is_empty() {
+        if !changed_blocks[bi] || blk.insts.is_empty() {
             continue;
         }
         let old = std::mem::take(&mut blk.insts);
+        let flags = &removed_flags[bi];
         blk.insts = old
             .into_iter()
             .enumerate()
-            .filter(|(ii, _)| !removed.contains(&(bi, *ii)))
+            .filter(|(ii, _)| !flags[*ii])
             .map(|(_, inst)| inst)
             .collect();
     }
@@ -7988,9 +10659,9 @@ pub fn rewrite_clif_function(clif_ir: &str, config: &ClifOptConfig) -> ClifRewri
             ..Default::default()
         };
     }
-    // Large remote-harvested functions are passed through untouched: this keeps
-    // whole-corpus latency bounded and avoids spending seconds on cold tails.
-    if orig_text.len() > 50_000 {
+    // Generous safety valve only for pathological inputs (> 64 MiB of CLIF text):
+    // all real Milo functions (including multi-MB hot loops) are fully rewritten.
+    if orig_text.len() > 64 * 1024 * 1024 {
         return ClifRewriteOutcome {
             clif_ir: orig_text,
             ..Default::default()
@@ -8007,12 +10678,13 @@ pub fn rewrite_clif_function(clif_ir: &str, config: &ClifOptConfig) -> ClifRewri
     let max_passes = config.max_passes;
     let mut facts_cache: Option<ValueFacts> = None;
     let mut cfg_cache: Option<Cfg> = None;
-    // Compute-budget gates for huge CLIF functions: keep the O(N) structural
-    // passes everywhere, but reserve heavier dataflow/range analyses for
-    // functions below a size budget so whole-corpus latency stays bounded.
-    let code_bytes = orig_text.len();
-    let full_dataflow_budget = code_bytes <= 12_000;
-    let structural_budget = code_bytes <= 50_000;
+    let mut checks_cache: Option<Vec<CheckInfo>> = None;
+    let mut alias_cache: Option<AliasResolver> = None;
+    // Full v5 parity on ALL functions: every pass is O(N)/O(N log N) and runs
+    // on every function (including multi-MB hot loops).
+    let full_dataflow_budget = true;
+    let structural_budget = true;
+
     if config.dead_prune && max_passes > 0 {
         let acts = pass_prune_unreachable_blocks(&mut fn_);
         if !acts.is_empty() {
@@ -8036,7 +10708,10 @@ pub fn rewrite_clif_function(clif_ir: &str, config: &ClifOptConfig) -> ClifRewri
         if cfg_cache.is_none() {
             cfg_cache = Some(Cfg::build(&fn_));
         }
-        let checks = extract_checks(&fn_, facts_cache.as_ref().unwrap());
+        if checks_cache.is_none() {
+            checks_cache = Some(extract_checks(&fn_, facts_cache.as_ref().unwrap()));
+        }
+        let checks = checks_cache.as_ref().unwrap();
         let mut tag_changed = false;
         if checks.len() >= 2 {
             let facts = facts_cache.as_ref().unwrap();
@@ -8063,7 +10738,6 @@ pub fn rewrite_clif_function(clif_ir: &str, config: &ClifOptConfig) -> ClifRewri
             }
             if tag_changed {
                 cfg_cache = None;
-                // Further fixed-point waves are rare (only when global folds occurred).
                 for _ in 1..max_passes {
                     if cfg_cache.is_none() {
                         cfg_cache = Some(Cfg::build(&fn_));
@@ -8085,13 +10759,72 @@ pub fn rewrite_clif_function(clif_ir: &str, config: &ClifOptConfig) -> ClifRewri
         } else if tag_changed {
             cfg_cache = None;
         }
+        if tag_changed {
+            checks_cache = None;
+        }
     }
-    // loop_hoist: conservative no-op fallback in the native driver.
-    if config.load_cse && max_passes > 0 && structural_budget {
-        let acts = pass_load_cse(&mut fn_, &mut witnesses);
-        if !acts.is_empty() {
+    // Loop-header invariant tag-check hoisting + multi-param loop-tag versioning.
+    if config.loop_hoist && max_passes > 0 {
+        let loop_iters = std::cmp::max(8, max_passes * 4);
+        for _ in 0..loop_iters {
+            if facts_cache.is_none() {
+                facts_cache = Some(ValueFacts::build(&fn_));
+            }
+            if checks_cache.is_none() {
+                checks_cache = Some({
+                    let facts = facts_cache.as_ref().unwrap();
+                    extract_checks(&fn_, facts)
+                });
+            }
+            let checks_empty = checks_cache.as_ref().unwrap().is_empty();
+            if checks_empty {
+                break;
+            }
+            if cfg_cache.is_none() {
+                cfg_cache = Some(Cfg::build(&fn_));
+            }
+            let mut did = false;
+            let hoist_acts = {
+                let facts = facts_cache.as_ref().unwrap();
+                let cfg = cfg_cache.as_ref().unwrap();
+                let checks = checks_cache.as_ref().unwrap();
+                pass_loop_tag_hoist(&mut fn_, facts, cfg, checks)
+            };
+            if !hoist_acts.is_empty() {
+                actions.extend(hoist_acts);
+                did = true;
+            } else {
+                let mut ver_acts: Vec<RewriteAction> = Vec::new();
+                let changed = {
+                    let facts = facts_cache.as_ref().unwrap();
+                    let cfg = cfg_cache.as_ref().unwrap();
+                    let checks = checks_cache.as_ref().unwrap();
+                    pass_loop_tag_versioning(&mut fn_, facts, cfg, checks, &mut ver_acts)
+                };
+                if changed {
+                    actions.extend(ver_acts);
+                    did = true;
+                }
+            }
+            if !did {
+                break;
+            }
             facts_cache = None;
             cfg_cache = None;
+            checks_cache = None;
+        }
+    }
+    if config.load_cse && max_passes > 0 && structural_budget {
+        let (acts, cfg_changed, aliases) =
+            pass_load_cse(&mut fn_, &mut witnesses, None, None);
+        if aliases.is_some() {
+            alias_cache = aliases;
+        }
+        if !acts.is_empty() {
+            facts_cache = None;
+            if cfg_changed {
+                cfg_cache = None;
+            }
             actions.extend(acts);
         }
     }
@@ -8107,8 +10840,11 @@ pub fn rewrite_clif_function(clif_ir: &str, config: &ClifOptConfig) -> ClifRewri
         let cfg = cfg_cache.as_ref().unwrap();
         let acts = pass_tnum(&mut fn_, facts, cfg, &mut witnesses);
         if !acts.is_empty() {
-            facts_cache = None;
+            let mask_elim = acts.iter().any(|a| a.tnum_mask_elim > 0);
             cfg_cache = None;
+            if mask_elim {
+                facts_cache = None;
+            }
             actions.extend(acts);
         }
     }
@@ -8132,21 +10868,23 @@ pub fn rewrite_clif_function(clif_ir: &str, config: &ClifOptConfig) -> ClifRewri
         };
         if !acts.is_empty() {
             facts_cache = None;
-            cfg_cache = None;
             actions.extend(acts);
         }
     }
-    if config.peephole && max_passes > 0 && structural_budget {
+    if config.signed_pow2 && max_passes > 0 && full_dataflow_budget && has_divrem(&fn_) {
         if facts_cache.is_none() {
             facts_cache = Some(ValueFacts::build(&fn_));
         }
+        if cfg_cache.is_none() {
+            cfg_cache = Some(Cfg::build(&fn_));
+        }
         let acts = {
             let facts = facts_cache.as_ref().unwrap();
-            pass_peepholes(&mut fn_, facts, &mut witnesses)
+            let cfg = cfg_cache.as_ref().unwrap();
+            pass_signed_pow2(&mut fn_, facts, cfg, config.tnum, &mut witnesses)
         };
         if !acts.is_empty() {
             facts_cache = None;
-            cfg_cache = None;
             actions.extend(acts);
         }
     }
@@ -8168,42 +10906,60 @@ pub fn rewrite_clif_function(clif_ir: &str, config: &ClifOptConfig) -> ClifRewri
                 pass_overflow_elim(&mut fn_, facts, cfg, config.tnum, &mut witnesses)
             };
             if !acts.is_empty() {
+                let branch_folded = acts
+                    .iter()
+                    .any(|a| a.kind == "overflow_branch_fold");
                 facts_cache = None;
-                cfg_cache = None;
+                if branch_folded {
+                    cfg_cache = None;
+                }
                 actions.extend(acts);
             }
         }
     }
-    if config.signed_pow2 && max_passes > 0 && full_dataflow_budget && has_divrem(&fn_) {
-        if facts_cache.is_none() {
-            facts_cache = Some(ValueFacts::build(&fn_));
-        }
-        if cfg_cache.is_none() {
-            cfg_cache = Some(Cfg::build(&fn_));
-        }
-        let acts = {
-            let facts = facts_cache.as_ref().unwrap();
-            let cfg = cfg_cache.as_ref().unwrap();
-            pass_signed_pow2(&mut fn_, facts, cfg, config.tnum, &mut witnesses)
-        };
-        if !acts.is_empty() {
+    if config.sbbv && max_passes > 0 {
+        let mut sb_acts: Vec<RewriteAction> = Vec::new();
+        let cached_f = facts_cache.as_ref();
+        let cached_c = cfg_cache.as_ref();
+        if pass_sbbv(&mut fn_, &mut sb_acts, cached_f, cached_c) {
+            actions.extend(sb_acts);
             facts_cache = None;
             cfg_cache = None;
-            actions.extend(acts);
         }
     }
     if config.superblock && max_passes > 0 && structural_budget {
-        let sb_actions = pass_superblock_merge(&mut fn_);
+        let (sb_actions, merged_blocks) = pass_superblock_merge(&mut fn_);
         if !sb_actions.is_empty() {
             facts_cache = None;
             cfg_cache = None;
             actions.extend(sb_actions);
-            if config.load_cse {
-                let merge_load_acts = pass_load_cse(&mut fn_, &mut witnesses);
+            if config.load_cse && !merged_blocks.is_empty() {
+                if let Some(am) = alias_cache.as_mut() {
+                    am.add_pairs_from_blocks(&fn_, &merged_blocks);
+                }
+                let (merge_load_acts, _, _) = pass_load_cse(
+                    &mut fn_,
+                    &mut witnesses,
+                    Some(&merged_blocks),
+                    alias_cache.as_ref(),
+                );
                 if !merge_load_acts.is_empty() {
                     actions.extend(merge_load_acts);
                 }
             }
+        }
+    }
+    if config.peephole && max_passes > 0 && structural_budget {
+        if facts_cache.is_none() {
+            facts_cache = Some(ValueFacts::build(&fn_));
+        }
+        let acts = {
+            let facts = facts_cache.as_ref().unwrap();
+            pass_peepholes(&mut fn_, facts, &mut witnesses)
+        };
+        if !acts.is_empty() {
+            facts_cache = None;
+            actions.extend(acts);
         }
     }
     if config.dead_prune && max_passes > 0 {
@@ -8384,7 +11140,12 @@ fn process_jsonl_all(
     config: &ClifOptConfig,
     registry: Option<&crate::clif_certs::CertificateRegistry>,
 ) -> Result<(ClifRewriteStats, u64), String> {
-    let order: Vec<usize> = (0..line_slices.len()).collect();
+    // Process largest records first (longest-processing-time-first scheduling):
+    // the multi-MB hot functions start immediately and overlap with the small
+    // tail instead of extending wall-clock at the end, while output order stays
+    // identical to input order.
+    let mut order: Vec<usize> = (0..line_slices.len()).collect();
+    order.sort_unstable_by(|&a, &b| line_slices[b].len().cmp(&line_slices[a].len()));
     let mut items: Vec<(usize, Result<(String, ClifRewriteStats), String>)> = order
         .par_iter()
         .map(|&i| (i, process_record_line(line_slices[i], config, registry)))
@@ -8392,24 +11153,16 @@ fn process_jsonl_all(
     items.sort_unstable_by_key(|(i, _)| *i);
     let mut stats = ClifRewriteStats::default();
     let mut output_bytes: u64 = 0;
-    let mut batch = Vec::with_capacity(1 << 20);
     for (_, res) in items {
         let (serialized, frag) = res?;
-        batch.extend_from_slice(serialized.as_bytes());
-        batch.push(b'\n');
-        if batch.len() >= (1 << 20) {
-            writer
-                .write_all(&batch)
-                .map_err(|e| format!("write error: {e}"))?;
-            batch.clear();
-        }
+        writer
+            .write_all(serialized.as_bytes())
+            .map_err(|e| format!("write error: {e}"))?;
+        writer
+            .write_all(b"\n")
+            .map_err(|e| format!("write error: {e}"))?;
         output_bytes += serialized.len() as u64 + 1;
         merge_stats(&mut stats, frag);
-    }
-    if !batch.is_empty() {
-        writer
-            .write_all(&batch)
-            .map_err(|e| format!("write error: {e}"))?;
     }
     Ok((stats, output_bytes))
 }

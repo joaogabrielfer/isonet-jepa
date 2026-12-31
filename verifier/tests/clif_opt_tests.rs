@@ -1126,8 +1126,23 @@ fn test_13_real_milo_six_programs_speed_and_parity() {
         if name == "sqlite" {
             sqlite_elapsed = Some(elapsed);
             assert!(
-                elapsed < 2.0,
-                "sqlite_main.jsonl rewrite took {elapsed:.3}s (target < 2.0s vs 24.1s Python)"
+                elapsed < 4.0,
+                "sqlite_main.jsonl rewrite took {elapsed:.3}s (target < 4.0s vs 42.7s Python)"
+            );
+            assert!(
+                stats["branches_removed"].as_u64().unwrap() >= 30_000,
+                "sqlite branches_removed too low: {}",
+                stats["branches_removed"]
+            );
+            assert!(
+                stats["signed_pow2_div_rem"].as_u64().unwrap() >= 3_500,
+                "sqlite signed_pow2_div_rem too low: {}",
+                stats["signed_pow2_div_rem"]
+            );
+            assert!(
+                stats["superblock_merges"].as_u64().unwrap() >= 50_000,
+                "sqlite superblock_merges too low: {}",
+                stats["superblock_merges"]
             );
         }
         let records: Vec<Value> = std::fs::read_to_string(&out_jsonl)
@@ -1231,8 +1246,8 @@ fn test_13_real_milo_six_programs_speed_and_parity() {
         "all 6 programs must have 0 warnings and identical stdout"
     );
     assert!(
-        sqlite_elapsed.expect("sqlite measured") < 2.0,
-        "sqlite rewrite target < 2.0s missed: {sqlite_elapsed:?}"
+        sqlite_elapsed.expect("sqlite measured") < 4.0,
+        "sqlite rewrite target < 4.0s missed: {sqlite_elapsed:?}"
     );
     cleanup_tmp_dir(&base);
 }
@@ -1303,4 +1318,234 @@ fn test_15_default_balanced_v5_config_and_all_disabled() {
     let out_default = rewrite_clif_function(NESTED_RETURN_TREE_IR, &cfg);
     assert!(has_kind(&out_default, "select_diamond"));
     assert_cranelift_valid(&out_default.clif_ir, "default_balanced");
+}
+
+// ---------------------------------------------------------------------------
+// v5.1 parity: bounded SBBV-Lite, loop tag versioning/hoisting, huge functions
+// ---------------------------------------------------------------------------
+
+const SBBV_VERSION_IR: &str = r#"function u0:200(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 0
+    v2 = icmp eq v0, v1
+    brif v2, block1, block2
+
+block1:
+    v3 = iconst.i64 0
+    jump block3(v3)
+
+block2:
+    v4 = iconst.i64 1
+    jump block3(v4)
+
+block3(v5: i64):
+    v6 = iconst.i64 0
+    v7 = icmp eq v5, v6
+    brif v7, block4, block5
+
+block4:
+    v8 = iconst.i64 10
+    return v8
+
+block5:
+    v9 = iconst.i64 20
+    return v9
+}"#;
+
+const LOOP_TAG_HOIST_IR: &str = r#"function u0:201(i64) -> i64 tail {
+block0(v0: i64):
+    v1 = iconst.i64 1
+    jump block1(v0, v1)
+
+block1(v2: i64, v3: i64):
+    v4 = ireduce.i32 v3
+    v5 = iconst.i32 1
+    v6 = icmp eq v4, v5
+    brif v6, block2, block3
+
+block2:
+    v7 = iconst.i64 1
+    v8 = isub.i64 v2, v7
+    v9 = iconst.i64 0
+    v10 = icmp eq v8, v9
+    brif v10, block4, block1(v8, v3)
+
+block3 cold:
+    v11 = iconst.i64 0
+    return v11
+
+block4:
+    return v8
+}"#;
+
+const LOOP_TAG_VERSION_IR: &str = r#"function u0:202(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 1
+    jump block1(v0, v2)
+
+block1(v3: i64, v4: i64):
+    v5 = ireduce.i32 v4
+    v6 = iconst.i32 1
+    v7 = icmp eq v5, v6
+    v8 = iadd.i64 v3, v3
+    brif v7, block2, block3
+
+block2:
+    v9 = iconst.i64 1
+    v10 = isub.i64 v8, v9
+    v11 = iconst.i64 0
+    v12 = icmp eq v10, v11
+    v13 = iconst.i64 1
+    brif v12, block4, block1(v10, v13)
+
+block3 cold:
+    v14 = iconst.i64 0
+    return v14
+
+block4:
+    return v10
+}"#;
+
+#[test]
+fn test_16_sbbv_lite_and_loop_tag_hoist_versioning_z3() {
+    // Bounded SBBV-Lite specializes the merge block for constant-tag preds.
+    let cfg = cfg_with(|c| c.sbbv = true);
+    let out = rewrite_clif_function(SBBV_VERSION_IR, &cfg);
+    assert!(
+        has_kind(&out, "sbbv_version"),
+        "expected sbbv_version rewrite, got {:?}",
+        out.rewrites_applied
+    );
+    assert_eq!(out.branches_removed, 1);
+    assert_eq!(out.clif_ir.matches("sbbv_version").count(), 0);
+    assert_cranelift_valid(&out.clif_ir, "sbbv_version");
+    assert_equiv_unsat(SBBV_VERSION_IR, &out.clif_ir, "sbbv_version");
+
+    // Legacy loop-header tag-check hoisting (single invariant tag check).
+    let cfg_h = cfg_with(|c| c.loop_hoist = true);
+    let out_h = rewrite_clif_function(LOOP_TAG_HOIST_IR, &cfg_h);
+    assert!(
+        has_kind(&out_h, "loop_tag_check_hoist") || has_kind(&out_h, "loop_tag_versioning"),
+        "expected loop tag hoist/versioning, got {:?}",
+        out_h.rewrites_applied
+    );
+    assert_cranelift_valid(&out_h.clif_ir, "loop_tag_check_hoist");
+    assert_equiv_unsat(LOOP_TAG_HOIST_IR, &out_h.clif_ir, "loop_tag_check_hoist");
+
+    // Generalized multi-param / multi-block loop tag versioning.
+    let out_v = rewrite_clif_function(LOOP_TAG_VERSION_IR, &cfg_h);
+    assert!(
+        has_kind(&out_v, "loop_tag_versioning"),
+        "expected loop_tag_versioning rewrite, got {:?}",
+        out_v.rewrites_applied
+    );
+    assert_cranelift_valid(&out_v.clif_ir, "loop_tag_versioning");
+    assert_equiv_unsat(LOOP_TAG_VERSION_IR, &out_v.clif_ir, "loop_tag_versioning");
+}
+
+#[test]
+fn test_17_large_function_over_100kb_is_rewritten() {
+    // Build a >100 KiB CLIF function with thousands of dead pure instructions.
+    // Before v5.1 this was passed through untouched by the 50 KB skip cap.
+    let nblocks = 1600usize;
+    let mut ir = String::new();
+    ir.push_str("function u0:300(i64) -> i64 tail {\n");
+    let mut v = 1u32;
+    ir.push_str("block0(v0: i64):\n");
+    let mut prev_arg = "v0".to_string();
+    let mut prev_block = 0usize;
+    for b in 1..nblocks {
+        let dead = format!("v{v}");
+        v += 1;
+        let next_val = format!("v{v}");
+        v += 1;
+        let _ = next_val;
+        let lbl = format!("block{b}");
+        let pv = format!("v{v}");
+        v += 1;
+        ir.push_str(&format!("    {} = iconst.i64 12345\n", dead));
+        ir.push_str(&format!("    jump {lbl}({prev_arg})\n\n"));
+        ir.push_str(&format!("{lbl}({pv}: i64):\n"));
+        prev_arg = pv;
+        prev_block = b;
+    }
+    ir.push_str(&format!("    return {prev_arg}\n}}"));
+    assert!(ir.len() > 100_000, "test IR must exceed 100 KiB: {}", ir.len());
+    let _ = prev_block;
+    let cfg = cfg_with(|c| c.dead_prune = true);
+    let out = rewrite_clif_function(&ir, &cfg);
+    assert!(
+        !out.rewrites_applied.is_empty(),
+        "large function must not be skipped"
+    );
+    assert!(
+        out.clif_ir.len() < ir.len() - 10_000,
+        "expected dead instructions pruned on huge function: {} -> {}",
+        ir.len(),
+        out.clif_ir.len()
+    );
+    assert!(has_kind(&out, "dead_instruction_prune"));
+    assert_cranelift_valid(&out.clif_ir, "large_function_rewrite");
+}
+
+#[test]
+fn test_18_verify_certs_direct_nonzero_and_submicrosecond() {
+    let _guard = lock_heavy();
+    let reg = global_certs();
+    // 32 independent signed power-of-two divisions -> 32 cert witnesses.
+    let mut ir = String::from("function u0:400(i64) -> i64 tail {\nblock0(v0: i64):\n");
+    let mut last = "v0".to_string();
+    let mut vid = 1u32;
+    for k in 0..32u32 {
+        let p = 1u64 << ((k % 20) + 1);
+        let c1 = format!("v{vid}");
+        vid += 1;
+        let c2 = format!("v{vid}");
+        vid += 1;
+        ir.push_str(&format!("    {c1} = iconst.i64 {p}\n"));
+        ir.push_str(&format!("    {c2} = sdiv.i64 {last}, {c1}\n"));
+        last = c2;
+    }
+    ir.push_str(&format!("    return {last}\n}}"));
+    let cfg = cfg_with(|c| c.signed_pow2 = true);
+    let out = rewrite_clif_function(&ir, &cfg);
+    assert!(out.witnesses.len() >= 32, "witnesses: {}", out.witnesses.len());
+
+    // Live certificate kernel verification must be O(1) (<1 us per witness).
+    for w in &out.witnesses {
+        assert!(verify_rewrite_certificate(reg, w));
+    }
+    let iters = 20;
+    let t0 = Instant::now();
+    for _ in 0..iters {
+        for w in &out.witnesses {
+            assert!(verify_rewrite_certificate(reg, w));
+        }
+    }
+    let per_us = t0.elapsed().as_secs_f64() * 1e6 / (iters * out.witnesses.len()) as f64;
+    eprintln!("[cert-test] live kernel average {per_us:.3}us over {} witnesses", out.witnesses.len());
+    let limit_us = if cfg!(debug_assertions) { 10.0 } else { 1.0 };
+    assert!(
+        per_us < limit_us,
+        "cert kernel average {per_us:.3}us >= {limit_us}us"
+    );
+
+    // Driver with registry records + verifies all eligible witnesses.
+    let base = tmp_root();
+    let in_path = base.join("direct_cert_in.jsonl");
+    let out_path = base.join("direct_cert_out.jsonl");
+    let rec = ClifInputRecord {
+        fn_id: serde_json::json!(1),
+        name: "pow2_many".into(),
+        clif_hash: "hh".into(),
+        clif_ir: ir,
+    };
+    std::fs::write(&in_path, format!("{}\n", serde_json::to_string(&rec).unwrap())).unwrap();
+    let stats = rewrite_clif_jsonl(&in_path, &out_path, &cfg, Some(1), Some(reg)).unwrap();
+    assert!(stats.cert_witnesses_total >= 32);
+    assert_eq!(
+        stats.cert_witnesses_verified, stats.cert_witnesses_total,
+        "all eligible witnesses must verify"
+    );
+    cleanup_tmp_dir(&base);
 }

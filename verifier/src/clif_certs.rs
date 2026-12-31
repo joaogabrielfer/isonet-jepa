@@ -101,6 +101,37 @@ pub struct RuleCertificate {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CertificateRegistry {
     pub entries: HashMap<RuleTemplateId, RuleCertificate>,
+    #[serde(skip)]
+    pub fast_entries: Vec<Option<RuleCertificate>>,
+}
+
+#[inline(always)]
+fn template_index(t: RuleTemplateId) -> Option<usize> {
+    let (idx, ok) = match t {
+        RuleTemplateId::SignedPow2Sdiv(k) => ((k as usize).checked_sub(1)? * 4, (1..=62).contains(&k)),
+        RuleTemplateId::SignedPow2Srem(k) => (
+            (k as usize).checked_sub(1)? * 4 + 1,
+            (1..=62).contains(&k),
+        ),
+        RuleTemplateId::NonNegPow2Sdiv(k) => (
+            (k as usize).checked_sub(1)? * 4 + 2,
+            (1..=62).contains(&k),
+        ),
+        RuleTemplateId::NonNegPow2Srem(k) => (
+            (k as usize).checked_sub(1)? * 4 + 3,
+            (1..=62).contains(&k),
+        ),
+        RuleTemplateId::OvfElimSadd => (248, true),
+        RuleTemplateId::OvfElimSsub => (249, true),
+        RuleTemplateId::OvfElimSmul => (250, true),
+        RuleTemplateId::TnumRedundantBand => (251, true),
+        RuleTemplateId::TnumDecidedIcmp => (252, true),
+        RuleTemplateId::PeepholeAddZero => (253, true),
+        RuleTemplateId::PeepholeMulPow2 => (254, true),
+        RuleTemplateId::PeepholeSameArmSelect => (255, true),
+        RuleTemplateId::IntraBlockNotrapLoadCse => (256, true),
+    };
+    if ok { Some(idx) } else { None }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -551,7 +582,20 @@ impl CertificateRegistry {
             let cert = res?;
             entries.insert(cert.template, cert);
         }
-        Ok(Self { entries })
+        let mut reg = Self {
+            entries,
+            fast_entries: Vec::new(),
+        };
+        reg.rebuild_fast();
+        Ok(reg)
+    }
+
+    pub fn rebuild_fast(&mut self) {
+        let templates = RuleTemplateId::all_templates();
+        self.fast_entries = templates
+            .iter()
+            .map(|t| self.entries.get(t).cloned())
+            .collect();
     }
 
     /// Build all certificates once, or load a cache only if *every* entry's
@@ -580,7 +624,12 @@ impl CertificateRegistry {
                         }
                     }
                     if all_ok && entries.len() == RuleTemplateId::all_templates().len() {
-                        return Ok(Self { entries });
+                        let mut reg = Self {
+                            entries,
+                            fast_entries: Vec::new(),
+                        };
+                        reg.rebuild_fast();
+                        return Ok(reg);
                     }
                 }
             }
@@ -673,10 +722,12 @@ impl RewriteWitness {
     }
 }
 
+#[inline(always)]
 fn op_base(op: &str) -> &str {
     op.split('.').next().unwrap_or(op)
 }
 
+#[inline(always)]
 fn is_64bit_op(op: &str) -> bool {
     match op.rsplit_once('.') {
         Some((_, suf)) => suf == "i64",
@@ -684,21 +735,27 @@ fn is_64bit_op(op: &str) -> bool {
     }
 }
 
-fn expected_signed_div_ops(k: u8) -> Vec<&'static str> {
+#[inline(always)]
+fn expected_signed_div_ops(k: u8) -> &'static [&'static str] {
     if k == 1 {
-        vec!["iconst", "iconst", "ushr", "iadd", "sshr"]
+        &["iconst", "iconst", "ushr", "iadd", "sshr"]
     } else {
-        vec!["iconst", "sshr", "iconst", "ushr", "iconst", "iadd", "sshr"]
+        &["iconst", "sshr", "iconst", "ushr", "iconst", "iadd", "sshr"]
     }
 }
 
-fn expected_signed_rem_ops(k: u8) -> Vec<&'static str> {
-    let mut v = expected_signed_div_ops(k);
-    v.push("ishl");
-    v.push("isub");
-    v
+#[inline(always)]
+fn expected_signed_rem_ops(k: u8) -> &'static [&'static str] {
+    if k == 1 {
+        &["iconst", "iconst", "ushr", "iadd", "sshr", "ishl", "isub"]
+    } else {
+        &[
+            "iconst", "sshr", "iconst", "ushr", "iconst", "iadd", "sshr", "ishl", "isub",
+        ]
+    }
 }
 
+#[inline(always)]
 fn ops_eq(w: &RewriteWitness, expected: &[&str]) -> bool {
     w.replacement_ops.len() == expected.len()
         && w.replacement_ops
@@ -707,6 +764,7 @@ fn ops_eq(w: &RewriteWitness, expected: &[&str]) -> bool {
             .all(|(a, b)| a.as_str() == *b)
 }
 
+#[inline(always)]
 fn valid_domain(d: &DomainWitness) -> bool {
     (d.bits == 32 || d.bits == 64)
         && (d.value & d.mask) == 0
@@ -925,9 +983,19 @@ fn kernel_prove_cmp(da: &DomainWitness, db: &DomainWitness, cc: &str) -> Option<
 }
 
 /// Deterministic `<100 us` certificate kernel: no Z3, no hashing, O(1).
+#[inline(always)]
 pub fn verify_rewrite_certificate(registry: &CertificateRegistry, witness: &RewriteWitness) -> bool {
-    let Some(cert) = registry.entries.get(&witness.template) else {
-        return false;
+    let fast_lookup = match template_index(witness.template) {
+        Some(idx) => registry.fast_entries.get(idx),
+        None => return false,
+    };
+    let cert = match fast_lookup {
+        Some(Some(c)) => c,
+        Some(None) => return false,
+        None => match registry.entries.get(&witness.template) {
+            Some(c) => c,
+            None => return false,
+        },
     };
     if cert.status != CertificateStatus::ProvenUnsat
         || cert.template != witness.template
@@ -946,7 +1014,7 @@ pub fn verify_rewrite_certificate(registry: &CertificateRegistry, witness: &Rewr
                 && witness.divisor == Some(1u64 << k)
                 && witness.shift == Some(k)
                 && witness.range_a.is_none()
-                && ops_eq(witness, &expected_signed_div_ops(k))
+                && ops_eq(witness, expected_signed_div_ops(k))
                 && witness.operands.len() == 1
                 && !witness.operands[0].is_empty()
         }
@@ -958,7 +1026,7 @@ pub fn verify_rewrite_certificate(registry: &CertificateRegistry, witness: &Rewr
                 && witness.divisor == Some(1u64 << k)
                 && witness.shift == Some(k)
                 && witness.range_a.is_none()
-                && ops_eq(witness, &expected_signed_rem_ops(k))
+                && ops_eq(witness, expected_signed_rem_ops(k))
                 && witness.operands.len() == 1
                 && !witness.operands[0].is_empty()
         }
@@ -1196,8 +1264,8 @@ pub fn sample_witness(template: RuleTemplateId) -> RewriteWitness {
             w.divisor = Some(1u64 << k);
             w.shift = Some(k);
             w.replacement_ops = expected_signed_div_ops(k)
-                .into_iter()
-                .map(String::from)
+                .iter()
+                .map(|s| s.to_string())
                 .collect();
         }
         RuleTemplateId::SignedPow2Srem(k) => {
@@ -1206,8 +1274,8 @@ pub fn sample_witness(template: RuleTemplateId) -> RewriteWitness {
             w.divisor = Some(1u64 << k);
             w.shift = Some(k);
             w.replacement_ops = expected_signed_rem_ops(k)
-                .into_iter()
-                .map(String::from)
+                .iter()
+                .map(|s| s.to_string())
                 .collect();
         }
         RuleTemplateId::NonNegPow2Sdiv(k) => {
