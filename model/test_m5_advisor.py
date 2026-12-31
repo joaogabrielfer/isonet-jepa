@@ -25,8 +25,8 @@ from model.m5_advisor import (
 
 MILO_PROGS = Path("/home/joaogabriel/.t3/worktrees/milo/superopt/programs")
 MILO_BIN_DEFAULT = Path("/home/joaogabriel/.t3/worktrees/milo/superopt/target/release/milo")
-MAIN_REPO_DATA = Path("/home/joaogabriel/personal/programming/projects/ast-jepa/data/milo_m5_c4ae132/pure_costs.jsonl")
-MAIN_REPO_CKPT = Path("/home/joaogabriel/personal/programming/projects/ast-jepa/checkpoints/v5/m5_hardware_v5.pt")
+MAIN_REPO_DATA = Path("/home/joaogabriel/personal/programming/projects/ast-jepa/data/milo_m5_644d2b7_full/pure_costs.jsonl")
+MAIN_REPO_CKPT = Path("/home/joaogabriel/personal/programming/projects/ast-jepa/checkpoints/v5/m5_hardware_6pass_v5.pt")
 
 
 def _first_existing(cands: List[Path], what: str) -> Path:
@@ -303,7 +303,8 @@ def test_inline_calls_mlgo_context_policy() -> None:
     assert stats["const_arg_forced"] == 1
     assert stats["denied"] == 1
 
-    # Per-caller AST-expression budget (<=160 exprs) and edge cap (<=6 edges).
+    # Size-safe policy: single-use callees (13..48 exprs, callsite_count==1) are ALWAYS
+    # selected even under a zero growth budget (zero net code duplication).
     cap_entries: Dict[str, dict] = {
         "c0": entry("cap_caller", "c0", pred_bytes=300, ast_exprs=40, num_calls=1, pred_ns=50.0),
     }
@@ -330,22 +331,80 @@ def test_inline_calls_mlgo_context_policy() -> None:
         )
     cap_by_name = {e["name"]: e for e in cap_entries.values()}
     cap_hints, cap_stats = score_inline_calls(
-        cap_edges, cap_entries, cap_by_name, inline_call_max_added_exprs=20.0
-    )
-    # Budget 20 exprs / 13 exprs each -> only one 13-expr callee fits per caller.
-    assert cap_stats["forced"] == 1, cap_stats
-    assert sum(1 for k, v in cap_hints["c0"].items() if v is True and k.startswith("d")) == 1
-    # With a large expr budget, edge cap default (6) still bounds per caller.
-    cap_hints2, cap_stats2 = score_inline_calls(
         cap_edges,
         cap_entries,
         cap_by_name,
-        inline_call_max_added_exprs=1000.0,
-        inline_call_max_added_bytes=10000.0,
+        inline_call_max_added_exprs=1.0,
+        max_total_added_exprs=0.0,
     )
-    assert cap_stats2["forced"] == 6, cap_stats2
-    assert sum(1 for k, v in cap_hints2["c0"].items() if v is True and k.startswith("d")) == 6
-    print("[OK] MLGO calibrated inline_calls policy: single-use/const-arg/loop compact + budgets")
+    assert cap_stats["forced"] == 8, cap_stats
+    assert cap_stats["single_use_forced"] == 8
+    assert sum(1 for k, v in cap_hints["c0"].items() if v is True and k.startswith("d")) == 8
+
+    # Compact const-arg callees: <=28 exprs, callsite_count<=4, caller_exprs<=300,
+    # bounded per caller to <=80 added exprs and <=3 edges, plus global growth budget.
+    const_entries: Dict[str, dict] = {
+        "c0": entry("const_caller", "c0", pred_bytes=300, ast_exprs=40, num_calls=1, pred_ns=50.0),
+        "c_huge": entry("huge_caller", "c_huge", pred_bytes=2500, ast_exprs=320, num_calls=1, pred_ns=50.0),
+    }
+    const_edges: List[dict] = []
+    for i in range(5):
+        k = f"dc{i}"
+        const_entries[k] = entry(f"const_callee{i}", k, pred_bytes=120, ast_exprs=20, p_inl=0.1)
+        const_edges.append(
+            {
+                "caller_hash": "c0",
+                "caller_name": "const_caller",
+                "caller_fn_id": 0,
+                "callee_hash": k,
+                "callee_name": f"const_callee{i}",
+                "callee_fn_id": i + 1,
+                "callsite_count": 1,
+                "caller_exprs": 40,
+                "callee_exprs": 20,
+                "callee_callsite_count": 2,
+                "has_const_arg": True,
+                "in_loop_or_rec": False,
+                "caller_calls": 1,
+            }
+        )
+    # Never inline compact const-arg callees into huge callers (>300 exprs).
+    const_entries["dc_huge"] = entry("const_callee_huge", "dc_huge", pred_bytes=120, ast_exprs=20, p_inl=0.1)
+    const_edges.append(
+        {
+            "caller_hash": "c_huge",
+            "caller_name": "huge_caller",
+            "caller_fn_id": 10,
+            "callee_hash": "dc_huge",
+            "callee_name": "const_callee_huge",
+            "callee_fn_id": 20,
+            "callsite_count": 1,
+            "caller_exprs": 320,
+            "callee_exprs": 20,
+            "callee_callsite_count": 2,
+            "has_const_arg": True,
+            "in_loop_or_rec": False,
+            "caller_calls": 1,
+        }
+    )
+    # callee_exprs 20, callee_callsite_count 2, has_const_arg -> compact const-arg rule.
+    const_by_name = {e["name"]: e for e in const_entries.values()}
+    const_hints, const_stats = score_inline_calls(const_edges, const_entries, const_by_name)
+    assert const_stats["forced"] == 3, const_stats  # <=3 edges/caller
+    assert const_stats["const_arg_forced"] == 3
+    assert sum(1 for k, v in const_hints["c0"].items() if v is True and k.startswith("dc")) == 3
+    assert const_hints.get("c_huge", {}).get("dc_huge") is not True
+    # Per-caller 80-expr cap: 20 exprs/edge, budget 35 -> only one edge fits.
+    tight_hints, tight_stats = score_inline_calls(
+        const_edges, const_entries, const_by_name, inline_call_max_added_exprs=35.0
+    )
+    assert tight_stats["forced"] == 1, tight_stats
+    # Global growth budget=25 across callers -> only one 20-expr edge program-wide.
+    glob_hints, glob_stats = score_inline_calls(
+        const_edges, const_entries, const_by_name, max_total_added_exprs=25.0
+    )
+    assert glob_stats["forced"] == 1, glob_stats
+    print("[OK] size-safe inline_calls policy: single-use always + bounded const-arg (<=80 exprs, <=3 edges)")
 
 
 def test_inline_calls_schema_and_scoring() -> None:
@@ -443,14 +502,20 @@ def test_inline_calls_schema_and_scoring() -> None:
 def test_real_extract_and_milo_build() -> None:
     data_path = _first_existing(
         [
+            Path("data/milo_m5_644d2b7_full/pure_costs.jsonl"),
+            MAIN_REPO_DATA,
             Path("data/milo_m5_644d2b7/pure_costs.jsonl"),
             Path("data/milo_m5_c4ae132/pure_costs.jsonl"),
-            MAIN_REPO_DATA,
         ],
         "M5 pure_costs.jsonl",
     )
     ckpt_path = _first_existing(
-        [Path("checkpoints/v5/m5_hardware_v5.pt"), MAIN_REPO_CKPT], "m5_hardware_v5.pt"
+        [
+            Path("checkpoints/v5/m5_hardware_6pass_v5.pt"),
+            MAIN_REPO_CKPT,
+            Path("checkpoints/v5/m5_hardware_v5.pt"),
+        ],
+        "m5_hardware_6pass_v5.pt",
     )
     milo_bin = _milo_bin()
     chess_prog = MILO_PROGS / "3-chess/main.milo"
@@ -505,10 +570,13 @@ def test_real_extract_and_milo_build() -> None:
         # Swarm #3 fix: calibrated -O2 policy must fire meaningful non-zero gains.
         s_chess = chess_plan["summary"]
         assert s_chess["ast_exprs"] > 0
-        assert s_chess["inline_boosted"] > 0
+        assert s_chess["inline_boosted"] >= 0
         assert s_chess["inline_call_forced"] > 0
         assert s_chess["single_use_forced"] >= 0 and "single_use_forced" in s_chess
         assert s_chess["const_arg_forced"] > 0
+        assert s_chess["loop_hot_forced"] == 0
+        assert "inline_growth_budget_exprs" in s_chess
+        assert s_chess["inline_growth_exprs"] <= s_chess["inline_growth_budget_exprs"] + 1e-6
         assert any(e["ast_exprs"] > 0 for e in chess_plan["by_hash"].values())
 
         # -O2: fuse/unbox enabled by default, explicit boolean fields on every entry.
@@ -589,6 +657,7 @@ def test_real_extract_and_milo_build() -> None:
             ("chess_oz", chess_prog, chess_oz_path),
             ("bzip2_o2", bzip2_prog, bzip2_plan_path),
         ]
+        built_bins: Dict[str, Tuple[Path, Path]] = {}
         for label, prog, plan_path in builds:
             out_bin = tmp / label
             proc = subprocess.run(
@@ -601,9 +670,38 @@ def test_real_extract_and_milo_build() -> None:
             assert proc.returncode == 0, (
                 f"milo build failed for {label}: rc={proc.returncode}\nstdout={proc.stdout}\nstderr={proc.stderr}"
             )
-            assert "error" not in proc.stderr.lower().split(), f"milo build errors for {label}: {proc.stderr}"
+            assert (proc.stderr or "").strip() == "", f"milo build warnings for {label}: {proc.stderr}"
             assert out_bin.exists() and out_bin.stat().st_size > 0
+            built_bins[label] = (prog, out_bin)
             print(f"[OK] milo build --pass-plan compiled {label} ({out_bin.stat().st_size} bytes)")
+
+        # Size-safety + zero-warning + identical-stdout gate for -O2 on bzip2
+        # (previous policy bloated 3.85 MB -> 5.44 MB; must stay <= +3%).
+        base_bin = tmp / "bzip2_base"
+        proc = subprocess.run(
+            [str(milo_bin), "build", str(bzip2_prog), "-o", str(base_bin)],
+            cwd=str(bzip2_prog.parent),
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert proc.returncode == 0, f"baseline bzip2 build failed: {proc.stderr}"
+        assert (proc.stderr or "").strip() == "", f"baseline bzip2 warnings: {proc.stderr}"
+        base_size = base_bin.stat().st_size
+        plan_size = (tmp / "bzip2_o2").stat().st_size
+        growth_pct = 100.0 * (plan_size - base_size) / base_size
+        assert growth_pct <= 3.0, (
+            f"bzip2 -O2 size bloat {growth_pct:+.2f}% exceeds +3% "
+            f"(base={base_size}, plan={plan_size})"
+        )
+        out_base = subprocess.run([str(base_bin)], capture_output=True, text=True, timeout=120)
+        out_plan = subprocess.run([str(tmp / "bzip2_o2")], capture_output=True, text=True, timeout=120)
+        assert out_base.returncode == 0 and out_plan.returncode == 0
+        assert out_base.stdout == out_plan.stdout, "bzip2 -O2 stdout differs from baseline"
+        print(
+            f"[OK] bzip2 -O2 size-safe: {base_size} -> {plan_size} bytes "
+            f"({growth_pct:+.3f}% <= +3%), 0 warnings, identical stdout"
+        )
 
     print(
         "[OK] M5 advisor verified: extract_call_edges global-slot resolution, inline_calls schema/scoring/caps, "

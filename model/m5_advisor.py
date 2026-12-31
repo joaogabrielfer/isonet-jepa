@@ -645,31 +645,35 @@ def score_inline_calls(
     inline_call_min_prob: float = 0.45,
     inline_call_hot_calls: int = 8,
     inline_call_min_caller_calls: int = 1,
-    inline_call_max_per_caller: int = 6,
+    inline_call_max_per_caller: int = 3,
     inline_call_max_added_bytes: float = 512.0,
-    inline_call_max_added_exprs: float = 160.0,
+    inline_call_max_added_exprs: float = 80.0,
     bloated_inline_bytes: float = 768.0,
     emit_callsites: bool = True,
-    inline_call_single_use_max_exprs: int = 64,
-    inline_call_const_arg_max_exprs: int = 48,
+    inline_call_single_use_max_exprs: int = 48,
+    inline_call_const_arg_max_exprs: int = 28,
     inline_call_loop_hot_max_exprs: int = 36,
     inline_call_large_caller_bytes: float = 512.0,
     inline_call_bloated_bytes: float = 480.0,
     inline_call_bloated_exprs: int = 12,
+    inline_call_const_arg_max_callsites: int = 4,
+    inline_call_const_arg_max_caller_exprs: int = 300,
+    max_total_added_exprs: Optional[float] = None,
 ) -> Tuple[Dict[str, Dict[str, bool]], Dict[str, int]]:
-    """Score caller->callee edges into Milo `inline_calls` hints (`true`/`false`).
+    """Score caller->callee edges into size-safe Milo `inline_calls` hints (`true`/`false`).
 
-    Uses calibrated, callsite-context features from Milo's S-expression IR:
-    - Single-use callees (`callee_callsite_count == 1`, zero net code growth).
-    - Constant/literal arguments (`has_const_arg`) into compact callees.
-    - Loop-context / hot-caller compact callees (`in_loop_or_rec`).
-    - Calibrated relative `p_inline` (median-anchored, not a raw diluted threshold)
-      plus x86 byte budget and per-caller AST-expression budget
-      (`inline_call_max_added_exprs`, `inline_call_max_per_caller`).
-    - Bloated callees (`callee_exprs > inline_call_bloated_exprs` or
-      `pred_bytes >= inline_call_bloated_bytes`) are force-denied in large
-      callers to protect the I-cache. In `-Oz`, only tiny wrappers (<= 48B) are
-      force-inlined and everything larger is denied.
+    Size-safe `-O2` callsite-context policy (`3f18f95` bloat catch: bzip2
+    3.85 MB -> 5.44 MB from unbounded medium-function inlining):
+    - Zero-bloat single-use callees (`callee_callsite_count == 1`,
+      `13 <= callee_exprs <= 48`): ALWAYS high-priority `true` (no call-site
+      duplication; unlocks unboxing/folding at a single callsite).
+    - Compact constant-argument callees (`has_const_arg`, `13 <= callee_exprs
+      <= 28`, `callee_callsite_count <= 4`): force `true`, strictly bounded per
+      caller to `<= 80` added exprs and `<= 3` edges, and never into huge callers
+      (`caller_exprs > 300`).
+    - Optional program-wide `max_total_added_exprs` code-growth budget.
+    - Bloated callees are still explicitly denied in large callers to protect
+      the I-cache; `-Oz` only force-inlines tiny (<= 48B) wrappers.
     """
     stats = {
         "edges_seen": 0,
@@ -680,6 +684,7 @@ def score_inline_calls(
         "single_use_forced": 0,
         "const_arg_forced": 0,
         "loop_hot_forced": 0,
+        "added_exprs": 0.0,
     }
     if not emit_callsites or not edges:
         return {}, stats
@@ -801,28 +806,32 @@ def score_inline_calls(
             caller_bytes >= inline_call_large_caller_bytes or caller_exprs >= 80
         )
 
-        # MLGO-style callsite-context force-inline rules for 13..64-expr callees
-        # (the exact band Milo's default SMALL=12 misses).
-        in_medium_band = 13 <= callee_exprs <= inline_call_single_use_max_exprs
-        single_use_rule = in_medium_band and use_count == 1
+        # Size-safe callsite rules for the 13..28-expr band Milo's default SMALL=12 misses:
+        # 1) single-use callees have ZERO net code duplication -> always force `true`.
+        # 2) compact const-arg callees bounded per caller (<=80 exprs, <=3 edges) and
+        #    never into huge callers (>300 exprs).
+        single_use_rule = (
+            13 <= callee_exprs <= inline_call_single_use_max_exprs and use_count == 1
+        )
         const_arg_rule = (
-            13 <= callee_exprs <= inline_call_const_arg_max_exprs and has_const_arg
+            13 <= callee_exprs <= inline_call_const_arg_max_exprs
+            and has_const_arg
+            and 0 < use_count <= inline_call_const_arg_max_callsites
+            and caller_exprs <= inline_call_const_arg_max_caller_exprs
         )
-        loop_hot_rule = (
-            13 <= callee_exprs <= inline_call_loop_hot_max_exprs
-            and (in_loop_or_rec or caller_hot)
-        )
+        # Loop-hot medium callees are NOT force-inlined: multi-caller copies caused the
+        # bzip2 3.85 MB -> 5.44 MB bloat. `loop_hot_forced` stays in stats schema for compat.
+        loop_hot_rule = False
         if opt_size:
             # Keep -Oz byte-shrinking: only force-inline tiny wrappers in -Oz.
             single_use_rule = single_use_rule and callee_bytes <= 48.0
             const_arg_rule = const_arg_rule and callee_bytes <= 48.0
-            loop_hot_rule = loop_hot_rule and callee_bytes <= 48.0
-        special_candidate = single_use_rule or const_arg_rule or loop_hot_rule
+        special_candidate = single_use_rule or const_arg_rule
 
-        # Legacy compact high-p_inline rule (with calibrated median threshold).
-        expr_not_huge = (callee_exprs == 0) or (
-            callee_exprs <= inline_call_single_use_max_exprs
-        )
+        # Back-compat fallback ONLY for synthetic/unknown-size records (callee_exprs == 0):
+        # real Milo M5 IR always carries a positive AST expression count, so it can never
+        # trigger unbounded medium-function inlining there.
+        expr_not_huge = callee_exprs == 0
         callee_compact = callee_bytes <= inline_call_max_bytes and expr_not_huge
         high_value = callee_p_inl >= calibrated_min_prob or caller_calls >= inline_call_hot_calls
         if opt_size:
@@ -868,29 +877,53 @@ def score_inline_calls(
         by_caller.setdefault(ck, []).append((candidate, priority, edge, callee_meta))
 
     inline_calls: Dict[str, Dict[str, bool]] = {}
+    total_added_exprs = 0.0
     for ckey in sorted(by_caller):
-        candidates = [item for item in by_caller[ckey] if item[0]]
-        candidates.sort(key=lambda x: (-x[1], x[2]["callee_hash"], x[2]["callee_name"]))
+        items = by_caller[ckey]
+        # Single-use callees are always selected (zero-bloat: one callsite only).
+        single_items = [it for it in items if it[3].get("_single_use")]
+        regular = [it for it in items if it[0] and not it[3].get("_single_use")]
+        regular.sort(key=lambda x: (-x[1], x[2]["callee_hash"], x[2]["callee_name"]))
         selected: Dict[str, dict] = {}
+        for _, _, edge, callee_meta in single_items:
+            dk = str(edge["callee_hash"] or edge["callee_name"])
+            selected.setdefault(dk, callee_meta)
+
         added_bytes = 0.0
         added_exprs = 0.0
-        for _, _, edge, callee_meta in candidates:
-            if len(selected) >= inline_call_max_per_caller:
+        regular_selected = 0
+        for _, _, edge, callee_meta in regular:
+            if regular_selected >= inline_call_max_per_caller:
                 break
             cost = max(16.0, float(callee_meta.get("pred_bytes", 0.0)))
-            expr_cost = max(1.0, float(callee_meta.get("_expr", 0) or 0))
+            expr_raw = max(1.0, float(callee_meta.get("_expr", 0) or 0))
+            callsites = max(1, int(edge.get("callsite_count", 1) or 1))
+            # Charge duplicated copies per callsite for multi-use compact callees.
+            expr_cost = expr_raw * callsites if callee_meta.get("_const_arg") else expr_raw
             dk = str(edge["callee_hash"] or edge["callee_name"])
-            if selected and added_bytes + cost > inline_call_max_added_bytes:
+            if dk in selected:
+                continue
+            if added_bytes + cost > inline_call_max_added_bytes:
                 continue
             if cost > inline_call_max_added_bytes:
                 continue
-            if selected and added_exprs + expr_cost > inline_call_max_added_exprs:
+            if added_exprs + expr_cost > inline_call_max_added_exprs:
                 continue
             if expr_cost > inline_call_max_added_exprs:
+                continue
+            if (
+                max_total_added_exprs is not None
+                and callee_meta.get("_const_arg")
+                and total_added_exprs + expr_cost > max_total_added_exprs
+            ):
                 continue
             selected[dk] = callee_meta
             added_bytes += cost
             added_exprs += expr_cost
+            regular_selected += 1
+            if callee_meta.get("_const_arg"):
+                total_added_exprs += expr_cost
+                stats["added_exprs"] = round(total_added_exprs, 3)
 
         for _, _, edge, callee_meta in sorted(
             by_caller[ckey], key=lambda x: (x[2]["callee_hash"], x[2]["callee_name"])
@@ -952,18 +985,25 @@ def generate_pass_plan(
     min_unbox_prob: float = 0.15,
     inline_boost_bytes: float = 420.0,
     inline_boost_prob: float = 0.45,
-    inline_boost_limit: int = 48,
+    inline_boost_limit: int = 28,
     default_small: int = 12,
     inline_max_added: int = 400,
+    max_inline_growth_exprs: float = 400.0,
+    max_boost_frac: float = 0.08,
+    gigantic_cold_bytes: float = 2500.0,
     opt_size: bool = False,
     emit_callsites: bool = True,
     milo_bin: Optional[Path] = None,
     inline_call_max_bytes: float = 256.0,
     inline_call_min_prob: float = 0.45,
     inline_call_hot_calls: int = 8,
-    inline_call_max_per_caller: int = 6,
+    inline_call_max_per_caller: int = 3,
     inline_call_max_added_bytes: float = 512.0,
-    inline_call_max_added_exprs: float = 160.0,
+    inline_call_max_added_exprs: float = 80.0,
+    inline_call_single_use_max_exprs: int = 48,
+    inline_call_const_arg_max_exprs: int = 28,
+    inline_call_const_arg_max_callsites: int = 4,
+    inline_call_const_arg_max_caller_exprs: int = 300,
 ) -> Dict[str, object]:
     t0 = time.perf_counter()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -1108,14 +1148,62 @@ def generate_pass_plan(
     spec_prob_cut = min(0.15, max(0.01, p_spec_med))
     fuse_prob_cut = max(min_fuse_prob, p_fuse_med)
     unbox_prob_cut = max(min_unbox_prob, p_unbox_med)
-    # "Extreme bloat" is calibrated relative to this program's own distribution
-    # (top decile by x86 bytes and AST size) so fuse/unbox stay enabled by default.
+    # Fuse/unbox are huge wins on Milo hot loops; only deny gigantic + genuinely
+    # cold (bottom-quartile policy prob) functions. Calibrated relative to this
+    # program's distribution because 6-pass softmax probabilities are diluted.
+    fuse_cold_cut = _quantile(p_fuse_vals, 0.25)
+    unbox_cold_cut = _quantile(p_unbox_vals, 0.25)
     q90_pred_bytes = _quantile(sorted(float(s["pred_bytes"]) for s in scored), 0.90)
     q90_ast_exprs = _quantile(sorted(float(s["ast_exprs"]) for s in scored), 0.90)
-    fuse_bytes_cut = max(max_fuse_bytes, q90_pred_bytes)
-    unbox_bytes_cut = max(max_unbox_bytes, q90_pred_bytes)
-    fuse_expr_cut = max(48, int(round(q90_ast_exprs)))
-    unbox_expr_cut = max(48, int(round(q90_ast_exprs)))
+
+    # ---- Stage 2b: size-safe inline_limit boost selection (strict growth budget) ----
+    # Only compact callees (13..28 exprs, <=260B, called 1..4 times, top-20%
+    # relative p_inline among compact candidates) are boosted to inline_limit=28,
+    # capped to <= max_boost_frac of functions and <= max_inline_growth_exprs.
+    boost_set: set = set()
+    boost_growth_exprs = 0.0
+    if not opt_size and max_inline_growth_exprs > 0 and scored:
+        compact_cands: List[Tuple[float, int, int, str, str, int]] = []
+        for s in scored:
+            r = s["r"]
+            ast_exprs = int(s["ast_exprs"])
+            pred_bytes_f = float(s["pred_bytes"])
+            fname = r.get("fn_name") or r.get("name") or ""
+            bh = r.get("body_hash") or fname
+            callee_use = int(use_counts.get(bh, use_counts.get(fname, 0)) or 0)
+            if (
+                13 <= ast_exprs <= inline_boost_limit
+                and pred_bytes_f <= 260.0
+                and 1 <= callee_use <= 4
+            ):
+                compact_cands.append(
+                    (
+                        float(s["p_dict"].get("inline", 0.0)),
+                        ast_exprs,
+                        int(round(pred_bytes_f)),
+                        str(bh),
+                        str(fname),
+                        callee_use,
+                    )
+                )
+        if compact_cands:
+            p_vals_c = sorted(c[0] for c in compact_cands)
+            boost_prob_cut = _quantile(p_vals_c, 0.80)  # top-20% relative p_inline
+            eligible = [c for c in compact_cands if c[0] >= boost_prob_cut]
+            eligible.sort(key=lambda c: (-c[0], c[1], c[2], c[3], c[4]))
+            max_boost_count = max(1, int(len(scored) * max_boost_frac)) if max_boost_frac > 0 else 0
+            budget_cap = float(max_inline_growth_exprs)
+            for p_val, ast_e, _pb, bh, fname, callee_use in eligible:
+                if len(boost_set) >= max_boost_count:
+                    break
+                key = bh or fname
+                if key in boost_set:
+                    continue
+                est_growth = float(ast_e * callee_use)
+                if boost_growth_exprs + est_growth > budget_cap:
+                    continue
+                boost_set.add(key)
+                boost_growth_exprs += est_growth
 
     # ---- Stage 3: calibrated MLGO-inspired per-function plan ----
     plan_fns: Dict[str, dict] = {}
@@ -1160,35 +1248,28 @@ def generate_pass_plan(
             if not allow_spec:
                 n_spec_deny += 1
 
-            # 1b. Fuse / unbox stay enabled unless extreme bloat + low policy prob.
+            # 1b. Fuse / unbox are never blindly denied on hot loops: keep True
+            # unless the function is gigantic AND genuinely cold.
             allow_fuse = not (
-                pred_bytes >= fuse_bytes_cut
-                and p_dict.get("fuse", 0.0) <= fuse_prob_cut
-                and ast_exprs >= fuse_expr_cut
+                pred_bytes >= gigantic_cold_bytes
+                and p_dict.get("fuse", 0.0) <= fuse_cold_cut
             )
             if not allow_fuse:
                 n_fuse_deny += 1
             allow_unbox = not (
-                pred_bytes >= unbox_bytes_cut
-                and p_dict.get("unbox", 0.0) <= unbox_prob_cut
-                and ast_exprs >= unbox_expr_cut
+                pred_bytes >= gigantic_cold_bytes
+                and p_dict.get("unbox", 0.0) <= unbox_cold_cut
             )
             if not allow_unbox:
                 n_unbox_deny += 1
 
-            # 2. Inline: lift hardcoded SMALL=12 to 36-48 exprs for medium
-            # callees (13..48 exprs) that are single-use, <=420B predicted x86,
-            # or carry a high relative p_inline score.
+            # 2. Inline: cap at inline_boost_limit=28 and ONLY boost compact,
+            # size-safe callees selected within the code-growth budget
+            # (Stage 2b). No multi-caller medium-function explosion.
             fname_tmp = r.get("fn_name") or r.get("name") or ""
             bh_tmp = r.get("body_hash") or fname_tmp
-            callee_use = int(use_counts.get(bh_tmp, use_counts.get(fname_tmp, 0)) or 0)
-            medium_callee = 13 <= ast_exprs <= 48
-            high_rel_inline = float(p_dict.get("inline", 0.0)) >= inline_boost_prob_cut
-            if medium_callee and (
-                callee_use == 1
-                or pred_bytes <= inline_boost_bytes
-                or high_rel_inline
-            ):
+            boost_key = str(bh_tmp or fname_tmp)
+            if boost_key in boost_set:
                 inline_limit = max(default_small, inline_boost_limit)
                 n_inline_boost += 1
             elif (
@@ -1240,6 +1321,7 @@ def generate_pass_plan(
     }
     inline_calls: Dict[str, Dict[str, bool]] = {}
     if emit_callsites:
+        remaining_growth = max(0.0, float(max_inline_growth_exprs) - boost_growth_exprs)
         inline_calls, inline_call_stats = score_inline_calls(
             edges,
             plan_fns,
@@ -1251,6 +1333,11 @@ def generate_pass_plan(
             inline_call_max_per_caller=inline_call_max_per_caller,
             inline_call_max_added_bytes=inline_call_max_added_bytes,
             inline_call_max_added_exprs=inline_call_max_added_exprs,
+            inline_call_single_use_max_exprs=inline_call_single_use_max_exprs,
+            inline_call_const_arg_max_exprs=inline_call_const_arg_max_exprs,
+            inline_call_const_arg_max_callsites=inline_call_const_arg_max_callsites,
+            inline_call_const_arg_max_caller_exprs=inline_call_const_arg_max_caller_exprs,
+            max_total_added_exprs=remaining_growth,
             emit_callsites=emit_callsites,
         )
 
@@ -1275,6 +1362,11 @@ def generate_pass_plan(
             "single_use_forced": inline_call_stats.get("single_use_forced", 0),
             "const_arg_forced": inline_call_stats.get("const_arg_forced", 0),
             "loop_hot_forced": inline_call_stats.get("loop_hot_forced", 0),
+            "inline_growth_budget_exprs": round(float(max_inline_growth_exprs), 3),
+            "inline_growth_exprs": round(
+                boost_growth_exprs + float(inline_call_stats.get("added_exprs", 0.0) or 0.0), 3
+            ),
+            "max_boost_frac": float(max_boost_frac),
             "elapsed_s": round(elapsed_s, 3),
             "ms_per_fn": round(1000.0 * elapsed_s / max(len(plan_fns), 1), 3),
         },
@@ -1311,9 +1403,21 @@ def main() -> None:
     parser.add_argument("--min-unbox-prob", type=float, default=0.15)
     parser.add_argument("--inline-boost-bytes", type=float, default=420.0)
     parser.add_argument("--inline-boost-prob", type=float, default=0.45)
-    parser.add_argument("--inline-boost-limit", type=int, default=48)
+    parser.add_argument("--inline-boost-limit", type=int, default=28)
     parser.add_argument("--default-small", type=int, default=12)
     parser.add_argument("--inline-max-added", type=int, default=400)
+    parser.add_argument(
+        "--max-inline-growth-exprs",
+        type=float,
+        default=400.0,
+        help="Program-wide AST-expression growth budget for -O2 inlining boosts/forces",
+    )
+    parser.add_argument(
+        "--max-boost-frac",
+        type=float,
+        default=0.08,
+        help="Maximum fraction of functions allowed to receive inline_limit boosting",
+    )
     parser.add_argument("--opt-size", action="store_true", default=False, help="Enable -Oz binary-size optimization mode")
     parser.add_argument(
         "--emit-callsites",
@@ -1325,9 +1429,9 @@ def main() -> None:
     parser.add_argument("--inline-call-max-bytes", type=float, default=256.0)
     parser.add_argument("--inline-call-min-prob", type=float, default=0.45)
     parser.add_argument("--inline-call-hot-calls", type=int, default=8)
-    parser.add_argument("--inline-call-max-per-caller", type=int, default=6)
+    parser.add_argument("--inline-call-max-per-caller", type=int, default=3)
     parser.add_argument("--inline-call-max-added-bytes", type=float, default=512.0)
-    parser.add_argument("--inline-call-max-added-exprs", type=float, default=160.0)
+    parser.add_argument("--inline-call-max-added-exprs", type=float, default=80.0)
     args = parser.parse_args()
 
     generate_pass_plan(
@@ -1346,6 +1450,8 @@ def main() -> None:
         inline_boost_limit=args.inline_boost_limit,
         default_small=args.default_small,
         inline_max_added=args.inline_max_added,
+        max_inline_growth_exprs=args.max_inline_growth_exprs,
+        max_boost_frac=args.max_boost_frac,
         opt_size=args.opt_size,
         emit_callsites=args.emit_callsites,
         milo_bin=Path(args.milo_bin) if args.milo_bin else None,
