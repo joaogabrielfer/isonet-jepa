@@ -10,7 +10,7 @@ use verifier::clif_certs::{
 };
 use verifier::clif_opt::{
     compile_clif_x86_64_code_bytes, rewrite_clif_function, rewrite_clif_jsonl,
-    validate_clif_cranelift, ClifInputRecord, ClifOptConfig,
+    rewrite_clif_jsonl_with_overrides, validate_clif_cranelift, ClifInputRecord, ClifOptConfig,
 };
 use verifier::{verify_clif_equiv, SmtOutcome};
 
@@ -1605,4 +1605,116 @@ block0(v0: i64):
         out_default.clif_ir
     );
     assert_cranelift_valid(&out_default.clif_ir, "u2_preserve_all_void_call_default");
+}
+
+const MIXED_PER_FN_IR: &str = r#"function u0:600(i64, i64) -> i64 tail {
+block0(v0: i64, v1: i64):
+    v2 = iconst.i64 8
+    v3 = sdiv.i64 v1, v2
+    v4 = iconst.i64 0
+    v5 = iadd v0, v4
+    v6 = iconst.i64 1
+    v7 = icmp eq v5, v6
+    brif v7, block1, block2
+
+block1:
+    v8 = iconst.i64 10
+    return v8
+
+block2:
+    v9 = iconst.i64 20
+    return v9
+}"#;
+
+#[test]
+fn test_20_per_fn_config_overrides_batch() {
+    let base = tmp_root();
+    let in_path = base.join("per_fn_in.jsonl");
+    let out_path = base.join("per_fn_out.jsonl");
+    let recs = vec![
+        ClifInputRecord {
+            fn_id: serde_json::json!("a"),
+            name: "fn_a".into(),
+            clif_hash: "hash_a".into(),
+            clif_ir: MIXED_PER_FN_IR.into(),
+        },
+        ClifInputRecord {
+            fn_id: serde_json::json!("b"),
+            name: "fn_b".into(),
+            clif_hash: "hash_b".into(),
+            clif_ir: MIXED_PER_FN_IR.into(),
+        },
+        ClifInputRecord {
+            fn_id: serde_json::json!("c"),
+            name: "fn_c".into(),
+            clif_hash: "hash_c".into(),
+            clif_ir: MIXED_PER_FN_IR.into(),
+        },
+    ];
+    let mut text = String::new();
+    for r in &recs {
+        text.push_str(&serde_json::to_string(r).unwrap());
+        text.push('\n');
+    }
+    std::fs::write(&in_path, text).unwrap();
+
+    let mut overrides: HashMap<String, ClifOptConfig> = HashMap::new();
+    overrides.insert("hash_a".into(), ClifOptConfig::default());
+    overrides.insert("hash_b".into(), cfg_with(|c| c.max_passes = 0));
+    overrides.insert(
+        "hash_c".into(),
+        cfg_with(|c| {
+            c.select = false;
+            c.peephole = true;
+            c.tnum = true;
+            c.signed_pow2 = true;
+        }),
+    );
+
+    let stats = rewrite_clif_jsonl_with_overrides(
+        &in_path,
+        &out_path,
+        &ClifOptConfig::default(),
+        Some(&overrides),
+        Some(2),
+        None,
+    )
+    .unwrap();
+    assert_eq!(stats.records, 3);
+    assert_eq!(stats.functions_rewritten, 2);
+
+    let lines: Vec<Value> = std::fs::read_to_string(&out_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 3);
+
+    let kinds = |idx: usize| -> Vec<String> {
+        lines[idx]["rewrites_applied"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| a["kind"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    // fn A: full v5 config -> select diamond folding plus signed pow2/peephole.
+    let a_kinds = kinds(0);
+    assert!(a_kinds.iter().any(|k| k == "select_diamond"), "{a_kinds:?}");
+    assert!(a_kinds.iter().any(|k| k == "signed_pow2_div_rem"), "{a_kinds:?}");
+    assert_ne!(lines[0]["clif_ir"].as_str().unwrap(), MIXED_PER_FN_IR);
+
+    // fn B: skip -> byte-identical IR and zero applied rewrites.
+    assert!(kinds(1).is_empty(), "{:?}", kinds(1));
+    assert_eq!(lines[1]["clif_ir"].as_str().unwrap(), MIXED_PER_FN_IR);
+    assert_eq!(lines[1]["branches_removed"].as_u64().unwrap(), 0);
+
+    // fn C: select=false -> no select diamond, but peephole/signed_pow2 still apply.
+    let c_kinds = kinds(2);
+    assert!(!c_kinds.iter().any(|k| k == "select_diamond"), "{c_kinds:?}");
+    assert!(c_kinds.iter().any(|k| k == "signed_pow2_div_rem"), "{c_kinds:?}");
+    assert!(c_kinds.iter().any(|k| k == "peephole"), "{c_kinds:?}");
+    assert_cranelift_valid(lines[2]["clif_ir"].as_str().unwrap(), "per_fn_c");
+    cleanup_tmp_dir(&base);
 }

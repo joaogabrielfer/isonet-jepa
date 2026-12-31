@@ -21,6 +21,7 @@ use std::time::Instant;
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ClifOptConfig {
     pub select: bool,
     pub tag_prop: bool,
@@ -11081,18 +11082,31 @@ fn merge_stats(into: &mut ClifRewriteStats, from: ClifRewriteStats) {
 
 fn process_record_line(
     line: &[u8],
-    config: &ClifOptConfig,
+    default_config: &ClifOptConfig,
+    per_fn_overrides: Option<&HashMap<String, ClifOptConfig>>,
     registry: Option<&crate::clif_certs::CertificateRegistry>,
 ) -> Result<(String, ClifRewriteStats), String> {
     let rec: ClifInputRecord =
         serde_json::from_slice(line).map_err(|e| format!("invalid JSONL record: {e}"))?;
+    let resolved_cfg: Option<&ClifOptConfig> = per_fn_overrides
+        .and_then(|m| m.get(&rec.clif_hash).or_else(|| m.get(&rec.name)));
+    let config = resolved_cfg.unwrap_or(default_config);
+    let outcome = if config.all_disabled() || config.max_passes == 0 {
+        // Zero-edit short-circuit: preserve `clif_ir` byte-identically.
+        ClifRewriteOutcome {
+            clif_ir: rec.clif_ir.clone(),
+            ..Default::default()
+        }
+    } else {
+        rewrite_clif_function(&rec.clif_ir, config)
+    };
     let ClifRewriteOutcome {
         clif_ir: new_ir,
         rewrites_applied: actions,
         branches_removed,
         loads_removed,
         witnesses,
-    } = rewrite_clif_function(&rec.clif_ir, config);
+    } = outcome;
     if let Some(reg) = registry {
         for w in &witnesses {
             if !crate::clif_certs::verify_rewrite_certificate(reg, w) {
@@ -11139,6 +11153,7 @@ fn process_jsonl_all(
     line_slices: &[&[u8]],
     writer: &mut BufWriter<std::fs::File>,
     config: &ClifOptConfig,
+    per_fn_overrides: Option<&HashMap<String, ClifOptConfig>>,
     registry: Option<&crate::clif_certs::CertificateRegistry>,
     nthreads: usize,
 ) -> Result<(ClifRewriteStats, u64), String> {
@@ -11152,7 +11167,10 @@ fn process_jsonl_all(
     let nworkers = nthreads.max(1);
     if nworkers <= 1 || order.len() <= 1 {
         for &i in &order {
-            items.push((i, process_record_line(line_slices[i], config, registry)));
+            items.push((
+                i,
+                process_record_line(line_slices[i], config, per_fn_overrides, registry),
+            ));
         }
     } else {
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -11173,7 +11191,12 @@ fn process_jsonl_all(
                             let i = order_ref[pos];
                             local.push((
                                 i,
-                                process_record_line(line_slices[i], config, registry),
+                                process_record_line(
+                                    line_slices[i],
+                                    config,
+                                    per_fn_overrides,
+                                    registry,
+                                ),
                             ));
                         }
                         local
@@ -11212,6 +11235,24 @@ pub fn rewrite_clif_jsonl(
     threads: Option<usize>,
     registry: Option<&crate::clif_certs::CertificateRegistry>,
 ) -> Result<ClifRewriteStats, String> {
+    rewrite_clif_jsonl_with_overrides(
+        input_path,
+        output_path,
+        config,
+        None,
+        threads,
+        registry,
+    )
+}
+
+pub fn rewrite_clif_jsonl_with_overrides(
+    input_path: &Path,
+    output_path: &Path,
+    default_config: &ClifOptConfig,
+    per_fn_overrides: Option<&HashMap<String, ClifOptConfig>>,
+    threads: Option<usize>,
+    registry: Option<&crate::clif_certs::CertificateRegistry>,
+) -> Result<ClifRewriteStats, String> {
     let t0 = Instant::now();
     let input = std::fs::read(input_path)
         .map_err(|e| format!("read {}: {e}", input_path.display()))?;
@@ -11233,8 +11274,14 @@ pub fn rewrite_clif_jsonl(
             .map(|n| n.get())
             .unwrap_or(1)
     });
-    let (mut stats, output_bytes) =
-        process_jsonl_all(&line_slices, &mut writer, config, registry, nthreads)?;
+    let (mut stats, output_bytes) = process_jsonl_all(
+        &line_slices,
+        &mut writer,
+        default_config,
+        per_fn_overrides,
+        registry,
+        nthreads,
+    )?;
     writer.flush().map_err(|e| format!("flush error: {e}"))?;
     stats.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     stats.input_bytes = input_bytes;

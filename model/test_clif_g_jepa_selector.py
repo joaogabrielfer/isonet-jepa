@@ -35,6 +35,9 @@ from model.clif_g_jepa_selector import (
     CLIF_V5_PASS_KEYS,
     V5_PROFILE_NAMES,
     finetune_clif_jepa_hw,
+    get_v5_profile_mask,
+    resolve_verifier_bin,
+    rewrite_with_rust_clif_opt,
     score_clif_graph_functions,
 )
 from model.clif_jepa import resolve_clif_dir
@@ -496,12 +499,120 @@ def test_local_dry_run_pipeline() -> None:
     )
 
 
+def test_v5_safe_profile_and_smart_v5_mode() -> None:
+    safe = get_v5_profile_mask("v5_safe")
+    assert safe == get_v5_profile_mask("safe")
+    assert set(safe.keys()) == set(CLIF_V5_PASS_KEYS)
+    for k in (
+        "tag_prop",
+        "load_cse",
+        "ovf_elim",
+        "dead_prune",
+        "pow2",
+        "signed_pow2",
+        "superblock",
+        "peephole",
+        "tnum",
+    ):
+        assert safe[k] is True, f"v5_safe must enable {k}"
+    for k in ("select", "loop_hoist", "sbbv", "licm", "xblock_load_cse"):
+        assert safe[k] is False, f"v5_safe must disable {k}"
+    assert safe["max_passes"] == 4
+
+    ckpt = _resolve_checkpoint()
+    records = _filetests_records(16)
+    detail = score_clif_graph_functions(
+        ckpt, records, device="cpu", mode="smart_v5", return_details=True
+    )
+    summary = detail["summary"]
+    assert summary["mode"] == "smart_v5"
+    assert summary["profiles"]["skip"] == 0, summary["profiles"]
+    allowed = {"v5_safe", "v5_no_select", "v5_full"}
+    assert set(summary["profiles"].keys()) == set(V5_PROFILE_NAMES)
+    for h, mask in detail["per_fn_config"].items():
+        profile = detail["scores"][h]["profile"]
+        assert profile in allowed, profile
+        assert mask == get_v5_profile_mask(profile)
+    # balanced_v5 must keep emitting `skip` for the same corpus.
+    bal = score_clif_graph_functions(
+        ckpt, records, device="cpu", mode="balanced_v5", return_details=True
+    )
+    assert bal["summary"]["profiles"]["skip"] > 0, bal["summary"]["profiles"]
+    print(
+        f"[PASS] test_v5_safe_profile_and_smart_v5_mode "
+        f"(smart_v5={summary['profiles']}, balanced_v5={bal['summary']['profiles']})"
+    )
+
+
+def test_rewrite_with_rust_clif_opt_end_to_end() -> None:
+    try:
+        verifier_bin = resolve_verifier_bin()
+    except FileNotFoundError as e:
+        print(f"[SKIP] test_rewrite_with_rust_clif_opt_end_to_end: {e}")
+        return
+    ckpt = _resolve_checkpoint()
+    records = _small_records("chess_fast", max_n=8, max_tokens=2500, max_blocks=70)
+    assert len(records) >= 4
+    masks = score_clif_graph_functions(
+        ckpt, records, device="cpu", mode="smart_v5"
+    )
+    TMP_ROOT.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(
+        prefix="clif_g_jepa_rust_opt_test_", dir=str(TMP_ROOT)
+    ) as td:
+        td_p = Path(td)
+        in_path = td_p / "in.jsonl"
+        out_path = td_p / "out.jsonl"
+        stats_path = td_p / "stats.json"
+        with in_path.open("w", encoding="utf-8") as f:
+            for r in records:
+                f.write(json.dumps(r) + "\n")
+        stats = rewrite_with_rust_clif_opt(
+            in_path,
+            out_path,
+            per_fn_config=masks,
+            verifier_bin=verifier_bin,
+            threads=2,
+            stats_out=stats_path,
+        )
+        assert stats["records"] == len(records)
+        assert stats["elapsed_s"] >= 0.0
+        assert stats_path.exists()
+        out_recs = [
+            json.loads(line)
+            for line in out_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len(out_recs) == len(records)
+        by_hash = {str(r["clif_hash"]): r for r in records}
+        for rec in out_recs:
+            orig = by_hash[str(rec["clif_hash"])]
+            expected_header = parse_clif_function(
+                str(orig["clif_ir"]).strip("\n")
+            ).header_raw
+            errs = validate_clif_ir(rec["clif_ir"], expected_header=expected_header)
+            assert not errs, f"invalid rust rewrite for {rec.get('name')}: {errs[:3]}"
+            mask = masks[str(rec["clif_hash"])]
+            if mask["max_passes"] == 0:
+                assert rec["clif_ir"] == orig["clif_ir"]
+                assert rec["rewrites_applied"] == []
+            if rec["clif_ir"] != orig["clif_ir"]:
+                assert mask["max_passes"] > 0
+    print(
+        f"[PASS] test_rewrite_with_rust_clif_opt_end_to_end "
+        f"(n={len(out_recs)}, rewritten={stats['functions_rewritten']}, "
+        f"elapsed={stats['elapsed_s']:.3f}s, bin={verifier_bin})"
+    )
+
+
 def run_all_tests() -> None:
     test_score_selector_milo_filetests_masks_zero_unk()
     test_selector_rewrite_chess_fast_valid()
     test_finetune_hardware_dpo_roundtrip()
     test_local_dry_run_pipeline()
-    print("\nAll 4/4 clif_g_jepa_selector tests PASSED.")
+    test_v5_safe_profile_and_smart_v5_mode()
+    test_rewrite_with_rust_clif_opt_end_to_end()
+    print("\nAll 6/6 clif_g_jepa_selector tests PASSED.")
 
 
 if __name__ == "__main__":

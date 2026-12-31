@@ -2,12 +2,13 @@ use core_lang::{check_closed, detokenize_ids, verify_fn_memory_plan, FnMemoryPla
 use data_gen::egraph::RuleSet;
 use data_gen::traces::{canonical_probes, run_execution_profile};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufWriter, Write};
 use std::path::PathBuf;
 use verifier::clif_certs::{
     sample_witness, verify_rewrite_certificate, CertificateRegistry,
 };
-use verifier::clif_opt::{rewrite_clif_jsonl, ClifOptConfig};
+use verifier::clif_opt::{rewrite_clif_jsonl_with_overrides, ClifOptConfig};
 use verifier::clif_smt::verify_clif_region;
 use verifier::{
     check_equiv_z3_with_bounds, compile_clif_cost, egg_extract_candidates, egg_superoptimize,
@@ -730,7 +731,7 @@ fn handle_request(req: Request) -> WireResponse {
 }
 
 fn print_cli_usage() {
-    eprintln!("verifier clif-opt --in <in.jsonl> --out <out.jsonl> [--verify-certs] [--stats-out <stats.json>] [--threads N] [--cert-cache <path>]");
+    eprintln!("verifier clif-opt --in <in.jsonl> --out <out.jsonl> [--per-fn-config <path.json>] [--verify-certs] [--stats-out <stats.json>] [--threads N] [--cert-cache <path>]");
     eprintln!("verifier prove-certs [--out <certs.json>] [--force]");
     eprintln!("verifier [--rpc]  (legacy JSONL RPC mode on stdin/stdout)");
 }
@@ -747,6 +748,7 @@ fn run_clif_opt_cli(args: &[String]) -> Result<(), String> {
     let mut out_path: Option<PathBuf> = None;
     let mut stats_path: Option<PathBuf> = None;
     let mut cert_cache: Option<PathBuf> = None;
+    let mut per_fn_config_path: Option<PathBuf> = None;
     let mut verify_certs = false;
     let mut threads: Option<usize> = None;
     let mut config = ClifOptConfig::default();
@@ -760,6 +762,13 @@ fn run_clif_opt_cli(args: &[String]) -> Result<(), String> {
             }
             "--cert-cache" => {
                 cert_cache = Some(PathBuf::from(take_arg_value(args, &mut i, "--cert-cache")?))
+            }
+            "--per-fn-config" => {
+                per_fn_config_path = Some(PathBuf::from(take_arg_value(
+                    args,
+                    &mut i,
+                    "--per-fn-config",
+                )?))
             }
             "--threads" => {
                 let v = take_arg_value(args, &mut i, "--threads")?;
@@ -782,6 +791,8 @@ fn run_clif_opt_cli(args: &[String]) -> Result<(), String> {
                     stats_path = Some(PathBuf::from(v));
                 } else if let Some(v) = other.strip_prefix("--cert-cache=") {
                     cert_cache = Some(PathBuf::from(v));
+                } else if let Some(v) = other.strip_prefix("--per-fn-config=") {
+                    per_fn_config_path = Some(PathBuf::from(v));
                 } else if let Some(v) = other.strip_prefix("--threads=") {
                     threads = Some(
                         v.parse::<usize>()
@@ -829,6 +840,34 @@ fn run_clif_opt_cli(args: &[String]) -> Result<(), String> {
     }
     let in_path = in_path.ok_or_else(|| "clif-opt requires --in <in.jsonl>".to_string())?;
     let out_path = out_path.ok_or_else(|| "clif-opt requires --out <out.jsonl>".to_string())?;
+    let per_fn_overrides: Option<HashMap<String, ClifOptConfig>> =
+        match per_fn_config_path {
+            None => None,
+            Some(path) => {
+                let text = std::fs::read_to_string(&path)
+                    .map_err(|e| format!("read {}: {e}", path.display()))?;
+                let val: serde_json::Value = serde_json::from_str(&text)
+                    .map_err(|e| format!("invalid --per-fn-config JSON: {e}"))?;
+                let map_val = match val.get("per_fn_config") {
+                    Some(inner) if inner.is_object() => inner.clone(),
+                    _ => val,
+                };
+                let obj = map_val.as_object().ok_or_else(|| {
+                    "--per-fn-config must be a JSON object mapping hash/name to config"
+                        .to_string()
+                })?;
+                let mut out: HashMap<String, ClifOptConfig> =
+                    HashMap::with_capacity(obj.len());
+                for (k, v) in obj {
+                    let cfg: ClifOptConfig =
+                        serde_json::from_value(v.clone()).map_err(|e| {
+                            format!("invalid per-fn config for {k:?}: {e}")
+                        })?;
+                    out.insert(k.clone(), cfg);
+                }
+                Some(out)
+            }
+        };
     let registry = if verify_certs {
         let cache = cert_cache.unwrap_or_else(|| {
             let env_cache = std::env::var("CLIF_CERT_CACHE").ok();
@@ -841,10 +880,11 @@ fn run_clif_opt_cli(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
-    let stats = rewrite_clif_jsonl(
+    let stats = rewrite_clif_jsonl_with_overrides(
         &in_path,
         &out_path,
         &config,
+        per_fn_overrides.as_ref(),
         threads,
         registry.as_ref(),
     )?;

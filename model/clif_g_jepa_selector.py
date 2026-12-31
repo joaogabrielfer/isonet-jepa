@@ -38,6 +38,9 @@ import json
 import math
 import os
 import random
+import shutil
+import subprocess
+import tempfile
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -110,13 +113,36 @@ _V5_SKIP_MASK: Dict[str, Any] = {
     "max_passes": 0,
 }
 
+# Zero-bloat safe v5 mask: only the 9 always-safe shrinking/speculation-free
+# passes.  All 5 speculative/bloat passes stay off, so this can never grow code
+# size or degrade predictable-branch / high-pressure functions.
+_V5_SAFE_MASK: Dict[str, Any] = {
+    **{k: False for k in PASS_CONFIG_KEYS},
+    "tag_prop": True,
+    "load_cse": True,
+    "ovf_elim": True,
+    "dead_prune": True,
+    "pow2": True,
+    "signed_pow2": True,
+    "superblock": True,
+    "peephole": True,
+    "tnum": True,
+    "max_passes": 4,
+}
+
 V5_PROFILES: Dict[str, Dict[str, Any]] = {
     "v5_full": _V5_FULL_MASK,
     "v5_no_select": _V5_NO_SELECT_MASK,
+    "v5_safe": _V5_SAFE_MASK,
     "skip": _V5_SKIP_MASK,
 }
 
-V5_PROFILE_NAMES: Tuple[str, ...] = ("v5_full", "v5_no_select", "skip")
+V5_PROFILE_NAMES: Tuple[str, ...] = (
+    "v5_full",
+    "v5_no_select",
+    "v5_safe",
+    "skip",
+)
 
 
 def get_v5_profile_mask(profile: str) -> Dict[str, Any]:
@@ -126,6 +152,8 @@ def get_v5_profile_mask(profile: str) -> Dict[str, Any]:
         key = "v5_full"
     elif key in ("no_select", "v5_no_select", "nosel"):
         key = "v5_no_select"
+    elif key in ("safe", "v5_safe"):
+        key = "v5_safe"
     elif key in ("skip", "none", "off"):
         key = "skip"
     spec = V5_PROFILES.get(key, V5_PROFILES["skip"])
@@ -135,7 +163,7 @@ def get_v5_profile_mask(profile: str) -> Dict[str, Any]:
 # Gating configs. All profiles use only predicted high-impact prob, predicted
 # code bytes / num branches, and the explicit canonical block peak_live_max
 # register-pressure signal.
-_MODE_CONFIGS: Dict[str, Dict[str, float]] = {
+_MODE_CONFIGS: Dict[str, Dict[str, Any]] = {
     "balanced_v5": {
         "skip_hi": 0.50,
         "skip_code_ratio": 0.10,
@@ -148,6 +176,23 @@ _MODE_CONFIGS: Dict[str, Dict[str, float]] = {
         "full_branch_ratio": 0.04,
         "no_select_min_hi": 0.35,
         "no_select_min_bytes": 32.0,
+        "skip_profile": "skip",
+    },
+    # Same gating as balanced_v5, but functions that would be `skip` are
+    # emitted as `v5_safe` so free zero-speculation shrinking passes always run.
+    "smart_v5": {
+        "skip_hi": 0.50,
+        "skip_code_ratio": 0.10,
+        "skip_branch_ratio": 0.04,
+        "min_code_bytes": 48.0,
+        "full_min_branches": 4.0,
+        "full_max_peak_live": 96.0,
+        "full_hi": 0.55,
+        "full_code_ratio": 0.20,
+        "full_branch_ratio": 0.04,
+        "no_select_min_hi": 0.35,
+        "no_select_min_bytes": 32.0,
+        "skip_profile": "v5_safe",
     },
     "aggressive_v5": {
         "skip_hi": 0.35,
@@ -161,6 +206,7 @@ _MODE_CONFIGS: Dict[str, Dict[str, float]] = {
         "full_branch_ratio": 0.02,
         "no_select_min_hi": 0.20,
         "no_select_min_bytes": 16.0,
+        "skip_profile": "skip",
     },
     "conservative_v5": {
         "skip_hi": 0.65,
@@ -174,6 +220,7 @@ _MODE_CONFIGS: Dict[str, Dict[str, float]] = {
         "full_branch_ratio": 0.06,
         "no_select_min_hi": 0.55,
         "no_select_min_bytes": 64.0,
+        "skip_profile": "skip",
     },
 }
 
@@ -648,19 +695,20 @@ def _classify_profile(row: Dict[str, Any], cfg: Dict[str, float]) -> str:
     peak_live = float(row["peak_live_max"])
     explicit_branches = float(row["num_branches"])
 
+    skip_profile = str(cfg.get("skip_profile", "skip"))
     # Tiny/low-benefit functions: don't spend a pass pipeline on them.
     if (
         p_hi < cfg["skip_hi"]
         and p_code < cfg["skip_code_ratio"]
         and p_branch < cfg["skip_branch_ratio"]
     ):
-        return "skip"
+        return skip_profile
     if (
         pred_bytes < cfg["min_code_bytes"]
         and pred_branches < 1.0
         and p_hi < max(cfg["full_hi"], 0.60)
     ):
-        return "skip"
+        return skip_profile
 
     low_branch = pred_branches < cfg["full_min_branches"] or explicit_branches <= 1.0
     high_pressure = peak_live >= cfg["full_max_peak_live"]
@@ -670,7 +718,7 @@ def _classify_profile(row: Dict[str, Any], cfg: Dict[str, float]) -> str:
     if low_branch or high_pressure:
         if p_hi >= cfg["no_select_min_hi"] or pred_bytes >= cfg["no_select_min_bytes"]:
             return "v5_no_select"
-        return "skip"
+        return skip_profile
 
     if (
         p_hi >= cfg["full_hi"]
@@ -680,7 +728,7 @@ def _classify_profile(row: Dict[str, Any], cfg: Dict[str, float]) -> str:
         return "v5_full"
     if p_hi >= cfg["no_select_min_hi"]:
         return "v5_no_select"
-    return "skip"
+    return skip_profile
 
 
 def score_clif_graph_functions(
@@ -889,6 +937,124 @@ def score_clif_graph_functions(
     if return_details:
         return detail
     return detail["per_fn_config"]
+
+
+# ---------------------------------------------------------------------------
+# Fast Rust-native `verifier clif-opt` driver
+# ---------------------------------------------------------------------------
+
+
+def resolve_verifier_bin(verifier_bin: Optional[Union[str, Path]] = None) -> Path:
+    """Locate the release `verifier` binary for the Rust `clif-opt` engine."""
+    if verifier_bin is not None:
+        p = Path(verifier_bin)
+        if p.is_file():
+            return p
+        raise FileNotFoundError(f"verifier binary not found: {p}")
+    env_bin = os.environ.get("VERIFIER_BIN", "").strip()
+    if env_bin and Path(env_bin).is_file():
+        return Path(env_bin)
+    candidates = [
+        REPO_ROOT / "target/release/verifier",
+        Path("/storage/cargo-target/ast-jepa/release/verifier"),
+        MAIN_REPO / "target/release/verifier",
+    ]
+    for c in candidates:
+        if c.is_file():
+            return c
+    raise FileNotFoundError(
+        "release verifier binary not found; build with "
+        "CARGO_TARGET_DIR=/storage/cargo-target/ast-jepa cargo build --release -p verifier "
+        f"(searched {[str(c) for c in candidates]})"
+    )
+
+
+def rewrite_with_rust_clif_opt(
+    in_jsonl: Union[str, Path],
+    out_jsonl: Union[str, Path],
+    *,
+    per_fn_config: Optional[Dict[str, Dict[str, Any]]] = None,
+    verifier_bin: Optional[Union[str, Path]] = None,
+    verify_certs: bool = False,
+    threads: Optional[int] = None,
+    stats_out: Optional[Union[str, Path]] = None,
+    timeout: float = 180.0,
+) -> Dict[str, Any]:
+    """Drive the Rust-native `verifier clif-opt` engine over a JSONL corpus.
+
+    `per_fn_config` maps `clif_hash` (or function `name`) to a full/partial pass
+    mask dict.  It is written to a temporary JSON file under
+    `/storage/tmp/clif_g_jepa_selector_tmp` (always cleaned up) and passed via
+    `--per-fn-config`.  Returns the parsed stats dict augmented with
+    `elapsed_s` / `elapsed_seconds` (wall-clock subprocess time).
+    """
+    bin_path = resolve_verifier_bin(verifier_bin)
+    in_path = Path(in_jsonl)
+    out_path = Path(out_jsonl)
+    if not in_path.exists():
+        raise FileNotFoundError(f"input JSONL not found: {in_path}")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if (
+        isinstance(per_fn_config, dict)
+        and "per_fn_config" in per_fn_config
+        and isinstance(per_fn_config["per_fn_config"], dict)
+    ):
+        per_fn_config = per_fn_config["per_fn_config"]
+
+    tmp_root = Path("/storage/tmp/clif_g_jepa_selector_tmp")
+    try:
+        tmp_root.mkdir(parents=True, exist_ok=True)
+        tmp_dir = Path(tempfile.mkdtemp(prefix="run_", dir=str(tmp_root)))
+    except OSError:
+        tmp_dir = Path(tempfile.mkdtemp(prefix="clif_g_jepa_selector_tmp_"))
+
+    stats_path = Path(stats_out) if stats_out is not None else tmp_dir / "stats.json"
+    stats_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        str(bin_path),
+        "clif-opt",
+        "--in",
+        str(in_path),
+        "--out",
+        str(out_path),
+        "--stats-out",
+        str(stats_path),
+    ]
+    try:
+        if per_fn_config is not None:
+            cfg_path = tmp_dir / "per_fn_config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {"per_fn_config": _to_jsonable(per_fn_config)}, indent=2
+                ),
+                encoding="utf-8",
+            )
+            cmd.extend(["--per-fn-config", str(cfg_path)])
+        if verify_certs:
+            cmd.append("--verify-certs")
+        if threads is not None:
+            cmd.extend(["--threads", str(int(threads))])
+        t0 = time.perf_counter()
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            timeout=float(timeout),
+        )
+        elapsed = time.perf_counter() - t0
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"verifier clif-opt failed (rc={proc.returncode}): "
+                f"{proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        stats = json.loads(stats_path.read_text(encoding="utf-8"))
+        stats["elapsed_s"] = float(elapsed)
+        stats["elapsed_seconds"] = float(elapsed)
+        stats["verifier_bin"] = str(bin_path)
+        return stats
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 # ---------------------------------------------------------------------------
