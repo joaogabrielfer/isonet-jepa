@@ -66,7 +66,8 @@ from model.clif_superopt import rewrite_clif_records, sha256_clif_hash
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MAIN_REPO = Path("/home/joaogabriel/personal/programming/projects/ast-jepa")
-DEFAULT_MILO_DATA_DIR = "data/milo_clif_3c83887_all12"
+DEFAULT_MILO_DATA_DIR = "data/milo_clif_132e1e6_all12"
+FALLBACK_MILO_DATA_DIR = "data/milo_clif_3c83887_all12"
 DEFAULT_GENERAL_JSONL = "data/general_clif_pilot/general_clif.jsonl"
 DEFAULT_CKPT_OUT = "checkpoints/v5/clif_g_jepa_v55_rootstock.pt"
 
@@ -955,10 +956,14 @@ def _resolve_repo_file(rel: Union[str, Path]) -> Path:
 
 
 def _resolve_milo_data_dir(data_dir: Union[str, Path] = DEFAULT_MILO_DATA_DIR) -> Path:
-    try:
-        return resolve_clif_dir(data_dir)
-    except FileNotFoundError:
-        return _resolve_repo_file(Path(data_dir)).parent / Path(data_dir).name
+    for cand in (data_dir, FALLBACK_MILO_DATA_DIR):
+        try:
+            return resolve_clif_dir(cand)
+        except FileNotFoundError:
+            p = _resolve_repo_file(Path(cand))
+            if p.is_dir() and any(p.glob("*.jsonl")):
+                return p
+    return _resolve_repo_file(Path(data_dir))
 
 
 def _load_general_records(
