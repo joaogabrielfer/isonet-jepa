@@ -16,6 +16,8 @@ import time
 from pathlib import Path
 from typing import Any, Dict, List
 
+from model.clif_g_jepa import _load_and_sample_program
+
 import torch
 import torch.nn as nn
 
@@ -30,9 +32,14 @@ from model.clif_g_jepa import (
     preprocess_canonical_graph,
     representation_health,
 )
+from model.clif_jepa import ClifTokenizer
 from model.train_v55_rootstock import (
     PRESETS,
     ModelEMA,
+    _rewrite_records_via_rust,
+    _resolve_milo_data_dir,
+    build_v55_examples,
+    load_v55_records,
     make_v55_config,
     MuonHybridOptimizer,
     build_muon_hybrid_optimizer,
@@ -550,6 +557,274 @@ def test_smoke_gpu_end_to_end() -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# 6. v56 scaled presets: grown parameter budgets
+# ---------------------------------------------------------------------------
+
+
+def test_v56_preset_parameter_counts() -> None:
+    cfg512 = make_v55_config("v56_512")
+    assert cfg512.d_model == 512
+    assert cfg512.n_heads == 8
+    assert cfg512.d_ff == 2048
+    assert cfg512.block_encoder_layers == 5
+    assert cfg512.cfg_layers == 3
+    assert PRESETS["v56_512"]["grow_extra_cfg_layers"] == 3
+    m512 = ClifGraphJepaModel(cfg512)
+    grow_clif_g_jepa_depth(m512, extra_cfg_layers=3)
+    assert len(m512.cfg_layers) == 6
+    n512 = sum(p.numel() for p in m512.parameters())
+    assert 35_000_000 <= n512 <= 50_000_000, f"v56_512 grown params={n512:,}"
+    del m512
+
+    cfg640 = make_v55_config("v56_640")
+    assert cfg640.d_model == 640
+    assert cfg640.n_heads == 10
+    m640 = ClifGraphJepaModel(cfg640)
+    grow_clif_g_jepa_depth(m640, extra_cfg_layers=3)
+    n640 = sum(p.numel() for p in m640.parameters())
+    assert 55_000_000 <= n640 <= 80_000_000, f"v56_640 grown params={n640:,}"
+    del m640
+    print(
+        f"[PASS] test_v56_preset_parameter_counts "
+        f"(v56_512={n512:,}, v56_640={n640:,})"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 7. Strict OOD holdout-programs zero leakage
+# ---------------------------------------------------------------------------
+
+
+def test_holdout_programs_zero_leakage() -> None:
+    holdout = ["bzip2_main", "json_fast"]
+    train_recs, val_recs, info = load_v55_records(
+        smoke=True,
+        holdout_programs=",".join(holdout),
+        verbose=False,
+    )
+    holdout_set = set(holdout)
+    assert info["holdout_programs"] == holdout
+    assert info["holdout_val_count"] > 0
+    train_hashes = {r["clif_hash"] for r in train_recs}
+    val_hashes = {r["clif_hash"] for r in val_recs}
+    assert not (train_hashes & val_hashes), "clif_hash leak between train and val"
+    train_programs = {str(r.get("program", "")) for r in train_recs}
+    heldout_train = [
+        r
+        for r in train_recs
+        if str(r.get("program", "")) in holdout_set
+        or any(str(r.get("program", "")).endswith("/" + h) for h in holdout)
+        or str(r.get("source_domain", "")) in holdout_set
+    ]
+    assert not heldout_train, (
+        f"held-out program records leaked into train: {len(heldout_train)}"
+    )
+    assert not (train_programs & holdout_set), (
+        f"held-out programs present in train: {sorted(train_programs & holdout_set)}"
+    )
+    val_programs = {str(r.get("program", "")) for r in val_recs}
+    assert "bzip2_main" in val_programs and "json_fast" in val_programs
+    print(
+        f"[PASS] test_holdout_programs_zero_leakage "
+        f"(train={len(train_recs)}, val={len(val_recs)}, "
+        f"holdout_val_count={info['holdout_val_count']})"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 8. Fast Rust clif-opt rewrite path in build_v55_examples
+# ---------------------------------------------------------------------------
+
+
+def test_rust_rewrites_build_examples() -> None:
+    milo_dir = _resolve_milo_data_dir()
+    recs, _stats = _load_and_sample_program(
+        milo_dir / "bzip2_main.jsonl",
+        max_n=12,
+        max_tokens=4000,
+        max_blocks_filter=128,
+        seed=42,
+    )
+    assert recs, "failed to sample bzip2_main records"
+    rust_rw = _rewrite_records_via_rust(recs)
+    assert len(rust_rw) == len(recs)
+    nonempty = sum(1 for rw in rust_rw if rw.get("rewrites_applied"))
+    assert nonempty > 0, "Rust clif-opt produced no rewrites_applied"
+    for rw in rust_rw:
+        assert "clif_ir" in rw
+        assert isinstance(rw["rewrites_applied"], list)
+        assert isinstance(rw["branches_removed"], int)
+        assert isinstance(rw["loads_removed"], int)
+    tok = ClifTokenizerV2()
+    flat = ClifTokenizer(max_len=100000, vocab_size=256)
+    examples = build_v55_examples(
+        recs,
+        tok,
+        flat,
+        use_rewrites=True,
+        use_rust_rewrites=True,
+        max_block_tokens=64,
+    )
+    assert len(examples) == len(recs)
+    total_rewrites = sum(int(e.get("rewrites_count", 0)) for e in examples)
+    assert total_rewrites > 0, "build_v55_examples produced no rewrites"
+    assert any(bool(e.get("changed")) for e in examples)
+    print(
+        f"[PASS] test_rust_rewrites_build_examples "
+        f"(n={len(examples)}, nonempty_rewrites={nonempty}, "
+        f"total_rewrites={total_rewrites})"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 9. RTX 3050 CUDA VRAM probe on v56_512 (< 2.2 GiB, dead_dims == 0)
+# ---------------------------------------------------------------------------
+
+
+def test_v56_512_vram_probe() -> None:
+    if not torch.cuda.is_available():
+        # CPU fallback: verify forward/backward on a single toy graph example.
+        model = ClifGraphJepaModel(make_v55_config("v56_512"))
+        grow_clif_g_jepa_depth(model, extra_cfg_layers=3)
+        model.train()
+        ex = _toy_graph_example()
+        batch = collate_graph_examples([ex], graph_key="graph_orig")
+        out = model(
+            chunk_tokens=batch["chunk_tokens"],
+            chunk_block_row=batch["chunk_block_row"],
+            num_valid_blocks=batch["num_valid_blocks"],
+            block_features=batch["block_features"],
+            edge_types=batch["edge_types"],
+            same_loop=batch["same_loop"],
+            backedge=batch["backedge"],
+            block_mask=batch["block_mask"],
+        )
+        loss = out["z"].pow(2).mean() + out["cost"].pow(2).mean()
+        loss.backward()
+        assert torch.isfinite(loss).item()
+        print("[PASS] test_v56_512_vram_probe (CPU fallback forward/backward)")
+        return
+    tmp_dir = Path(tempfile.mkdtemp(prefix="v56_512_probe_", dir="/tmp/opencode"))
+    cmd = [
+        sys.executable,
+        "-m",
+        "model.train_v55_rootstock",
+        "--preset",
+        "v56_512",
+        "--smoke",
+        "--steps",
+        "4",
+        "--growth-step",
+        "2",
+        "--batch-size",
+        "2",
+        "--grad-accum",
+        "2",
+        "--checkpoint-block-encoder",
+        "--skip-score",
+        "--device",
+        "cuda",
+        "--out-dir",
+        str(tmp_dir),
+        "--quiet",
+    ]
+    proc = subprocess.run(
+        cmd,
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=240,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"v56_512 probe failed (rc={proc.returncode})\nSTDOUT:\n{proc.stdout}\n"
+            f"STDERR:\n{proc.stderr}"
+        )
+    summary = json.loads(
+        (tmp_dir / "v55_rootstock_summary.json").read_text(encoding="utf-8")
+    )
+    peak = float(summary["peak_vram_mib"])
+    assert peak < 2200.0, f"v56_512 peak VRAM {peak:.1f} MiB >= 2200 MiB"
+    assert summary["dead_dims_frac"] == 0.0, summary["ema_eval"]
+    assert summary["online_dead_dims_frac"] == 0.0, summary["online_eval"]
+    assert summary["cfg_layers_final"] == 6
+    assert 35_000_000 <= int(summary["params_total"]) <= 50_000_000
+    print(
+        f"[PASS] test_v56_512_vram_probe "
+        f"(peak_vram={peak:.1f}MiB, params={summary['params_total']:,}, "
+        f"dead_dims={summary['dead_dims_frac']:.4f})"
+    )
+
+
+# ---------------------------------------------------------------------------
+# 10. eval_scaling_v56 CLI smoke on existing v55 checkpoints
+# ---------------------------------------------------------------------------
+
+
+def test_eval_scaling_cli_smoke() -> None:
+    tmp_dir = Path(tempfile.mkdtemp(prefix="v56_eval_smoke_", dir="/tmp/opencode"))
+    out_json = tmp_dir / "v56_scaling_eval.json"
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    cmd = [
+        sys.executable,
+        "-m",
+        "model.eval_scaling_v56",
+        "--ckpts",
+        "v55_rootstock=checkpoints/v5/clif_g_jepa_v55_rootstock.pt,"
+        "v55_384=checkpoints/v5/clif_g_jepa_v55_384.pt",
+        "--max-per-slice",
+        "16",
+        "--device",
+        device,
+        "--out-json",
+        str(out_json),
+        "--quiet",
+    ]
+    proc = subprocess.run(
+        cmd,
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"eval_scaling_v56 failed (rc={proc.returncode})\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    report = json.loads(out_json.read_text(encoding="utf-8"))
+    assert set(report["results"].keys()) == {"v55_rootstock", "v55_384"}
+    for name in ("v55_rootstock", "v55_384"):
+        slices = report["results"][name]["slices"]
+        assert set(slices.keys()) == {
+            "heldout_milo",
+            "heldout_sqlite",
+            "ood_domains",
+        }
+        for sname, sm in slices.items():
+            assert sm["n"] > 0, f"{name}/{sname} empty slice"
+            for key in (
+                "code_pair_pct",
+                "br_pair_pct",
+                "hi_auroc",
+                "hi_acc_pct",
+                "idm_exact_pct",
+                "idm_bit_pct",
+                "eff_rank",
+                "dead_dims",
+            ):
+                assert key in sm, f"missing {key} in {name}/{sname}"
+    assert "| model | params | slice |" in proc.stdout
+    assert "heldout_milo" in proc.stdout and "ood_domains" in proc.stdout
+    print(
+        f"[PASS] test_eval_scaling_cli_smoke "
+        f"(models=2, slices=3, "
+        f"n_milo={report['results']['v55_384']['slices']['heldout_milo']['n']}, "
+        f"elapsed={report['elapsed_s']:.2f}s)"
+    )
+
+
 def main() -> int:
     tests = [
         test_muon_hybrid_optimizer_toy_loss_and_memory,
@@ -558,6 +833,11 @@ def main() -> int:
         test_gradient_checkpointing_and_ema,
         test_v55_presets,
         test_smoke_gpu_end_to_end,
+        test_v56_preset_parameter_counts,
+        test_holdout_programs_zero_leakage,
+        test_rust_rewrites_build_examples,
+        test_v56_512_vram_probe,
+        test_eval_scaling_cli_smoke,
     ]
     for fn in tests:
         fn()

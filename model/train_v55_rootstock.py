@@ -32,7 +32,9 @@ import json
 import math
 import os
 import random
+import shutil
 import sys
+import tempfile
 import time
 import types
 from dataclasses import dataclass
@@ -89,6 +91,26 @@ PRESETS: Dict[str, Dict[str, Any]] = {
         "block_encoder_layers": 4,
         "cfg_layers": 2,
         "grow_extra_cfg_layers": 2,
+        "max_block_tokens": 64,
+        "max_blocks": 256,
+    },
+    "v56_512": {
+        "d_model": 512,
+        "n_heads": 8,
+        "d_ff": 2048,
+        "block_encoder_layers": 5,
+        "cfg_layers": 3,
+        "grow_extra_cfg_layers": 3,
+        "max_block_tokens": 64,
+        "max_blocks": 256,
+    },
+    "v56_640": {
+        "d_model": 640,
+        "n_heads": 10,
+        "d_ff": 2560,
+        "block_encoder_layers": 5,
+        "cfg_layers": 3,
+        "grow_extra_cfg_layers": 3,
         "max_block_tokens": 64,
         "max_blocks": 256,
     },
@@ -1011,6 +1033,38 @@ def _load_general_records(
     return reservoir
 
 
+def _normalize_holdout_programs(
+    holdout_programs: Union[str, Sequence[str], None],
+) -> List[str]:
+    if holdout_programs is None:
+        return []
+    if isinstance(holdout_programs, str):
+        parts = holdout_programs.split(",")
+    else:
+        parts = list(holdout_programs)
+    out: List[str] = []
+    seen: set = set()
+    for p in parts:
+        s = str(p).strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+def _record_matches_holdout(rec: Dict[str, Any], holdout_set: set) -> bool:
+    if not holdout_set:
+        return False
+    program = str(rec.get("program", "") or "")
+    source_domain = str(rec.get("source_domain", "") or "")
+    for h in holdout_set:
+        if program == h or (program and program.endswith("/" + h)):
+            return True
+        if source_domain == h:
+            return True
+    return False
+
+
 def load_v55_records(
     *,
     preset: str = "v55_local",
@@ -1021,6 +1075,8 @@ def load_v55_records(
     max_blocks_filter: int = 128,
     seed: int = 42,
     verbose: bool = True,
+    general_jsonl: Union[str, Path] = DEFAULT_GENERAL_JSONL,
+    holdout_programs: Union[str, Sequence[str], None] = "",
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
     """Load small/real slices from General CLIF + Milo all12 corpora."""
     if smoke:
@@ -1040,6 +1096,7 @@ def load_v55_records(
         max_tokens=max_tokens,
         max_blocks_filter=max_blocks_filter,
         seed=seed,
+        path=general_jsonl,
     )
     milo_dir = _resolve_milo_data_dir()
     milo_recs: List[Dict[str, Any]] = []
@@ -1072,17 +1129,38 @@ def load_v55_records(
         "max_tokens": max_tokens,
         "max_blocks_filter": max_blocks_filter,
         "milo_dir": str(milo_dir),
+        "general_jsonl": str(general_jsonl),
     }
+    holdout_list = _normalize_holdout_programs(holdout_programs)
+    holdout_set = set(holdout_list)
     if verbose:
         print(
             f"[v55] loaded records: general={len(general_recs)} "
-            f"milo={len(milo_recs)} total={len(all_recs)}",
+            f"milo={len(milo_recs)} total={len(all_recs)}"
+            + (
+                f" holdout_programs={holdout_list}"
+                if holdout_list
+                else ""
+            ),
             flush=True,
         )
-    # Deterministic 85/15 hash split for evaluation (never leaking hashes).
+    # Strict zero-leakage OOD program/domain holdout first: every matching
+    # record is routed 100% to val_recs and NEVER enters train_recs.
     train_recs: List[Dict[str, Any]] = []
     val_recs: List[Dict[str, Any]] = []
+    holdout_val_count = 0
+    matched_holdout: List[Dict[str, Any]] = []
     for r in all_recs:
+        if _record_matches_holdout(r, holdout_set):
+            matched_holdout.append(r)
+    matched_ids = {id(r) for r in matched_holdout}
+    for r in matched_holdout:
+        val_recs.append(r)
+        holdout_val_count += 1
+    # Deterministic 85/15 hash split on the remaining records.
+    for r in all_recs:
+        if id(r) in matched_ids:
+            continue
         u = int(
             hashlib_sha256_int(f"v55-split:{int(seed)}:{r['clif_hash']}")
         )
@@ -1091,9 +1169,15 @@ def load_v55_records(
         else:
             train_recs.append(r)
     if not train_recs:
+        # Never leak held-out records into train; only degenerate corpora
+        # consisting entirely of holdout records fall back to all_recs.
         train_recs = all_recs
     if not val_recs:
         val_recs = train_recs[: max(1, min(8, len(train_recs)))]
+    info["holdout_programs"] = holdout_list
+    info["holdout_val_count"] = int(holdout_val_count)
+    info["train_records"] = len(train_recs)
+    info["val_records"] = len(val_recs)
     return train_recs, val_recs, info
 
 
@@ -1103,19 +1187,113 @@ def hashlib_sha256_int(text: str) -> int:
     return int(hashlib.sha256(text.encode("utf-8")).hexdigest()[:12], 16)
 
 
+def _rewrite_records_via_rust(
+    records: Sequence[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Rewrite records with the fast Rust ``verifier clif-opt`` engine.
+
+    Returns the exact per-record dict shape expected by
+    ``_graph_example_from_records`` (``clif_ir``, ``rewrites_applied``,
+    ``branches_removed``, ``loads_removed``), preserving input order.
+    """
+    from model.clif_g_jepa_selector import (
+        resolve_verifier_bin,
+        rewrite_with_rust_clif_opt,
+    )
+
+    resolve_verifier_bin()
+    tmp_root: Optional[Path] = Path("/storage/tmp/v55_rust_rw")
+    try:
+        tmp_root.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        tmp_root = None
+    tmp_dir = Path(
+        tempfile.mkdtemp(
+            prefix="v55_rw_", dir=str(tmp_root) if tmp_root is not None else None
+        )
+    )
+    try:
+        in_path = tmp_dir / "in.jsonl"
+        out_path = tmp_dir / "out.jsonl"
+        with in_path.open("w", encoding="utf-8") as f:
+            for i, r in enumerate(records):
+                payload = {
+                    "fn_id": r.get("fn_id", i),
+                    "name": str(r.get("name", "")),
+                    "clif_hash": str(r.get("clif_hash", "")),
+                    "clif_ir": str(r.get("clif_ir", "")),
+                }
+                f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+        rewrite_with_rust_clif_opt(in_path, out_path)
+        rewrites: List[Dict[str, Any]] = []
+        with out_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                d = json.loads(line)
+                rewrites.append(
+                    {
+                        "clif_ir": str(d.get("clif_ir", "")),
+                        "rewrites_applied": list(
+                            d.get("rewrites_applied", []) or []
+                        ),
+                        "branches_removed": int(d.get("branches_removed", 0) or 0),
+                        "loads_removed": int(d.get("loads_removed", 0) or 0),
+                    }
+                )
+        if len(rewrites) != len(records):
+            raise RuntimeError(
+                f"Rust clif-opt returned {len(rewrites)} records for "
+                f"{len(records)} inputs"
+            )
+        return rewrites
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _record_code_bytes(rec: Dict[str, Any]) -> float:
+    """Prefer exact positive ``code_bytes`` over ``est_code_bytes``."""
+    exact = rec.get("code_bytes")
+    if exact is not None:
+        try:
+            v = float(exact)
+            if v > 0.0:
+                return v
+        except (TypeError, ValueError):
+            pass
+    try:
+        return float(rec.get("est_code_bytes", 0.0) or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def build_v55_examples(
     records: Sequence[Dict[str, Any]],
     tokenizer: ClifTokenizerV2,
     flat_tokenizer: ClifTokenizer,
     *,
     use_rewrites: bool = False,
+    use_rust_rewrites: bool = False,
     max_block_tokens: int = 64,
 ) -> List[Dict[str, Any]]:
     """Build CLIF-G-JEPA graph examples (optionally with real rewrites)."""
     if not records:
         return []
     if use_rewrites:
-        rewrites = rewrite_clif_records(list(records), workers=None)
+        rewrites: Optional[List[Dict[str, Any]]] = None
+        if use_rust_rewrites:
+            try:
+                rewrites = _rewrite_records_via_rust(list(records))
+            except Exception as e:
+                print(
+                    f"[v55] Rust clif-opt rewrite unavailable ({e}); "
+                    "falling back to Python rewrite_clif_records",
+                    flush=True,
+                )
+                rewrites = None
+        if rewrites is None:
+            rewrites = rewrite_clif_records(list(records), workers=None)
     else:
         rewrites = [
             {
@@ -1139,10 +1317,10 @@ def build_v55_examples(
             ex["program"] = f"general/{rec.get('source_domain', 'unknown')}"
             try:
                 ex["cost_target"] = [
-                    math.log1p(max(0.0, float(rec.get("est_code_bytes", 0.0)))),
-                    math.log1p(max(0.0, float(rec.get("num_insts", 0)))),
-                    math.log1p(max(0.0, float(rec.get("num_branches", 0)))),
-                    math.log1p(max(0.0, float(rec.get("mca_cycles", 0.0)))),
+                    math.log1p(max(0.0, _record_code_bytes(rec))),
+                    math.log1p(max(0.0, float(rec.get("num_insts", 0) or 0))),
+                    math.log1p(max(0.0, float(rec.get("num_branches", 0) or 0))),
+                    math.log1p(max(0.0, float(rec.get("mca_cycles", 0.0) or 0.0))),
                 ]
             except Exception:
                 pass
@@ -1439,6 +1617,8 @@ def train_v55_rootstock(
         ):
             before = len(model.cfg_layers)
             grow_clif_g_jepa_depth(model, extra_cfg_layers=int(extra_cfg_layers))
+            if dev.type == "cuda":
+                torch.cuda.empty_cache()
             added = opt.register_new_params(model)
             ema.sync_new_params(model)
             grown = True
@@ -1657,7 +1837,12 @@ def _parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--checkpoint-block-encoder", action="store_true")
     parser.add_argument("--max-general", type=int, default=None)
     parser.add_argument("--max-per-program", type=int, default=None)
+    parser.add_argument(
+        "--general-jsonl", type=str, default=DEFAULT_GENERAL_JSONL
+    )
+    parser.add_argument("--holdout-programs", type=str, default="")
     parser.add_argument("--rewrites", action="store_true")
+    parser.add_argument("--rust-rewrites", action="store_true")
     parser.add_argument("--skip-score", action="store_true")
     parser.add_argument("--quiet", action="store_true")
     return parser.parse_args(argv)
@@ -1704,16 +1889,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_per_program=args.max_per_program,
         seed=args.seed,
         verbose=verbose,
+        general_jsonl=args.general_jsonl,
+        holdout_programs=args.holdout_programs,
     )
     tokenizer = ClifTokenizerV2()
     flat_tokenizer = ClifTokenizer(max_len=100000, vocab_size=256)
     t_prep = time.perf_counter()
-    use_rewrites = bool(args.rewrites and not smoke)
+    use_rewrites = bool((args.rewrites or args.rust_rewrites) and not smoke)
+    use_rust_rewrites = bool(args.rust_rewrites)
     train_examples = build_v55_examples(
         train_recs,
         tokenizer,
         flat_tokenizer,
         use_rewrites=use_rewrites,
+        use_rust_rewrites=use_rust_rewrites,
         max_block_tokens=cfg.max_block_tokens,
     )
     val_examples = build_v55_examples(
@@ -1721,13 +1910,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         tokenizer,
         flat_tokenizer,
         use_rewrites=use_rewrites,
+        use_rust_rewrites=use_rust_rewrites,
         max_block_tokens=cfg.max_block_tokens,
     )
     if verbose:
         print(
             f"[v55] built examples train={len(train_examples)} "
             f"val={len(val_examples)} in {time.perf_counter()-t_prep:.2f}s "
-            f"(rewrites={use_rewrites})",
+            f"(rewrites={use_rewrites}, rust_rewrites={use_rust_rewrites})",
             flush=True,
         )
 
