@@ -1,0 +1,13 @@
+# Standalone crate: compiled to wasm32-wasip1 at 4 opt levels.
+[workspace]
+
+[package]
+name = "rust_bench_crate"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[profile.release]
+panic = "abort"

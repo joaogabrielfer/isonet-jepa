@@ -1,0 +1,31 @@
+# Standalone package: NOT part of the root workspace target graph.
+[workspace]
+
+[package]
+name = "wasm2clif"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Authentic Cranelift 0.139 IR rendering, CLIF reader, and x86-64 codegen.
+cranelift-codegen = "0.139"
+cranelift-frontend = "0.139"
+cranelift-native = "0.139"
+cranelift-reader = "0.139"
+# NOTE: crates.io's newest published `cranelift-wasm` is 0.112.3 (there is no
+# 0.139 release; the Wasm frontend was folded into wasmtime-internal-cranelift
+# upstream). We use the latest standalone `cranelift-wasm` translator (0.111.x,
+# last with the classic public `translate_module`/`FuncTranslator` API) and
+# round-trip its textual CLIF through the 0.139 reader/codegen so every emitted
+# function and every `code_bytes` measurement is authentic Cranelift 0.139.
+cranelift-wasm = "0.111"
+cranelift-codegen-111 = { package = "cranelift-codegen", version = "0.111" }
+cranelift-entity-111 = { package = "cranelift-entity", version = "0.111" }
+cranelift-frontend-111 = { package = "cranelift-frontend", version = "0.111" }
+wasmparser = "0.215"
+wasmtime-types = "24"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+rayon = "1"
+target-lexicon-111 = { package = "target-lexicon", version = "0.12" }
