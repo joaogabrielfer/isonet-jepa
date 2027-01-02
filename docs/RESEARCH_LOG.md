@@ -837,3 +837,40 @@ Scaled our Rootstock-1B stack (`Muon` 2D + `AdamW` hybrid, `WSD` linear-to-0 wit
 | **`7-sqlite/main`** | `+0.05%` (`0.74%`) | **`+1.53%` (`+1.91%`, `IQR 0.16%`)** | `+0.07%` (`0.40%`) | **`+0.08%`** (`0.17%`) | **`-987.0 KiB`** |
 
 **Key takeaways:** `v55_384_hw+nat` achieved **7/7 zero-regression wins** and beat static `rust_v51+nat` head-to-head on **6/7 programs** (with `bzip2_main` within `0.09%` inside `0.34%` IQR and `sqlite_main` **`-987.0 KiB`** smaller), while `v55_384_smart+nat` proved an additional **`+1.91%` H2H cycle win (`-25M` cycles)** on `sqlite_main` via aggressive `v5_no_select` gating.
+
+---
+
+## Entry 28: Strict Compiler-vs-Optimizer Attribution + 46K Real Rust-Wasm Diverse Corpus + Scaled `$0` Local `39.4M` `v56_512` Rootstock Scaling Study
+
+### 1. Strict 6-Arm Compiler-vs-Optimizer Attribution on Milo `132e1e6` (`runs/attribution_132e1e6_report.json`, 42 Builds, `0` Warnings, `100%` Identical Stdout)
+Isolated exact P-core cycle contributions of: (1) Milo compiler upgrades (`8eb6f26 → 132e1e6`), (2) `--cpu native` ISA flags alone, (3) deterministic Rust `clif-opt` v5.1 alone (portable), (4) `clif-opt` v5.1 + `--cpu native`, (5) neural `v55_384_hw` + `clif-opt` + native, and (6) neural `m5_advisor` `--pass-plan` + post-plan `clif-opt` + native:
+
+| Program | Milo Compiler (`8eb6f26→132e1e6`) | `--cpu native` Only | Deterministic `clif-opt` v5.1 (Portable) | `clif-opt` v5.1 + `native` (`over nat`) | Neural `v55_384_hw` (`over clif`) | Neural `m5_advisor` + `clif` (`over clif`) | Size Δ vs `132e1e6` (`hw`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`1-nbody/fast`** | ~`+25%` | `+1.33%` | **`+3.22%`** | **`+5.50%`** (`+4.71%`) | **`+6.50%`** (`-0.05%`) | `+5.77%` (`-0.03%`) | `+8.7 KiB` |
+| **`3-chess/fast`** | ~`0%` | `-0.09%` | **`+11.50%`** | **`+11.62%`** (`+11.73%`) | **`+11.48%`** (`+0.11%`) | **`+11.65%`** (`+0.07%`) | **`-14.8 KiB`** |
+| **`3-chess/main`** | ~`+17%` | `+1.53%` | **`+7.31%`** | **`+8.60%`** (`+7.26%`) | **`+8.91%`** (`-0.04%`) | `+7.56%` (`-1.50%`) | **`-5.1 KiB`** |
+| **`2-json/fast`** | ~`+17%` | `+0.34%` | **`+2.01%`** | **`+2.64%`** (`+1.83%`) | **`+2.83%`** (`-0.35%`) | `+2.52%` (`-0.36%`) | **`-3.9 KiB`** |
+| **`4-inflate/fast`** | ~`+14%` | `+0.63%` | **`+0.94%`** | **`+2.00%`** (`+1.41%`) | **`+1.89%`** (`+0.32%`) | `+1.92%` (`+0.01%`) | **`-23.7 KiB`** |
+| **`6-bzip2/main`** | ~`+23%` | **`-3.80%`** | **`+2.72%`** | **`+3.61%`** (`+4.16%`) | **`+3.78%`** (`-0.10%`) | **`+6.13%` (`+2.37%`)** | **`-174.0 KiB`** |
+| **`7-sqlite/main`** | ~`+27%` | `-0.44%` | `-0.53%` | `+1.34%` | `+1.13%` (`-0.07%`) | `+0.29%` (`+0.32%`) | **`-987.0 KiB`** |
+
+- **Key finding:** `--cpu native` alone is net flat (`-0.07%` mean; regresses `bzip2_main` `-3.80%`). Our deterministic Rust `clif-opt` v5.1 passes account for the majority of our side's speedup (`+0.9%` to `+11.5%` portable; `+1.4%` to `+11.7%` over native; `-927.7 KiB` on SQLite), while neural `m5_advisor` adds `+2.37%` pure neural lift on `bzip2_main` and `CLIF-G-JEPA` adds `-59 KiB` extra SQLite shrink (plus `+1.91%` SQLite H2H under `smart_v5`).
+
+### 2. Real Rust → `wasm32-wasip1` → Cranelift 0.139 CLIF Harvester (`d5d677a`, `data/diverse_clif_v56/diverse_clif.jsonl`)
+- Built standalone `tools/wasm2clif` + 8-module `rust_bench_crate` compiled across `-O0/-O1/-O2/-Oz` + `model/harvest_diverse_clif.py`: harvested **`46,085` unique non-Milo CLIF functions** (`17.91M` tokens, **`0.000000%` UNK**) in `73.5s`, including **`21,067` real Rust-Wasm Cranelift 0.139 functions** (100% with exact compiled x86-64 `code_bytes`), **`4,978` held-out OOD `rust_wasm_crypto_compress`**, `8,818` real Wasmtime `filetests`, and `6,000` new Cranelift-hard functions (`atomics_concurrency`, `vector_shuffle_simd`, `switch_brtable_interpreters`, `struct_field_abi`).
+- Stress-testing Rust `verifier clif-opt` on this arbitrary Rust-Wasm corpus caught and fixed an operand `use_count` bounds panic (`verifier/src/clif_opt.rs:9993`), after which Rust `clif-opt` rewrote all `46,085` arbitrary CLIF functions in **`3.18s`** (`28,174` rewritten, `97,371` loads / `136,949` dead insts / `60,642` trampolines / `13,671` superblocks / `3,313` branches removed; `20/20` `clif_opt_tests` passing).
+
+### 3. Scaled `$0` Local `39.4M` `v56_512` Rootstock Training & Multi-Scale OOD Eval (`runs/v56_512_diverse_full/v56_scaling_eval.json`)
+- Trained **`39.4M` `v56_512`** (`d=512, n_heads=8, d_ff=2048, block=5, cfg=3→6` depth growth at step `1,100`, `2,200` steps, Muon 2D `0.520×` state ratio, WSD + EMA `0.997`, BF16 + checkpointing) on `47,962` unique functions (`36,293` train / `11,669` val, strictly holding out `bzip2_main`, `json_fast`, `rust_wasm_crypto_compress`) in **`1,245.1 MiB` peak VRAM** (`dead_dims = 0.0000`, `v56_640` `61.4M` also probed cleanly at `1,697.2 MiB`!).
+- **Val (`n = 11,669`):** new record **`87.02%` exact 11-pass IDM match** (`98.53%` bit acc, `0.9655` micro-F1), `98.88%` branch pairwise, `0.9885` EMA AUROC.
+- **Head-to-Head Multi-Scale OOD Evaluation (`model/eval_scaling_v56.py`, `n = 400` per slice):**
+
+| Model (Params) | OOD `rust_wasm_crypto_compress` (0% seen by any model) | Held-Out Milo `bzip2`+`json_fast` (`br_pair%` / `idm_bit%`) | Held-Out `sqlite_main` (`code%` / `br%` / `idm_bit%`) |
+| :--- | :--- | :---: | :---: |
+| `v55_d256_4M` (4.4M, 5.6K corpus) | AUROC `0.915`, IDM exact `64.2%` (`95.5%` bit), br `98.4%` | `96.1%` / `78.2%` | `95.2%` / `95.6%` / `82.2%` |
+| `v55_384_17M` (16.9M, 22K no-Rust) | AUROC `0.894`, **IDM exact `2.7%`** (`85.8%` bit), br `97.7%` | `95.4%` / `90.5%` *(saw bzip2/json in train)* | `96.3%` / `96.4%` / `90.9%` |
+| **`v56_512_39M`** (39.4M, 48K diverse) | **AUROC `0.984`, IDM exact `83.1%` (`98.3%` bit), br `99.0%`** | **`96.0%`** / `86.2%` *(0% seen)* | `96.0%` / **`96.8%`** / `89.1%` |
+| **`v56_512_ema`** (39.4M, 48K diverse) | **AUROC `0.996`, IDM exact `82.4%` (`98.2%` bit), br `99.0%`** | **`96.3%`** / `83.4%` *(0% seen)* | `96.1%` / **`97.1%`** / `86.5%` |
+
+**Scaling & Diversity Conclusion:** Adding 21K real Rust-Wasm functions + scaling to `39.4M` eliminated the `16.9M` model's OOD collapse on real non-Milo compiler CLIF (**`2.7% → 83.1%` exact 11-pass IDM**, `0.894 → 0.996` AUROC) AND improved zero-shot branch ranking on completely held-out Milo programs (`96.3%` vs `95.4%` on `bzip2`/`json_fast`; `97.1%` vs `96.4%` on `sqlite`), while confirming that keeping Milo at ~6.6% of pretraining batches calls for a short Stage-B Milo/HW-DPO fine-tune when targeting Milo-specific `high_impact` calibration.

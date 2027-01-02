@@ -365,6 +365,20 @@
           "sha256": "95330cd737bc66afc30b25fbbd24b7329ef946e6ac7be1f187a102d9b22dd662",
           "params": 16902095,
           "note": "Hardware-DPO fine-tuned clif_g_jepa_v55_384.pt (frozen backbone, 120 steps on 124 real P-core select-vs-no_select preference pairs from Milo 132e1e6, impact_mae 0.379->0.161, brmiss_mae 0.203->0.058, cost_mae 1.075->0.399, dead_dims 0.0000): drives Rust verifier clif-opt --per-fn-config in hw_dpo mode with 0 warnings, 100% identical stdout, 0 regressions across all 7 Milo 132e1e6 benchmarks, and 6/7 head-to-head P-core cycle wins over static rust_v51+nat (chess_fast +11.58%, chess_main +8.47%, nbody_fast +5.89%, bzip2_main +3.94% / -174.0 KiB, json_fast +2.75%, inflate_fast +2.22% / -23.7 KiB, sqlite_main +0.07% / -987.0 KiB)"
+        },
+        "clif_g_jepa_v56_512": {
+          "local_path": "checkpoints/v5/clif_g_jepa_v56_512.pt",
+          "size_bytes": 157541903,
+          "sha256": "83a9fa14bf4770157607a4973141676d68933ceb9e80bb96ba4393b9ee2d444c",
+          "params": 39365855,
+          "note": "Scaled $0 local 39.4M v5.6 Rootstock-1B CLIF-G-JEPA (d=512, n_heads=8, d_ff=2048, block_layers=5, Depth Growth 3->6 CFG layers at step 1100, Muon 2D + AdamW 0.520 state ratio, WSD linear-to-0 pre-decay@1760 + EMA 0.997, BF16 + activation checkpointing, 1245.1 MiB peak VRAM on 6GB RTX 3050, 2200 steps on 47,962 unique CLIF fns = 21,067 real Rust->wasm32-wasip1->Cranelift 0.139 fns w/ exact x86-64 code_bytes + 8,818 Wasmtime filetests + 16,200 10-domain synthetic + Milo 132e1e6, strictly holding out bzip2_main, json_fast, and rust_wasm_crypto_compress): val (n=11,669) IDM exact-match 87.02% / bit 98.53% / micro-F1 0.9655, branches 98.88%, AUROC 0.9821, dead_dims 0.0000; strictly unseen OOD rust_wasm_crypto_compress (n=400) AUROC 0.984, IDM exact 83.1% / bit 98.3% (30.8x vs 16.9M v55_384's 2.7% OOD!), branches 99.0%; beats 16.9M on heldout_milo (96.0%) and heldout_sqlite (96.8%) branch ranking despite 0% bzip2/json_fast training exposure"
+        },
+        "clif_g_jepa_v56_512_ema": {
+          "local_path": "checkpoints/v5/clif_g_jepa_v56_512_ema.pt",
+          "size_bytes": 157542839,
+          "sha256": "7df29e6c00307d2129cd4f680cd4d47efefaab6424d1e126b97d2bac04547e9d",
+          "params": 39365855,
+          "note": "EMA (0.997) companion weights of clif_g_jepa_v56_512.pt: val (n=11,669) AUROC 0.9885, branches 98.87%, IDM exact 86.11% / bit 98.33%, dead_dims 0.0000; strictly unseen OOD rust_wasm_crypto_compress (n=400) AUROC 0.996, branches 99.0%, code_bytes 99.1%, IDM exact 82.4% / bit 98.2%; heldout_milo branches 96.3%, heldout_sqlite branches 97.1%"
         }
       },
       "benchmarks": {

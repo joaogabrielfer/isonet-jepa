@@ -9982,16 +9982,22 @@ fn pass_superblock_merge(fn_: &mut ClifFunction) -> (Vec<RewriteAction>, HashSet
         if inst.is_alias {
             if let Some(t) = &inst.alias_target {
                 if let Some(id) = parse_v_id(t) {
-                    let slot = &mut uc[id as usize];
-                    *slot = (*slot + delta).max(0);
+                    let idx = id as usize;
+                    if idx >= uc.len() {
+                        uc.resize(idx + 1, 0);
+                    }
+                    uc[idx] = (uc[idx] + delta).max(0);
                 }
             }
             return;
         }
         for_each_value_token(&inst.operands, |tok| {
             if let Some(id) = parse_v_id(tok) {
-                let slot = &mut uc[id as usize];
-                *slot = (*slot + delta).max(0);
+                let idx = id as usize;
+                if idx >= uc.len() {
+                    uc.resize(idx + 1, 0);
+                }
+                uc[idx] = (uc[idx] + delta).max(0);
             }
         });
     };
